@@ -83,6 +83,9 @@ async function checkDailyQuotaBeforeUpload(signal) {
     if (info && info.tier) {
       updateBillingUI({ ...(state.billing || {}), ...info });
     }
+    if (info && Number.isFinite(Number(info.usage_today))) {
+      broadcastQuotaOperationsToday(info.usage_today, { emitStorage: false });
+    }
     return info || { allowed: true };
   } catch (err) {
     if (err?.name === 'AbortError') throw err;
@@ -204,7 +207,14 @@ function openLocalWorkDb() {
       };
       request.onsuccess = () => {
         const db = request.result;
-        db.onversionchange = () => db.close();
+        const resetCachedHandle = () => {
+          if (localWorkDbPromise === pending) localWorkDbPromise = null;
+        };
+        db.onversionchange = () => {
+          resetCachedHandle();
+          db.close();
+        };
+        db.onclose = resetCachedHandle;
         resolve(db);
       };
       request.onerror = () => reject(request.error || new Error('Could not open local browser storage.'));
@@ -308,6 +318,29 @@ window.isPaperplanePaidAccount = () => Boolean(
 );
 window.getPaperplaneExpectedUserId = () => String(state.user?.user_id || '').trim();
 
+function isQuotaStorageError(error) {
+  const name = String(error?.name || '');
+  const message = String(error?.message || '');
+  return name === 'QuotaExceededError' || name === 'InvalidStateError' || /quota|closing|closed/i.test(message);
+}
+
+async function writeLocalWorkOnce(scopedKey, normalizedValue) {
+  const db = await openLocalWorkDb();
+  return new Promise((resolve, reject) => {
+    let tx;
+    try {
+      tx = db.transaction('work', 'readwrite');
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    tx.objectStore('work').put(normalizedValue, scopedKey);
+    tx.oncomplete = () => resolve(true);
+    tx.onerror = () => reject(tx.error || new Error('Could not save work in this browser.'));
+    tx.onabort = () => reject(tx.error || new Error('Saving work was interrupted.'));
+  });
+}
+
 async function writeLocalWork(key, value) {
   const scopedKey = localWorkStoreKey(key);
   let normalizedValue = value;
@@ -322,14 +355,15 @@ async function writeLocalWork(key, value) {
       };
     } catch { /* fall back to original record */ }
   }
-  const db = await openLocalWorkDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction('work', 'readwrite');
-    tx.objectStore('work').put(normalizedValue, scopedKey);
-    tx.oncomplete = () => resolve(true);
-    tx.onerror = () => reject(tx.error || new Error('Could not save work in this browser.'));
-    tx.onabort = () => reject(tx.error || new Error('Saving work was interrupted.'));
-  });
+  try {
+    return await writeLocalWorkOnce(scopedKey, normalizedValue);
+  } catch (err) {
+    if (err?.name === 'InvalidStateError' || /closing|closed/i.test(String(err?.message || ''))) {
+      localWorkDbPromise = null;
+      return writeLocalWorkOnce(scopedKey, normalizedValue);
+    }
+    throw err;
+  }
 }
 
 async function removeLocalWork(...keys) {
@@ -1269,6 +1303,28 @@ function withExpectedUserHeaders(url, existingHeaders = {}) {
   return headers;
 }
 
+const QUOTA_SYNC_STORAGE_KEY = 'paperplane_quota_sync';
+
+function broadcastQuotaOperationsToday(usageToday, { emitStorage = true } = {}) {
+  const parsedOps = Number(usageToday);
+  if (!Number.isFinite(parsedOps) || parsedOps < 0) return;
+  if (isPaidTierData(state.user) || isPaidTierData(state.billing)) return;
+  if (state.billing && typeof state.billing === 'object') {
+    state.billing.usage_today = parsedOps;
+    if (typeof updateBillingUI === 'function') updateBillingUI(state.billing);
+  }
+  window.dispatchEvent(new CustomEvent('paperplane:operations-today', { detail: { usageToday: parsedOps } }));
+  if (emitStorage) {
+    try {
+      localStorage.setItem(QUOTA_SYNC_STORAGE_KEY, JSON.stringify({
+        usage_today: parsedOps,
+        scope: typeof localWorkScope === 'function' ? localWorkScope() : 'guest',
+        ts: Date.now(),
+      }));
+    } catch { /* localStorage may be unavailable */ }
+  }
+}
+
 async function safeFetch(url, options = {}) {
   options.credentials = options.credentials || 'same-origin';
   options.headers = withExpectedUserHeaders(url, options.headers || {});
@@ -1277,8 +1333,23 @@ async function safeFetch(url, options = {}) {
   let response;
   try {
     if (typeof onUploadProgress === 'function' && typeof XMLHttpRequest !== 'undefined') {
+      if (requestOptions.signal?.aborted) {
+        throw new DOMException('The operation was aborted.', 'AbortError');
+      }
       response = await new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
+        let settled = false;
+        const onSignalAbort = () => {
+          cleanup();
+          if (!settled) {
+            settled = true;
+            reject(new DOMException('The operation was aborted.', 'AbortError'));
+          }
+          try { xhr.abort(); } catch { /* ignore */ }
+        };
+        const cleanup = () => {
+          requestOptions.signal?.removeEventListener('abort', onSignalAbort);
+        };
         xhr.open(requestOptions.method || 'GET', url, true);
         xhr.withCredentials = requestOptions.credentials === 'include';
         Object.entries(requestOptions.headers || {}).forEach(([name, value]) => xhr.setRequestHeader(name, value));
@@ -1286,6 +1357,9 @@ async function safeFetch(url, options = {}) {
           if (event.lengthComputable && event.total > 0) onUploadProgress(event.loaded, event.total);
         };
         xhr.onload = () => {
+          cleanup();
+          if (settled) return;
+          settled = true;
           const headers = new Headers();
           xhr.getAllResponseHeaders().trim().split(/[\r\n]+/).filter(Boolean).forEach(line => {
             const separator = line.indexOf(':');
@@ -1294,11 +1368,26 @@ async function safeFetch(url, options = {}) {
           const responseBody = [204, 205, 304].includes(xhr.status) ? null : xhr.responseText;
           resolve(new Response(responseBody, { status: xhr.status, statusText: xhr.statusText, headers }));
         };
-        xhr.onerror = () => reject(new TypeError('Network request failed'));
-        xhr.onabort = () => reject(new DOMException('The operation was aborted.', 'AbortError'));
+        xhr.onerror = () => {
+          cleanup();
+          if (!settled) {
+            settled = true;
+            reject(new TypeError('Network request failed'));
+          }
+        };
+        xhr.onabort = () => {
+          cleanup();
+          if (!settled) {
+            settled = true;
+            reject(new DOMException('The operation was aborted.', 'AbortError'));
+          }
+        };
         if (requestOptions.signal) {
-          if (requestOptions.signal.aborted) { xhr.abort(); return; }
-          requestOptions.signal.addEventListener('abort', () => xhr.abort(), { once: true });
+          if (requestOptions.signal.aborted) {
+            onSignalAbort();
+            return;
+          }
+          requestOptions.signal.addEventListener('abort', onSignalAbort, { once: true });
         }
         xhr.send(requestOptions.body ?? null);
       });
@@ -1307,14 +1396,7 @@ async function safeFetch(url, options = {}) {
     }
     const opsTodayHeader = response.headers.get('X-Paperplane-Operations-Today');
     if (opsTodayHeader !== null && opsTodayHeader !== '') {
-      const parsedOps = Number(opsTodayHeader);
-      if (Number.isFinite(parsedOps) && parsedOps >= 0) {
-        if (state.billing && typeof state.billing === 'object') {
-          state.billing.usage_today = parsedOps;
-          if (typeof updateBillingUI === 'function') updateBillingUI(state.billing);
-        }
-        window.dispatchEvent(new CustomEvent('paperplane:operations-today', { detail: { usageToday: parsedOps } }));
-      }
+      broadcastQuotaOperationsToday(opsTodayHeader);
     }
   } catch (netErr) {
     if (netErr?.name === 'AbortError' || netErr?.name === 'TimeoutError') throw netErr;
@@ -2023,11 +2105,13 @@ function clearResultAndStudio() {
     if (state.studio.pageObserver) state.studio.pageObserver.disconnect();
     state.studio.pageRenderTasks.forEach(task => { try { task.cancel(); } catch { /* ignore completed tasks */ } });
     state.studio.pageRenderTasks.clear();
+    state.studio.pageRenderQueues.clear();
     state.studio.renderedPages.clear();
-    if (state.studio.pdfDoc && typeof state.studio.pdfDoc.destroy === 'function') {
-      try { state.studio.pdfDoc.destroy(); } catch (e) { /* ignore */ }
-    }
+    const previousDoc = state.studio.pdfDoc;
     state.studio.pdfDoc = null;
+    if (previousDoc && typeof previousDoc.destroy === 'function') {
+      try { previousDoc.destroy(); } catch (e) { /* ignore */ }
+    }
     state.studio.totalCount = 0;
     state.studio.currentPage = 1;
     state.studio.srcFile = null;
@@ -2536,24 +2620,28 @@ window.addEventListener('resize', () => {
 }, { passive: true });
 
 function clearMobileNavigationFromToolAction() {
-  if (window.innerWidth > 900 || state.activeView !== 'desk') return;
-  const action = $('#run-button');
+  if (window.innerWidth > 900) return;
   const navigation = $('.mobile-workspace-bar');
-  if (!action || !navigation || action.hidden || navigation.hidden) return;
-  const actionRect = action.getBoundingClientRect();
+  if (!navigation || navigation.hidden) return;
   const navigationRect = navigation.getBoundingClientRect();
-  if (!actionRect.width || !actionRect.height || !navigationRect.width || !navigationRect.height) return;
-  const intersects = actionRect.left < navigationRect.right
-    && actionRect.right > navigationRect.left
-    && actionRect.top < navigationRect.bottom
-    && actionRect.bottom > navigationRect.top;
-  if (!intersects) return;
-
-  // Keep the primary action and its label visibly above the fixed mobile
-  // workspace navigation after a tool is selected. Move only by the measured
-  // overlap, so the tool title and upload controls remain in the viewport.
-  const scrollBy = Math.ceil(actionRect.bottom - navigationRect.top + 8);
-  window.scrollTo(window.scrollX, window.scrollY + scrollBy);
+  if (!navigationRect.width || !navigationRect.height) return;
+  const candidates = state.activeView === 'desk'
+    ? [$('#run-button'), $('#result .result-actions')]
+    : [];
+  for (const el of candidates) {
+    if (!el || el.hidden) continue;
+    const rect = el.getBoundingClientRect();
+    if (!rect.width || !rect.height) continue;
+    const intersects = rect.left < navigationRect.right
+      && rect.right > navigationRect.left
+      && rect.top < navigationRect.bottom
+      && rect.bottom > navigationRect.top;
+    if (intersects) {
+      const scrollBy = Math.ceil(rect.bottom - navigationRect.top + 14);
+      window.scrollTo(window.scrollX, window.scrollY + scrollBy);
+      break;
+    }
+  }
 }
 
 function selectOperation(op, switchToDesk = true, preserveOpenCloudModal = false) {
@@ -2967,7 +3055,14 @@ function formatPlanExpiryDate(epochSeconds) {
   const num = Number(epochSeconds);
   if (!Number.isFinite(num) || num <= 0) return '';
   try {
-    return new Date(num * 1000).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+    return new Date(num * 1000).toLocaleString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
   } catch {
     return '';
   }
@@ -3084,14 +3179,23 @@ async function checkAuthStatus({ explicitAuthTransition = false, fromOtherTab = 
   let hadError = false;
   let explicitUnauthenticated = false;
   try {
-    const [meResult, billingResult] = await Promise.allSettled([
+    let meResult;
+    let billingResult;
+    const fetchAuthState = () => Promise.allSettled([
       paperplaneNativeFetch('/api/auth/me', {
-        credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(5000)
+        credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(8000)
       }),
       paperplaneNativeFetch('/api/billing/status', {
-        credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(3500)
+        credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(4500)
       })
     ]);
+    [meResult, billingResult] = await fetchAuthState();
+    const shouldRetryMe = meResult.status === 'rejected'
+      || (meResult.status === 'fulfilled' && [502, 503, 504].includes(Number(meResult.value?.status)));
+    if (shouldRetryMe && requestVersion === authRequestVersion) {
+      await new Promise(resolve => setTimeout(resolve, 300));
+      [meResult, billingResult] = await fetchAuthState();
+    }
     if (meResult.status === 'fulfilled' && meResult.value.ok) {
       data = await meResult.value.json();
       if (data && data.authenticated === false) explicitUnauthenticated = true;
@@ -3101,7 +3205,9 @@ async function checkAuthStatus({ explicitAuthTransition = false, fromOtherTab = 
       hadError = true;
     }
     if (requestVersion !== authRequestVersion) return;
-    if (hadError && !explicitUnauthenticated && state.user?.authenticated) {
+    // Never overwrite the active session or paint a misleading Free 0/10 shell
+    // when /api/auth/me only failed due to transient load/503 (ID 443, ID 452).
+    if (hadError && !explicitUnauthenticated) {
       return;
     }
     clearAuthShellEmail();
@@ -3117,7 +3223,7 @@ async function checkAuthStatus({ explicitAuthTransition = false, fromOtherTab = 
   } catch (err) {
     hadError = true;
     console.warn('Paperplane auth status sync failed:', err);
-    if (requestVersion === authRequestVersion && !state.user?.authenticated) {
+    if (requestVersion === authRequestVersion && !state.user?.authenticated && !hasInitializedTabAuth) {
       renderAuthShell(data);
     }
   } finally {
@@ -4025,15 +4131,32 @@ function renderStudioPage(pageNum, options = {}) {
   });
 }
 
+function isStudioPdfDocAlive(doc) {
+  return Boolean(
+    doc
+    && state.studio.pdfDoc === doc
+    && !doc._transport?.destroyed
+    && doc._transport?.messageHandler !== null
+  );
+}
+
 async function renderStudioPageNow(pageNum, { priority = false, force = false } = {}) {
-  if (!state.studio.pdfDoc) return false;
   const studioDoc = state.studio.pdfDoc;
+  if (!isStudioPdfDocAlive(studioDoc)) return false;
   const target = Math.max(1, Math.min(state.studio.totalCount, Number(pageNum) || 1));
   const slot = studioPageSlot(target) || createStudioPageSlot(target);
   let canvas = slot.querySelector('.pdf-page-canvas');
   const loading = slot.querySelector('.studio-page-loading');
-  const basePage = await studioDoc.getPage(target);
-  if (state.studio.pdfDoc !== studioDoc) return false;
+  let basePage;
+  try {
+    basePage = await studioDoc.getPage(target);
+  } catch (err) {
+    if (!isStudioPdfDocAlive(studioDoc) || /sendWithPromise|destroyed|Worker was terminated/i.test(String(err?.message || ''))) {
+      return false;
+    }
+    throw err;
+  }
+  if (!isStudioPdfDocAlive(studioDoc)) return false;
   const baseViewport = basePage.getViewport({ scale: 1 });
   const pageWidthPt = Math.round(baseViewport.width * 100) / 100;
   const pageHeightPt = Math.round(baseViewport.height * 100) / 100;
@@ -4153,9 +4276,13 @@ async function renderStudioPageNow(pageNum, { priority = false, force = false } 
       await awaitRender(renderTask);
     }
   } catch (err) {
-    if (slot.dataset.renderId !== renderId || state.studio.pdfDoc !== studioDoc) return false;
+    if (slot.dataset.renderId !== renderId || !isStudioPdfDocAlive(studioDoc)) return false;
     if (err?.name === 'RenderingCancelledException') {
-      if (target === state.studio.currentPage) requestAnimationFrame(() => renderStudioPage(target, { priority: true, force: true }));
+      if (target === state.studio.currentPage) {
+        requestAnimationFrame(() => {
+          if (isStudioPdfDocAlive(studioDoc)) renderStudioPage(target, { priority: true, force: true }).catch(() => {});
+        });
+      }
       return false;
     }
     if (loading) {
@@ -4684,6 +4811,31 @@ studioTools.forEach(t => {
         showToast('Stamp mode active — click on any PDF page to choose and place a stamp.', 'info', 3500);
       }
     };
+  }
+});
+
+// Ensure interactive canvas tools (especially Stamp/Text/Note/Signature) also trigger
+// when the user clicks on another page slot whose overlay hasn't been attached yet (ID 445).
+$('#studio-page-stack')?.addEventListener('click', async event => {
+  if (!state.studio.pdfDoc) return;
+  const activeTool = state.studio.activeTool || 'pan';
+  if (!['stamp', 'text', 'note', 'signature'].includes(activeTool)) return;
+  if (event.target.closest('#pdf-draw-canvas')) return;
+  const slot = event.target.closest('.studio-page-sheet');
+  if (!slot) return;
+  const clickedPage = Number(slot.dataset.page || state.studio.currentPage || 1);
+  if (clickedPage >= 1 && clickedPage !== state.studio.currentPage) {
+    setActiveStudioPage(clickedPage, { scrollThumbnail: false });
+  }
+  await renderStudioPage(clickedPage, { priority: true });
+  const editorCanvas = window.PaperplaneEditor?.canvas;
+  if (editorCanvas && editorCanvas._mapper) {
+    const targetEl = editorCanvas._ensureEditCanvas() || slot;
+    const docPt = editorCanvas._mapper.screenToDoc(event.clientX, event.clientY, targetEl);
+    if (activeTool === 'stamp') editorCanvas._showStampPicker(docPt);
+    else if (activeTool === 'text') editorCanvas._showTextDialog(docPt);
+    else if (activeTool === 'note') editorCanvas._showNoteDialog(docPt);
+    else if (activeTool === 'signature') editorCanvas._showSignatureDialog(docPt);
   }
 });
 
@@ -6345,6 +6497,17 @@ $('#job-form').onsubmit = async e => {
     return;
   }
 
+  if ((state.operation === 'merge' || state.operation === 'photo_merge') && state.files.length < 2) {
+    const msg = state.operation === 'photo_merge'
+      ? 'Select at least 2 images to combine into a photo collage.'
+      : 'Select at least two PDFs to merge.';
+    state.serverFallbackForCurrentRun = false;
+    showResult(msg, true);
+    showToast(msg, 'warning', 4500);
+    updateButton();
+    return;
+  }
+
   const requiredField = getToolRequiredFieldState();
   if (requiredField && !requiredField.valid) {
     syncRequiredFieldFeedback(requiredField);
@@ -6357,6 +6520,14 @@ $('#job-form').onsubmit = async e => {
 
   if (state.operation === 'split' && $('#split_mode')?.value === 'range') {
     const rangeInput = $('#pages');
+    if ((!Number.isInteger(state.splitPageCount) || state.splitPageCount < 1) && state.files[0]) {
+      try {
+        const buffer = await state.files[0].arrayBuffer();
+        const { PDFDocument } = await window.PaperplanePdfRuntime.ensurePdfLib();
+        const parsed = await PDFDocument.load(buffer, { ignoreEncryption: true });
+        state.splitPageCount = parsed.getPageCount();
+      } catch { /* fallback to validateSplitPageRanges handling */ }
+    }
     const validation = validateSplitPageRanges(rangeInput?.value, state.splitPageCount);
     const rangeHelp = $('#split-mode-help');
     if (!validation.valid) {
@@ -6364,6 +6535,7 @@ $('#job-form').onsubmit = async e => {
       if (rangeHelp) rangeHelp.textContent = validation.message;
       rangeInput?.focus();
       state.serverFallbackForCurrentRun = false;
+      showResult(validation.message, true);
       showToast(validation.message, 'warning', 4500);
       return;
     }
@@ -6474,18 +6646,34 @@ $('#job-form').onsubmit = async e => {
       if (sameLocalRequest()) {
         const message = error?.message || 'Browser processing could not complete.';
         const isValidationError = !/choose server processing/i.test(message)
-          && /(?:enter valid page|outside this pdf|at most once|at least one page|enter text to add|form field|crop margins|opacity must be|must contain at least one page|between 1 and|not found as a|was not found)/i.test(message);
+          && /(?:enter valid page|outside this pdf|at most once|at least one page|enter text to add|form field|crop margins|opacity must be|must contain at least one page|between 1 and|not found as a|was not found|this pdf has \d+ pages|document has only \d+ pages|out of range|cannot contain duplicate)/i.test(message);
         if (isValidationError) {
           showResult(message, true);
           showToast(message, 'warning', 4500);
         } else {
-          const confirmed = await window.confirmAction(`${message} To retry, upload the selected files for temporary server processing? This uses your daily server allowance.`, { confirmLabel: 'Upload and retry' });
-          if (confirmed && sameLocalRequest()) {
+          let ownerOnlyRestricted = false;
+          if (/encrypted|password/i.test(message) && localFiles[0] && window.pdfjsLib?.getDocument) {
+            try {
+              const probeDoc = await window.pdfjsLib.getDocument({ data: await localFiles[0].arrayBuffer(), isEvalSupported: false }).promise;
+              ownerOnlyRestricted = Boolean(probeDoc);
+              await probeDoc?.destroy?.();
+            } catch {
+              ownerOnlyRestricted = false;
+            }
+          }
+          if (ownerOnlyRestricted && sameLocalRequest()) {
             state.serverFallbackForCurrentRun = true;
             retryWithServer = true;
             syncClientSideControls();
-          } else if (sameLocalRequest()) {
-            showResult(`Browser processing failed: ${message} No files were uploaded.`, true);
+          } else {
+            const confirmed = await window.confirmAction(`${message} To retry, upload the selected files for temporary server processing? This uses your daily server allowance.`, { confirmLabel: 'Upload and retry' });
+            if (confirmed && sameLocalRequest()) {
+              state.serverFallbackForCurrentRun = true;
+              retryWithServer = true;
+              syncClientSideControls();
+            } else if (sameLocalRequest()) {
+              showResult(`Browser processing failed: ${message} No files were uploaded.`, true);
+            }
           }
         }
       }
@@ -6658,7 +6846,10 @@ $('#job-form').onsubmit = async e => {
         }
       );
     } else {
-      showResult(error.message, true);
+      showResult(error.message, true, {
+        retryable: state.files.length > 0,
+        onRetry: () => $('#job-form')?.requestSubmit?.(),
+      });
       showToast(error.message, 'error', 4500);
     }
   } finally {
@@ -6680,6 +6871,12 @@ async function waitForJob(url, signal, onProgress = null) {
       job = await safeFetch(url, { signal });
       transientFailures = 0;
     } catch (error) {
+      if (Number(error?.status) === 404) {
+        const expiredErr = new Error('This job expired or was cleared during a server restart. Your file is still loaded — click Retry to run it again.');
+        expiredErr.status = 404;
+        expiredErr.retryable = true;
+        throw expiredErr;
+      }
       const retryable = error?.networkFailure || [502, 503, 504].includes(Number(error?.status));
       if (!retryable || transientFailures >= 8) throw error;
       transientFailures += 1;
@@ -6713,10 +6910,12 @@ async function waitForJob(url, signal, onProgress = null) {
 
 async function submitAsyncAiJob(operation, rawFile, options, signal, onProgress = null) {
   const quota = await checkDailyQuotaBeforeUpload(signal);
+  if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
   if (quota && quota.allowed === false) {
     throw new Error(quota.message || 'Daily operation limit reached.');
   }
   const file = await toSafeUploadFile(rawFile);
+  if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
   const form = new FormData();
   form.append('operation', operation);
   form.append('options', JSON.stringify(options || {}));
@@ -6999,7 +7198,7 @@ function showDownloadResult(job, downloadUrl, { silent = false, blob = null } = 
   }
 }
 
-function showResult(message, isError = false) {
+function showResult(message, isError = false, options = {}) {
   const needsInput = isError && /^(?:please\s+)?(?:enter|provide|select|choose|complete|supply)\b/i.test(String(message || '').trim());
   if (isError) {
     state.activeToolResult = null;
@@ -7010,9 +7209,21 @@ function showResult(message, isError = false) {
   result.className = needsInput ? 'result-card result-neutral' : isError ? 'result-card error' : 'result-card';
   $('#result-title').textContent = needsInput ? 'Need a little more information' : isError ? 'Processing failed' : 'Notice';
   $('#result-meta').textContent = message;
-  if ($('#result-content')) {
-    $('#result-content').hidden = true;
-    $('#result-content').replaceChildren();
+  const resultContent = $('#result-content');
+  if (resultContent) {
+    resultContent.replaceChildren();
+    if (isError && !needsInput && options?.retryable && typeof options?.onRetry === 'function') {
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.id = 'result-retry-btn';
+      retryBtn.className = 'btn-secondary-action';
+      retryBtn.textContent = 'Retry';
+      retryBtn.addEventListener('click', () => options.onRetry(), { once: true });
+      resultContent.appendChild(retryBtn);
+      resultContent.hidden = false;
+    } else {
+      resultContent.hidden = true;
+    }
   }
   if ($('#result-download-link')) $('#result-download-link').hidden = true;
   if ($('#result-view-studio-btn')) $('#result-view-studio-btn').hidden = true;
@@ -8196,7 +8407,10 @@ async function processClientSide(isCurrent = () => true) {
       await loadingTask.destroy();
     }
     if (!isCurrent()) return;
-    const { output } = await window.PaperplanePdfRuntime.transformLocalPdf('zip_jpg', images, { pageNumbers });
+    const { output } = await window.PaperplanePdfRuntime.transformLocalPdf('zip_jpg', images, {
+      pageNumbers,
+      originalFilename: file.name,
+    });
     if (!isCurrent()) return;
     const blob = output instanceof Blob ? output : new Blob([output], { type: 'application/zip' });
     showLocalResult({
@@ -8873,6 +9087,18 @@ function samePdfFile(first, second) {
   );
 }
 
+function persistAiPdfLocally(file, warningMessage = 'This browser could not save the PDF locally. Download any results you want to keep.') {
+  return writeLocalWork('ai-pdf', localPdfRecord(file)).catch(error => {
+    if (isQuotaStorageError(error)) {
+      console.info('Skipped oversized/closed AI PDF local cache:', error?.name || error?.message);
+      return false;
+    }
+    console.warn('Paperplane could not save the AI PDF locally:', error);
+    showToast(warningMessage, 'warning', 7000);
+    return false;
+  });
+}
+
 async function openStudioDocumentInAiDocs() {
   const file = state.studio.srcFile;
   if (!file || !state.studio.pdfDoc) {
@@ -8888,10 +9114,7 @@ async function openStudioDocumentInAiDocs() {
   state.files = [file];
   state.filesOrigin = 'ai';
   state.aiContextPage = Math.max(1, Number(state.studio.currentPage) || 1);
-  writeLocalWork('ai-pdf', localPdfRecord(file)).catch(error => {
-    console.warn('Paperplane could not save the handed-off AI PDF locally:', error);
-    showToast('The PDF is open in AI Docs, but this browser could not save its local copy.', 'warning', 6500);
-  });
+  persistAiPdfLocally(file, 'The PDF is open in AI Docs, but this browser could not save its local copy.');
   rememberLocalWork(file.name, 'ai');
   renderAiConversation(state.aiConversation);
   updateAiDocBar();
@@ -8994,10 +9217,7 @@ if (aiFileInput) {
       state.files = [file];
       state.filesOrigin = 'ai';
       await removeLocalWork('ai-conversation').catch(error => console.warn('Could not clear prior AI chat locally:', error));
-      writeLocalWork('ai-pdf', localPdfRecord(file)).catch(error => {
-        console.warn('Paperplane could not save the AI PDF locally:', error);
-        showToast('This browser could not save the PDF locally. Download any results you want to keep.', 'warning', 7000);
-      });
+      persistAiPdfLocally(file);
       rememberLocalWork(file.name, 'ai');
       renderAiConversation([]);
       updateAiDocBar();
@@ -9032,10 +9252,7 @@ if (aiUploadZone) {
       state.files = [file];
       state.filesOrigin = 'ai';
       await removeLocalWork('ai-conversation').catch(error => console.warn('Could not clear prior AI chat locally:', error));
-      writeLocalWork('ai-pdf', localPdfRecord(file)).catch(error => {
-        console.warn('Paperplane could not save the AI PDF locally:', error);
-        showToast('This browser could not save the PDF locally. Download any results you want to keep.', 'warning', 7000);
-      });
+      persistAiPdfLocally(file);
       rememberLocalWork(file.name, 'ai');
       renderAiConversation([]);
       updateAiDocBar();
@@ -9189,7 +9406,9 @@ $('#chat-form').onsubmit = async e => {
     form.append('file', activeFile);
     form.append('doc_key', `${activeFile.name || 'document.pdf'}:${activeFile.size || 0}`);
     if (state.files[0]?.name?.toLowerCase().endsWith('.pdf')) {
-      writeLocalWork('ai-pdf', localPdfRecord(state.files[0])).catch(error => console.warn('Could not save AI PDF locally:', error));
+      writeLocalWork('ai-pdf', localPdfRecord(state.files[0])).catch(error => {
+        if (!isQuotaStorageError(error)) console.warn('Could not save AI PDF locally:', error);
+      });
     }
   }
   const recentHistory = (state.aiConversation || [])
@@ -10248,6 +10467,7 @@ function handleGoogleButtonClick() {
 function invokeGoogleCodeClientWithPopupFallback(errEl) {
   let popupSettled = false;
   let fallbackTimer = null;
+  let blurStartedAt = 0;
   const cancelFallback = () => {
     popupSettled = true;
     if (fallbackTimer) {
@@ -10258,12 +10478,27 @@ function invokeGoogleCodeClientWithPopupFallback(errEl) {
     window.removeEventListener('pagehide', onWindowBlur);
     document.removeEventListener('visibilitychange', onVisibilityChange);
   };
-  const onWindowBlur = () => cancelFallback();
+  const showBlockedUi = message => {
+    renderGoogleFallbackButton();
+    if (errEl) {
+      errEl.textContent = message;
+      errEl.hidden = false;
+    }
+    showToast(message, 'warning', 5500);
+  };
+  const onWindowBlur = () => {
+    blurStartedAt = Date.now();
+    window.setTimeout(() => {
+      if (blurStartedAt && (!document.hasFocus() || document.visibilityState === 'hidden')) {
+        cancelFallback();
+      }
+    }, 450);
+  };
   const onVisibilityChange = () => {
     if (document.hidden || document.visibilityState === 'hidden') cancelFallback();
   };
   window.__paperplaneGooglePopupSettled = cancelFallback;
-  window.addEventListener('blur', onWindowBlur, { once: true });
+  window.addEventListener('blur', onWindowBlur);
   window.addEventListener('pagehide', onWindowBlur, { once: true });
   document.addEventListener('visibilitychange', onVisibilityChange);
   try {
@@ -10273,21 +10508,13 @@ function invokeGoogleCodeClientWithPopupFallback(errEl) {
       window.removeEventListener('pagehide', onWindowBlur);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       const modal = $('#auth-modal');
-      if (popupSettled || !modal || modal.hidden || !document.hasFocus() || document.visibilityState === 'hidden') return;
-      renderGoogleFallbackButton();
-      if (errEl) {
-        errEl.textContent = 'Google Sign-In popup was blocked or suppressed by this browser. Use the Google button below or sign in with email.';
-        errEl.hidden = false;
-      }
-    }, 1800);
+      if (popupSettled || !modal || modal.hidden || document.visibilityState === 'hidden') return;
+      showBlockedUi('Google Sign-In popup was blocked or suppressed by this browser. Use the Google button below or sign in with email.');
+    }, 1500);
   } catch (error) {
     cancelFallback();
     console.warn('Google popup launch threw:', error);
-    renderGoogleFallbackButton();
-    if (errEl) {
-      errEl.textContent = 'Google Sign-In popup could not open. Use the Google button below or sign in with email.';
-      errEl.hidden = false;
-    }
+    showBlockedUi('Google Sign-In popup could not open. Use the Google button below or sign in with email.');
   }
 }
 
@@ -10311,13 +10538,27 @@ async function startGoogleSignIn() {
       return;
     }
     if (window.google?.accounts?.id) {
+      renderGoogleFallbackButton();
+      let promptAnswered = false;
+      const showPromptBlockedFallback = () => {
+        if (promptAnswered) return;
+        promptAnswered = true;
+        renderGoogleFallbackButton();
+        const modal = $('#auth-modal');
+        if (modal && !modal.hidden && errEl) {
+          errEl.textContent = 'Google One Tap was suppressed by this browser. Use the Google button below or sign in with email.';
+          errEl.hidden = false;
+        }
+        showToast('Google prompt suppressed by browser. Use email or the button inside the sign-in dialog.', 'warning', 5000);
+      };
+      const promptFallbackTimer = window.setTimeout(showPromptBlockedFallback, 1500);
       window.google.accounts.id.prompt(notification => {
         if (notification?.isNotDisplayed?.() || notification?.isSkippedMoment?.()) {
-          renderGoogleFallbackButton();
-          if (errEl) {
-            errEl.textContent = 'Google One Tap was suppressed by this browser. Use the Google button below or sign in with email.';
-            errEl.hidden = false;
-          }
+          window.clearTimeout(promptFallbackTimer);
+          showPromptBlockedFallback();
+        } else if (notification?.isDismissedMoment?.()) {
+          window.clearTimeout(promptFallbackTimer);
+          promptAnswered = true;
         }
       });
       return;
@@ -10441,6 +10682,9 @@ if (signoutBtn) {
   };
 }
 
+if ($('#auth-form')) {
+  $('#auth-form').noValidate = true;
+}
 $('#auth-form').onsubmit = async e => {
   e.preventDefault();
   const email = $('#auth-email').value.trim();
@@ -10584,7 +10828,8 @@ if (resendOtpBtn) {
         otpErrorEl.textContent = rawMessage;
         otpErrorEl.hidden = false;
       }
-      const waitMatch = /\bwait\s+(\d+)\s+seconds?\b/i.exec(rawMessage);
+      showToast(rawMessage, 'warning', 4500);
+      const waitMatch = /\b(?:wait|try again in)\s+(\d+)\s+seconds?\b/i.exec(rawMessage);
       if (waitMatch) {
         startOtpCountdown(Number(waitMatch[1]), { syncErrorCountdown: true });
       }
@@ -10657,8 +10902,10 @@ if (forgotPwForm) {
     const email = $('#forgot-email').value.trim();
     const btn = $('#forgot-submit-btn');
     const msg = $('#forgot-message');
+    if (btn.disabled) return;
     btn.disabled = true;
     msg.hidden = true;
+    msg.style.display = '';
 
     try {
       const res = await safeFetch('/api/auth/forgot-password', {
@@ -10691,10 +10938,14 @@ if (forgotPwForm) {
           // Invalid reset-link values are omitted; the generic recovery status remains visible.
         }
       }
+      msg.style.display = 'block';
       msg.hidden = false;
+      msg.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      showToast(message.textContent, 'success', 6000);
     } catch (err) {
       msg.className = 'result-card error';
       msg.textContent = err.message;
+      msg.style.display = 'block';
       msg.hidden = false;
     } finally {
       btn.disabled = false;
@@ -11224,15 +11475,27 @@ async function init() {
       renderSidebarTools();
       if (state.activeView === 'home') renderHomeToolsGrid();
       if (state.activeView === 'tool-desk') renderToolDeskDirectory();
-      if (state.activeView === 'desk') syncToolAvailability();
+      if (state.activeView === 'desk') {
+        const activeInfo = data?.[state.operation];
+        if (activeInfo) {
+          if ($('#tool-title')) $('#tool-title').textContent = activeInfo.label;
+          if ($('#tool-hero-cat')) $('#tool-hero-cat').textContent = activeInfo.category;
+          if ($('#tool-description') && activeInfo.description) $('#tool-description').textContent = activeInfo.description;
+          if ($('#desk-breadcrumb-label')) $('#desk-breadcrumb-label').textContent = `${activeInfo.category} / ${activeInfo.label}`;
+          if ($('#crumb-category')) $('#crumb-category').textContent = activeInfo.category;
+          if ($('#crumb-tool')) $('#crumb-tool').textContent = activeInfo.label;
+        }
+        syncToolAvailability();
+      }
     })
     .catch(() => { /* The embedded catalog remains available. */ });
   void checkExecutiveBriefAvailability();
 
   try {
-    await checkAuthStatus();
     if (isVerifyingBillingReturn) {
       await handleCashfreeReturn();
+    } else {
+      await checkAuthStatus();
     }
     const userNavigatedDuringStartup = workspaceNavigationVersion !== routedVersion;
     void availability;
@@ -11323,6 +11586,7 @@ async function handleCashfreeReturn() {
       );
       if (state.user?.authenticated) void loadOrderHistory();
     } else {
+      await checkAuthStatus({ explicitAuthTransition: true });
       if (banner) {
         banner.classList.add('is-warning');
         if (titleEl) titleEl.textContent = 'Payment not completed';
@@ -11332,6 +11596,7 @@ async function handleCashfreeReturn() {
       showToast('Checkout cancelled or payment not completed. No plan change was made.', 'info', 6000);
     }
   } catch (err) {
+    await checkAuthStatus();
     if (banner) {
       banner.classList.add('is-warning');
       if (titleEl) titleEl.textContent = 'Payment verification needs attention';
@@ -11405,9 +11670,15 @@ if (document.cookie.includes('paperplane_dashboard_notice=1')) {
         const validity = (typeof formatPlanExpiryDate === 'function' ? formatPlanExpiryDate(state.billing?.subscription_expires_at) : null)
           || state.billing?.subscription_validity_label
           || 'Active';
+        const isUnlimited = Boolean(
+          isPaidTierData(state.billing)
+          || isPaidTierData(state.user)
+          || state.billing?.is_unlimited
+          || state.billing?.daily_limit === null
+        );
         const used = state.billing?.usage_today ?? 0;
         const limit = state.billing?.daily_limit ?? state.planLimits?.free_daily_limit ?? 10;
-        const quotaLabel = state.billing?.is_unlimited ? 'Unlimited daily quota' : `${used}/${limit} daily server ops used`;
+        const quotaLabel = isUnlimited ? `Unlimited daily quota (${used} ops today)` : `${used}/${limit} daily server ops used`;
         detail.textContent = `Account overview for ${state.user.email} · Plan: ${tierLabel} (${validity}) · ${quotaLabel}. Full controls and API keys are below inside Account & Billing Settings.`;
       } else {
         detail.textContent = 'You were redirected from /dashboard to Tool Desk. All browser tools work right here, or open Account & Billing to sign in, manage plans, and view usage.';
@@ -11692,6 +11963,9 @@ function handleInitialRouting() {
     // heading out of the visible page while its modal form is open.
     if ($('#view-home')) $('#view-home').hidden = true;
     if ($('#view-tool-desk-directory')) $('#view-tool-desk-directory').hidden = true;
+  } else if (['login', 'signin', 'signup', 'register'].includes(pathSlug)) {
+    setInitialView('tool-desk');
+    openAuthModal(pathSlug === 'signup' || pathSlug === 'register' ? 'register' : 'login');
   } else if (['contact', 'refund', 'status'].includes(pathSlug) || ['about', 'security'].includes(pathSlug)) {
     showPublicInfoLanding();
   } else if (path.includes('developers') || path.includes('api-docs') || path.includes('/docs/api') || urlParams.get('view') === 'api-docs') {
@@ -11757,6 +12031,9 @@ window.addEventListener('popstate', e => {
     switchWorkspaceView('api-docs', null, false);
   } else if (path.includes('download') || path.includes('apps')) {
     switchWorkspaceView('download', null, false);
+  } else if (['login', 'signin', 'signup', 'register'].includes(pathSlug)) {
+    setInitialView('tool-desk');
+    openAuthModal(pathSlug === 'signup' || pathSlug === 'register' ? 'register' : 'login');
   } else if (['contact', 'refund', 'status'].includes(pathSlug) || ['about', 'security'].includes(pathSlug)) {
     showPublicInfoLanding();
   } else if (dedicatedWorkspaceViews.has(pathSlug)) {
@@ -11872,6 +12149,40 @@ window.addEventListener('paperplane:operations-today', (event) => {
     ai_daily_limit: 5,
   };
   if (typeof updateBillingUI === 'function') updateBillingUI(state.billing);
+});
+
+let lastCrossTabQuotaSyncAt = 0;
+async function syncCrossTabQuota({ force = false } = {}) {
+  if (isPaidTierData(state.user) || isPaidTierData(state.billing)) return;
+  const now = Date.now();
+  if (!force && now - lastCrossTabQuotaSyncAt < 2000) return;
+  lastCrossTabQuotaSyncAt = now;
+  try {
+    const info = await checkDailyQuotaBeforeUpload();
+    if (info && Number.isFinite(Number(info.usage_today))) {
+      broadcastQuotaOperationsToday(info.usage_today, { emitStorage: false });
+    }
+  } catch { /* non-fatal cross-tab refresh */ }
+}
+
+window.addEventListener('storage', (event) => {
+  if (event.key !== QUOTA_SYNC_STORAGE_KEY || !event.newValue) return;
+  try {
+    const payload = JSON.parse(event.newValue);
+    const scopeNow = typeof localWorkScope === 'function' ? localWorkScope() : 'guest';
+    if (payload?.scope && payload.scope !== scopeNow) return;
+    if (Number.isFinite(Number(payload?.usage_today))) {
+      broadcastQuotaOperationsToday(payload.usage_today, { emitStorage: false });
+    }
+  } catch { /* ignore malformed storage payload */ }
+});
+
+window.addEventListener('focus', () => {
+  void syncCrossTabQuota();
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') void syncCrossTabQuota();
 });
 
 

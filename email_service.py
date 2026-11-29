@@ -50,8 +50,17 @@ def _has_authenticated_mailbox_smtp() -> bool:
     return bool(re.fullmatch(r"[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+", from_addr) and from_addr == user_addr)
 
 
+def _normalize_recipient_email(to_email: str) -> str:
+    """Normalize whitespace while preserving valid subaddressing (+tag) in recipient addresses."""
+    return str(to_email or "").strip()
+
+
 def _send_resend_api(to_email: str, subject: str, html_body: str, text_body: str) -> bool:
     """Dispatches email via official Resend HTTPS REST API."""
+    clean_recipient = _normalize_recipient_email(to_email)
+    if not clean_recipient or "@" not in clean_recipient:
+        logger.warning("Transactional email skipped: invalid recipient address")
+        return False
     if not _has_transactional_sender():
         logger.error("Transactional email refused: From address must use a controlled sending domain, not a consumer mailbox.")
         return False
@@ -60,7 +69,7 @@ def _send_resend_api(to_email: str, subject: str, html_body: str, text_body: str
         sender_header = f"{SMTP_FROM_NAME} <{from_email}>" if SMTP_FROM_NAME else from_email
         payload = {
             "from": sender_header,
-            "to": [to_email],
+            "to": [clean_recipient],
             "subject": subject,
             "html": html_body,
             "text": text_body
@@ -115,6 +124,10 @@ def _send_resend_api(to_email: str, subject: str, html_body: str, text_body: str
 
 def _send_smtp(to_email: str, subject: str, html_body: str, text_body: str) -> bool:
     """Dispatches an email synchronously via SMTP with TLS. Returns True on success."""
+    clean_recipient = _normalize_recipient_email(to_email)
+    if not clean_recipient or "@" not in clean_recipient:
+        logger.warning("SMTP dispatch skipped: invalid recipient address")
+        return False
     if not SMTP_ENABLED or not SMTP_HOST:
         return False
     if not _has_transactional_sender() and not _has_authenticated_mailbox_smtp():
@@ -125,7 +138,7 @@ def _send_smtp(to_email: str, subject: str, html_body: str, text_body: str) -> b
         msg = MIMEMultipart("alternative")
         msg["Subject"] = subject
         msg["From"] = formataddr((SMTP_FROM_NAME, SMTP_FROM_EMAIL))
-        msg["To"] = to_email
+        msg["To"] = clean_recipient
 
         part1 = MIMEText(text_body, "plain", "utf-8")
         part2 = MIMEText(html_body, "html", "utf-8")
@@ -143,8 +156,11 @@ def _send_smtp(to_email: str, subject: str, html_body: str, text_body: str) -> b
         if SMTP_USER and SMTP_PASSWORD:
             server.login(SMTP_USER, SMTP_PASSWORD)
 
-        server.sendmail(SMTP_FROM_EMAIL, [to_email], msg.as_string())
+        rejected = server.sendmail(SMTP_FROM_EMAIL, [clean_recipient], msg.as_string())
         server.quit()
+        if rejected:
+            logger.warning("SMTP rejected recipient(s): %s", list(rejected.keys()))
+            return False
         logger.info("Transactional email accepted by SMTP")
         return True
     except Exception as exc:
@@ -154,6 +170,10 @@ def _send_smtp(to_email: str, subject: str, html_body: str, text_body: str) -> b
 
 def _dispatch_email(to_email: str, subject: str, html_body: str, text_body: str, *, allow_simulated: bool = True) -> bool:
     """Prefer the authenticated transactional API, then SMTP, with no false delivery success."""
+    clean_recipient = _normalize_recipient_email(to_email)
+    if not clean_recipient or "@" not in clean_recipient or re.search(r"[\r\n\x00]", clean_recipient):
+        logger.warning("Transactional email refused: malformed recipient address")
+        return False
     has_provider = bool(RESEND_API_KEY or (SMTP_ENABLED and SMTP_HOST))
     can_resend = bool(RESEND_API_KEY and _has_transactional_sender())
     can_smtp = bool(SMTP_ENABLED and SMTP_HOST and (_has_transactional_sender() or _has_authenticated_mailbox_smtp()))
@@ -164,13 +184,13 @@ def _dispatch_email(to_email: str, subject: str, html_body: str, text_body: str,
     # Prefer the API sender because it provides provider-managed domain
     # authentication and delivery reporting; SMTP is a fallback only.
     if can_resend:
-        resend_ok = _send_resend_api(to_email, subject, html_body, text_body)
+        resend_ok = _send_resend_api(clean_recipient, subject, html_body, text_body)
         if resend_ok:
             return True
         logger.warning("Resend API failed, checking SMTP fallback...")
 
     if can_smtp:
-        smtp_ok = _send_smtp(to_email, subject, html_body, text_body)
+        smtp_ok = _send_smtp(clean_recipient, subject, html_body, text_body)
         if smtp_ok:
             return True
 

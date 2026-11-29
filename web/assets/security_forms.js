@@ -60,7 +60,7 @@
     return target;
   }
 
-  async function studioFetchWithTimeout(url, formData, action, timeoutMs = 60000) {
+  async function studioFetchWithTimeout(url, formData, action, timeoutMs = 150000) {
     if (formData instanceof FormData) {
       const studioPw = window.getPaperplaneStudioPassword?.();
       if (studioPw && !formData.has('password')) formData.append('password', studioPw);
@@ -999,6 +999,7 @@
       const reportBox = document.getElementById('sec-sanitize-report');
       if (reportBox) {
         reportBox.hidden = true;
+        reportBox.style.display = 'none';
         reportBox.replaceChildren();
       }
 
@@ -1008,6 +1009,22 @@
         remove_annotations: document.getElementById('sanitize-opt-annots')?.checked ?? true,
         remove_javascript: document.getElementById('sanitize-opt-js')?.checked ?? true
       };
+
+      const editor = window.PaperplaneEditor;
+      const unsavedSnapshot = (editor?.editorState && typeof editor.editorState.serialize === 'function')
+        ? editor.editorState.serialize().map(item => {
+            const copy = { ...item };
+            delete copy._imgEl;
+            return copy;
+          })
+        : [];
+      if (opts.remove_annotations && unsavedSnapshot.length > 0) {
+        const msg = `You have ${unsavedSnapshot.length} unsaved Studio annotation(s). Sanitizing with "Purge Annotations" enabled will remove them. Continue?`;
+        const confirmed = window.confirmAction
+          ? await window.confirmAction(msg, { confirmLabel: 'Sanitize and purge', danger: true })
+          : window.confirm(msg);
+        if (!confirmed) return;
+      }
 
       try {
         window.showToast?.('Sanitizing document...', 'info');
@@ -1023,13 +1040,21 @@
         let details = {};
         try { details = reportHeader ? JSON.parse(reportHeader) : {}; } catch { details = {}; }
         const blob = await resp.blob();
+        const sanitizedName = target.name.toLowerCase().endsWith('.pdf')
+          ? target.name.replace(/\.pdf$/i, '_sanitized.pdf')
+          : `${target.name}_sanitized.pdf`;
         const newFile = new File([blob], target.name, { type: 'application/pdf' });
+        const previousPage = Math.max(1, Number(window.state?.studio?.currentPage) || 1);
         if (window.loadDocumentIntoStudio) {
           await window.loadDocumentIntoStudio(newFile, {
+            initialPage: previousPage,
             pdfPassword: window.getPaperplaneStudioPassword?.() || undefined,
           });
         }
         this.currentFile = newFile;
+        if (!opts.remove_annotations && unsavedSnapshot.length > 0 && editor?.restoreSerialized) {
+          editor.restoreSerialized(unsavedSnapshot);
+        }
         await this.refreshSecurityAudit();
         if (reportBox) {
           const title = document.createElement('strong');
@@ -1038,9 +1063,11 @@
           const metadata = Array.isArray(details.metadata_keys_removed) && details.metadata_keys_removed.length
             ? details.metadata_keys_removed.join(', ')
             : 'None found';
+          const purgedSavedCount = Number(details.annotations_removed) || 0;
+          const totalPurged = opts.remove_annotations ? Math.max(purgedSavedCount, unsavedSnapshot.length) : purgedSavedCount;
           const rows = [
             `Metadata keys removed: ${metadata}`,
-            `Annotations purged: ${Number(details.annotations_removed) || 0}`,
+            `Annotations purged: ${totalPurged}`,
             `Attachments removed: ${Number(details.attachments_removed) || 0}`,
             details.javascript_actions_neutralized
               ? `JavaScript/open actions neutralized${details.javascript_detected_before ? ` (${Number(details.javascript_actions_detected) || 0} active structure(s) detected)` : ' (no active JavaScript structures were found)'} `
@@ -1053,18 +1080,18 @@
           });
           const download = document.createElement('button');
           download.type = 'button';
-          download.className = 'btn-secondary-action';
+          download.id = 'btn-download-sanitized-pdf';
+          download.className = 'btn-primary-action';
           download.textContent = 'Download sanitized PDF';
           download.addEventListener('click', () => {
-            const safeName = target.name.toLowerCase().endsWith('.pdf')
-              ? target.name.replace(/\.pdf$/i, '_sanitized.pdf')
-              : `${target.name}_sanitized.pdf`;
-            downloadBlob(blob, safeName);
+            downloadBlob(blob, sanitizedName);
           });
-          reportBox.append(title, list, download);
+          reportBox.replaceChildren(title, list, download);
+          reportBox.style.display = '';
           reportBox.hidden = false;
+          download.scrollIntoView({ block: 'nearest' });
         }
-        window.showToast?.('Sanitized PDF is ready. Review the summary and download the cleaned file.', 'success');
+        window.showToast?.('Sanitized PDF is ready. Click Download sanitized PDF in the Audit tab.', 'success');
       } catch (err) {
         if (reportBox) {
           reportBox.replaceChildren();

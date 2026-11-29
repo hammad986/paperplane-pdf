@@ -641,14 +641,7 @@
         const hit = resolveClosestCardAtPoint(e.clientX, e.clientY);
         if (!hit?.card) return;
         const targetPage = parseInt(hit.card.dataset.page, 10);
-        const isHorizontal = grid.classList.contains('strip-mode') && window.matchMedia('(max-width: 900px)').matches;
-        const isGrid = grid.classList.contains('grid-mode');
-        const r = hit.rect;
-        const isAfter = isHorizontal
-          ? e.clientX > r.left + r.width / 2
-          : isGrid
-            ? (e.clientY > r.bottom - r.height * 0.25) || (e.clientX > r.left + r.width / 2 && e.clientY > r.top + r.height * 0.25)
-            : e.clientY > r.top + r.height / 2;
+        const isAfter = this._computeDropIsAfter(hit.card, e.clientX, e.clientY);
         this._executeDropReorder(targetPage, isAfter);
       });
 
@@ -711,9 +704,9 @@
         footer.innerHTML = `
           <div class="thumb-meta-text">${p.width && p.height ? `${Math.round(p.width)}×${Math.round(p.height)}pt` : 'Reading page size…'}</div>
           <div class="thumb-quick-actions">
-            <button type="button" class="thumb-mini-btn btn-rotate-quick" title="Rotate 90° Clockwise">↷</button>
-            <button type="button" class="thumb-mini-btn btn-dup-quick" title="Duplicate Page"></button>
-            <button type="button" class="thumb-mini-btn btn-del-quick" title="Delete Page">Delete</button>
+            <button type="button" class="thumb-mini-btn btn-rotate-quick" title="Rotate 90° Clockwise" aria-label="Rotate 90 degrees clockwise">↷</button>
+            <button type="button" class="thumb-mini-btn btn-dup-quick" title="Duplicate Page" aria-label="Duplicate Page">⧉</button>
+            <button type="button" class="thumb-mini-btn btn-del-quick" title="Delete Page" aria-label="Delete Page">Delete</button>
           </div>
         `;
         card.appendChild(footer);
@@ -737,6 +730,40 @@
             if (renderEpoch !== this.thumbnailRenderEpoch) return;
             batchDeadline = performance.now() + 40;
           }
+        }
+      }
+      void this._prefetchPageDimensions(renderEpoch, grid);
+    }
+
+    async _prefetchPageDimensions(renderEpoch, grid) {
+      if (!this.pdfDoc) return;
+      const sourceDoc = this.pdfDoc;
+      for (let i = 0; i < this.state.pages.length; i += 1) {
+        if (sourceDoc !== this.pdfDoc || renderEpoch !== this.thumbnailRenderEpoch) return;
+        const pageState = this.state.pages[i];
+        const pageNum = i + 1;
+        if (pageState?.width && pageState?.height) continue;
+        try {
+          const page = await sourceDoc.getPage(pageNum);
+          if (sourceDoc !== this.pdfDoc || renderEpoch !== this.thumbnailRenderEpoch) return;
+          const nativeRotate = Number(page.rotate) || 0;
+          const pageRotation = Number.isFinite(pageState?.rotation) ? pageState.rotation : nativeRotate;
+          const baseVp = pageRotation !== nativeRotate
+            ? page.getViewport({ scale: 1.0, rotation: pageRotation })
+            : page.getViewport({ scale: 1.0 });
+          if (pageState && Number.isFinite(baseVp.width) && Number.isFinite(baseVp.height) && baseVp.width > 0 && baseVp.height > 0) {
+            pageState.width = baseVp.width;
+            pageState.height = baseVp.height;
+            pageState.orientation = baseVp.height >= baseVp.width ? 'portrait' : 'landscape';
+            const card = grid.querySelector(`.organizer-thumb-card[data-page="${pageNum}"]`);
+            const sizeLabel = card?.querySelector('.thumb-meta-text');
+            if (sizeLabel) sizeLabel.textContent = `${Math.round(baseVp.width)}×${Math.round(baseVp.height)}pt`;
+          }
+        } catch {
+          // Leave fallback label if a single page metadata probe fails.
+        }
+        if ((i + 1) % 6 === 0) {
+          await new Promise(resolve => setTimeout(resolve, 0));
         }
       }
     }
@@ -937,20 +964,14 @@
         });
       }
 
-      const computeIsAfter = (targetCard, clientX, clientY) => {
-        const grid = document.getElementById('organizer-grid');
-        const isHorizontal = grid?.classList.contains('strip-mode') && window.matchMedia('(max-width: 900px)').matches;
-        const isGrid = grid?.classList.contains('grid-mode');
-        const rect = targetCard.getBoundingClientRect();
-        if (isHorizontal) return clientX > rect.left + rect.width / 2;
-        if (isGrid) return (clientY > rect.bottom - rect.height * 0.25) || (clientX > rect.left + rect.width / 2 && clientY > rect.top + rect.height * 0.25);
-        return clientY > rect.top + rect.height / 2;
-      };
-
       card.addEventListener('selectstart', e => e.preventDefault());
 
       // Drag and Drop
       card.addEventListener('dragstart', (e) => {
+        if (this.pointerDrag || e.target?.closest?.('.thumb-grip')) {
+          e.preventDefault();
+          return;
+        }
         this.draggedPage = pageNum;
         if (!this.state.isSelected(pageNum)) {
           this.state.select(pageNum, false, false);
@@ -986,15 +1007,21 @@
         const rawPage = e.dataTransfer?.getData('text/plain');
         if (!this.draggedPage && rawPage) this.draggedPage = parseInt(rawPage, 10);
         const targetPage = parseInt(card.dataset.page, 10);
-        const isAfter = computeIsAfter(card, e.clientX, e.clientY);
+        const isAfter = this._computeDropIsAfter(card, e.clientX, e.clientY);
         this._executeDropReorder(targetPage, isAfter);
       });
 
       // Pointer-captured drag handle works with touch and pen input even where
-      // native HTML drag-and-drop is unavailable.
+      // native HTML drag-and-drop is unavailable. Preventing mousedown stops
+      // ancestor card[draggable="true"] from hijacking mouse drags and firing
+      // pointercancel in Chromium.
       const dragHandle = card.querySelector('.thumb-grip');
       if (dragHandle) {
         dragHandle.draggable = false;
+        dragHandle.style.touchAction = 'none';
+        dragHandle.addEventListener('mousedown', e => {
+          e.preventDefault();
+        });
         dragHandle.addEventListener('click', e => {
           e.preventDefault();
           e.stopPropagation();
@@ -1003,12 +1030,61 @@
           if (e.button !== undefined && e.button !== 0) return;
           e.preventDefault();
           e.stopPropagation();
+          card.draggable = false;
           if (!this.state.isSelected(pageNum)) {
             this.state.select(pageNum, false, false);
             this._updateCardStates();
             this._updateBatchToolbar();
           }
           this.draggedPage = pageNum;
+          const cleanupWindowListeners = () => {
+            window.removeEventListener('pointermove', onWindowPointerMove);
+            window.removeEventListener('pointerup', onWindowPointerUp);
+            window.removeEventListener('pointercancel', onWindowPointerCancel);
+          };
+          const onWindowPointerMove = moveEvent => {
+            const drag = this.pointerDrag;
+            if (!drag || moveEvent.pointerId !== drag.pointerId) return;
+            if (!drag.moved && Math.hypot(moveEvent.clientX - drag.startX, moveEvent.clientY - drag.startY) >= 5) drag.moved = true;
+            if (!drag.moved) return;
+            moveEvent.preventDefault();
+            const scrollContainer = document.getElementById('studio-thumbnails-container') || document.getElementById('organizer-grid')?.parentElement;
+            if (scrollContainer && scrollContainer.scrollHeight > scrollContainer.clientHeight) {
+              const sRect = scrollContainer.getBoundingClientRect();
+              if (moveEvent.clientY < sRect.top + 48) {
+                scrollContainer.scrollTop = Math.max(0, scrollContainer.scrollTop - 28);
+              } else if (moveEvent.clientY > sRect.bottom - 48) {
+                scrollContainer.scrollTop = Math.min(scrollContainer.scrollHeight, scrollContainer.scrollTop + 28);
+              }
+            }
+            const hit = this._resolveClosestCardAtPoint?.(moveEvent.clientX, moveEvent.clientY);
+            const targetCard = hit?.card || document.elementFromPoint(moveEvent.clientX, moveEvent.clientY)?.closest('.organizer-thumb-card');
+            if (!targetCard) return;
+            drag.targetPage = parseInt(targetCard.dataset.page, 10);
+            drag.isAfter = this._computeDropIsAfter(targetCard, moveEvent.clientX, moveEvent.clientY);
+            this._updateDropIndicator(targetCard, moveEvent);
+          };
+          const finishPointerDrag = (endEvent, cancelled = false) => {
+            const drag = this.pointerDrag;
+            if (!drag || endEvent.pointerId !== drag.pointerId) return;
+            cleanupWindowListeners();
+            this.pointerDrag = null;
+            if (drag.sourceCard) {
+              drag.sourceCard.draggable = true;
+              drag.sourceCard.classList.remove('dragging');
+            }
+            this._hideDropIndicator();
+            if (!cancelled && drag.moved && drag.targetPage && drag.targetPage !== drag.sourcePage) {
+              this.draggedPage = drag.sourcePage;
+              this._executeDropReorder(drag.targetPage, drag.isAfter);
+            }
+            this.draggedPage = null;
+            if (drag.handle?.hasPointerCapture?.(endEvent.pointerId)) {
+              try { drag.handle.releasePointerCapture(endEvent.pointerId); } catch { /* capture may already be released */ }
+            }
+          };
+          const onWindowPointerUp = endEvent => finishPointerDrag(endEvent, false);
+          const onWindowPointerCancel = endEvent => finishPointerDrag(endEvent, true);
           this.pointerDrag = {
             pointerId: e.pointerId,
             sourcePage: pageNum,
@@ -1018,42 +1094,26 @@
             startY: e.clientY,
             moved: false,
             handle: dragHandle,
-            sourceCard: card
+            sourceCard: card,
+            cleanup: cleanupWindowListeners,
           };
           card.classList.add('dragging');
+          window.addEventListener('pointermove', onWindowPointerMove, { passive: false });
+          window.addEventListener('pointerup', onWindowPointerUp);
+          window.addEventListener('pointercancel', onWindowPointerCancel);
           try { dragHandle.setPointerCapture(e.pointerId); } catch { /* capture may be unavailable in older browsers */ }
         });
-        dragHandle.addEventListener('pointermove', e => {
-          const drag = this.pointerDrag;
-          if (!drag || e.pointerId !== drag.pointerId) return;
-          if (!drag.moved && Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) >= 5) drag.moved = true;
-          if (!drag.moved) return;
-          e.preventDefault();
-          const hit = this._resolveClosestCardAtPoint?.(e.clientX, e.clientY);
-          const targetCard = hit?.card || document.elementFromPoint(e.clientX, e.clientY)?.closest('.organizer-thumb-card');
-          if (!targetCard) return;
-          drag.targetPage = parseInt(targetCard.dataset.page, 10);
-          drag.isAfter = computeIsAfter(targetCard, e.clientX, e.clientY);
-          this._updateDropIndicator(targetCard, e);
-        });
-        const finishPointerDrag = (e, cancelled = false) => {
-          const drag = this.pointerDrag;
-          if (!drag || e.pointerId !== drag.pointerId) return;
-          this.pointerDrag = null;
-          drag.sourceCard?.classList.remove('dragging');
-          this._hideDropIndicator();
-          if (!cancelled && drag.moved && drag.targetPage && drag.targetPage !== drag.sourcePage) {
-            this.draggedPage = drag.sourcePage;
-            this._executeDropReorder(drag.targetPage, drag.isAfter);
-          }
-          this.draggedPage = null;
-          if (drag.handle?.hasPointerCapture?.(e.pointerId)) {
-            try { drag.handle.releasePointerCapture(e.pointerId); } catch { /* capture may already be released */ }
-          }
-        };
-        dragHandle.addEventListener('pointerup', e => finishPointerDrag(e));
-        dragHandle.addEventListener('pointercancel', e => finishPointerDrag(e, true));
       }
+    }
+
+    _computeDropIsAfter(targetCard, clientX, clientY) {
+      const grid = document.getElementById('organizer-grid');
+      const isHorizontal = grid?.classList.contains('strip-mode') && window.matchMedia('(max-width: 900px)').matches;
+      const isGrid = grid?.classList.contains('grid-mode');
+      const rect = targetCard.getBoundingClientRect();
+      if (isHorizontal) return clientX > rect.left + rect.width / 2;
+      if (isGrid) return (clientY > rect.bottom - rect.height * 0.25) || (clientX > rect.left + rect.width / 2 && clientY > rect.top + rect.height * 0.25);
+      return clientY > rect.top + rect.height / 2;
     }
 
     _updateDropIndicator(targetCard, e) {
@@ -1064,7 +1124,7 @@
       const grid = document.getElementById('organizer-grid');
       const gridRect = grid.getBoundingClientRect();
 
-      const isAfter = (e.clientY > rect.top + rect.height / 2) || (e.clientX > rect.left + rect.width / 2);
+      const isAfter = this._computeDropIsAfter(targetCard, e.clientX, e.clientY);
 
       indicator.style.display = 'block';
       if (this.state.layoutMode === 'grid') {
@@ -1474,6 +1534,7 @@
         const nextActive = pageMap.get(Number(previousPage)) || 1;
         await this._reloadPdfAfterMutation(newFile, nextActive);
         const restored = this._restoreAnnotationsWithPageMap(snapshot, pageMap);
+        requestAnimationFrame(() => window.PaperplaneEditor?.canvas?.syncSize?.());
         if (previousFile && window.showStudioUndoMutation) {
           const msg = restored
             ? `Pages reordered (${restored} unsaved annotation${restored === 1 ? '' : 's'} preserved)`

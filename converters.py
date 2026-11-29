@@ -3558,6 +3558,11 @@ def rotate_pdf_pages(source: Path, output: Path, pages: list[int] | str, degrees
     Persists rotation directly to PDF page geometry (p.set_rotation).
     """
     doc = fitz.open(str(source))
+    if doc.needs_pass and not doc.authenticate(""):
+        doc.close()
+        raise ValueError("This document is password-protected. Please unlock it first.")
+    if doc.is_encrypted:
+        doc.authenticate("")
     total = len(doc)
     if total == 0:
         doc.close()
@@ -3575,11 +3580,11 @@ def rotate_pdf_pages(source: Path, output: Path, pages: list[int] | str, degrees
 
     if Path(source).resolve() == Path(output).resolve():
         temp_out = output.with_name(f"{output.stem}_tmp_{os.getpid()}.pdf")
-        doc.save(str(temp_out), garbage=4, deflate=True)
+        doc.save(str(temp_out), garbage=4, deflate=True, encryption=fitz.PDF_ENCRYPT_NONE)
         doc.close()
         temp_out.replace(output)
     else:
-        doc.save(str(output), garbage=4, deflate=True)
+        doc.save(str(output), garbage=4, deflate=True, encryption=fitz.PDF_ENCRYPT_NONE)
         doc.close()
     return output
 

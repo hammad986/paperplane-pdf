@@ -385,6 +385,8 @@ class CoordinateMapper {
     this.dpr = window.devicePixelRatio || 1;
     this.pageWidth = 595;   // PDF user-space width (pt)
     this.pageHeight = 842;  // PDF user-space height (pt)
+    this.displayWidth = 0;  // Actual rendered CSS width of PDF/overlay canvas
+    this.displayHeight = 0; // Actual rendered CSS height of PDF/overlay canvas
   }
 
   // Update from current PDF.js viewport
@@ -395,31 +397,45 @@ class CoordinateMapper {
     this.dpr = window.devicePixelRatio || 1;
   }
 
+  setDisplaySize(cssWidth, cssHeight) {
+    this.displayWidth = Number(cssWidth) > 0 ? Number(cssWidth) : 0;
+    this.displayHeight = Number(cssHeight) > 0 ? Number(cssHeight) : 0;
+  }
+
+  _effectiveScales(canvasEl = null) {
+    const rect = canvasEl?.getBoundingClientRect?.();
+    const cssW = (rect?.width > 0 ? rect.width : 0) || this.displayWidth;
+    const cssH = (rect?.height > 0 ? rect.height : 0) || this.displayHeight;
+    const sx = (cssW > 0 && this.pageWidth > 0) ? (cssW / this.pageWidth) : this.scale;
+    const sy = (cssH > 0 && this.pageHeight > 0) ? (cssH / this.pageHeight) : this.scale;
+    return { sx: sx || this.scale || 1, sy: sy || this.scale || 1 };
+  }
+
   // Convert CSS canvas client event coords → document (PDF) coords
   screenToDoc(screenX, screenY, canvasEl) {
     const rect = canvasEl.getBoundingClientRect();
-    // Position within canvas CSS size
+    const { sx, sy } = this._effectiveScales(canvasEl);
     const cx = screenX - rect.left;
     const cy = screenY - rect.top;
-    // CSS size → doc coordinates: divide by scale
-    const docX = cx / this.scale;
-    const docY = cy / this.scale;
-    return { x: docX, y: docY };
+    return { x: cx / sx, y: cy / sy };
   }
 
   // Convert document coords → CSS screen coords (for rendering overlays)
   docToScreen(docX, docY) {
-    return { x: docX * this.scale, y: docY * this.scale };
+    const { sx, sy } = this._effectiveScales();
+    return { x: docX * sx, y: docY * sy };
   }
 
   // Convert doc dimensions → screen dimensions
   docSizeToScreen(docW, docH) {
-    return { w: docW * this.scale, h: docH * this.scale };
+    const { sx, sy } = this._effectiveScales();
+    return { w: docW * sx, h: docH * sy };
   }
 
   // Convert screen dimensions → doc dimensions
   screenSizeToDoc(sw, sh) {
-    return { w: sw / this.scale, h: sh / this.scale };
+    const { sx, sy } = this._effectiveScales();
+    return { w: sw / sx, h: sh / sy };
   }
 }
 
@@ -661,17 +677,60 @@ class EditCanvasManager {
     return this._editCanvas;
   }
 
+  _applyToolStyles() {
+    const editCanvas = this._ensureEditCanvas();
+    if (!editCanvas) return;
+    const cursors = {
+      select: 'default',
+      text: 'text',
+      image: 'crosshair',
+      rectangle: 'crosshair',
+      ellipse: 'crosshair',
+      line: 'crosshair',
+      arrow: 'crosshair',
+      drawing: 'crosshair',
+      highlight: 'crosshair',
+      redact: 'crosshair',
+      signature: 'crosshair',
+      stamp: 'crosshair',
+      note: 'cell',
+      pan: 'grab',
+    };
+    editCanvas.style.pointerEvents = this._activeTool === 'pan' ? 'none' : 'auto';
+    editCanvas.style.cursor = cursors[this._activeTool] || 'default';
+  }
+
   _setupCanvas() {
     const editCanvas = this._ensureEditCanvas();
     if (!editCanvas || !this._pdfCanvas) return;
-    const w = this._pdfCanvas.offsetWidth || this._pdfCanvas.width;
-    const h = this._pdfCanvas.offsetHeight || this._pdfCanvas.height;
-    editCanvas.style.width = `${w}px`;
-    editCanvas.style.height = `${h}px`;
     editCanvas.width = this._pdfCanvas.width;
     editCanvas.height = this._pdfCanvas.height;
-    editCanvas.style.pointerEvents = 'auto';
-    editCanvas.style.cursor = 'default';
+    // Track the underlying PDF canvas CSS box responsively so DPR caps, mobile
+    // shrink-to-fit, and post-reorder restores never stretch or desync overlays (ID 451).
+    editCanvas.style.width = '100%';
+    editCanvas.style.height = '100%';
+    this._applyToolStyles();
+    const cssW = this._pdfCanvas.clientWidth || editCanvas.clientWidth;
+    const cssH = this._pdfCanvas.clientHeight || editCanvas.clientHeight;
+    this._mapper.setDisplaySize(cssW, cssH);
+    if ((!cssW || !cssH) && !this._pendingLayoutSync) {
+      this._pendingLayoutSync = requestAnimationFrame(() => {
+        this._pendingLayoutSync = null;
+        if (this._pdfCanvas?.isConnected) this.syncSize();
+      });
+    }
+    if (typeof ResizeObserver === 'function') {
+      if (!this._pdfResizeObserver) {
+        this._pdfResizeObserver = new ResizeObserver(() => {
+          if (this._pdfCanvas?.isConnected) this.syncSize();
+        });
+      }
+      if (this._observedPdfCanvas !== this._pdfCanvas) {
+        this._pdfResizeObserver.disconnect();
+        this._pdfResizeObserver.observe(this._pdfCanvas);
+        this._observedPdfCanvas = this._pdfCanvas;
+      }
+    }
   }
 
   syncSize() {
@@ -697,24 +756,7 @@ class EditCanvasManager {
 
   setTool(tool) {
     this._activeTool = tool;
-    const cursors = {
-      select: 'default',
-      text: 'text',
-      image: 'crosshair',
-      rectangle: 'crosshair',
-      ellipse: 'crosshair',
-      line: 'crosshair',
-      arrow: 'crosshair',
-      drawing: 'crosshair',
-      highlight: 'crosshair',
-      redact: 'crosshair',
-      signature: 'crosshair',
-      stamp: 'crosshair',
-      note: 'cell',
-      pan: 'grab',
-    };
-    const editCanvas = this._ensureEditCanvas();
-    if (editCanvas) editCanvas.style.cursor = cursors[tool] || 'default';
+    this._applyToolStyles();
     if (tool !== 'select') this._selection.deselect();
     this.redraw();
   }
@@ -755,9 +797,14 @@ class EditCanvasManager {
     if (!canvas || !ctx) return;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-    const dpr = window.devicePixelRatio || 1;
+    const cssW = this._pdfCanvas?.clientWidth || canvas.clientWidth || (this._mapper.pageWidth * this._mapper.scale);
+    const cssH = this._pdfCanvas?.clientHeight || canvas.clientHeight || (this._mapper.pageHeight * this._mapper.scale);
+    this._mapper.setDisplaySize(cssW, cssH);
+    const fallbackScale = window.devicePixelRatio || 1;
+    const scaleX = cssW > 0 && canvas.width > 0 ? (canvas.width / cssW) : fallbackScale;
+    const scaleY = cssH > 0 && canvas.height > 0 ? (canvas.height / cssH) : fallbackScale;
     ctx.save();
-    ctx.scale(dpr, dpr);
+    ctx.scale(scaleX, scaleY);
 
     const objects = this._editorState.getObjects(this._currentPage);
 
@@ -1805,7 +1852,7 @@ class PaperplaneEditorController {
     const restored = this.editorState.restoreSerialized(objects);
     this.history.clear();
     this.selection.deselect();
-    if (this.canvas) this.canvas.redraw();
+    if (this.canvas) this.canvas.syncSize();
     this._markUnsaved();
     this._updateHistoryButtons();
     return restored;

@@ -227,7 +227,7 @@ async function transform({ operation, files, options }) {
     if (!Array.isArray(pageNumbers) || pageNumbers.length !== files.length || pageNumbers.some(number => !Number.isInteger(number) || number < 1)) {
       throw new Error('The browser received an invalid page selection. Choose the pages again.');
     }
-    return { filename: 'pdf-pages-jpg.zip', output: zipPages(files.map(bytes => new Uint8Array(bytes)), 'jpg', pageNumbers) };
+    return { filename: outputFilenameFromSource(options, 'jpg', 'zip'), output: zipPages(files.map(bytes => new Uint8Array(bytes)), 'jpg', pageNumbers) };
   }
   if (operation === 'merge') {
     const result = await PDFDocument.create();
@@ -293,7 +293,7 @@ async function transform({ operation, files, options }) {
       page.drawText(caption, { x: Math.max(box.x + 10, x), y: y - 11,
         size: captionSize, font, color: rgb(0.4, 0.4, 0.4) });
     }
-    return { filename: 'signed-document.pdf', output: await pdf.save() };
+    return { filename: outputFilenameFromSource(options, 'signed'), output: await pdf.save() };
   }
   if (operation === 'edit') {
     const text = String(options.text || '').trim();
@@ -319,7 +319,7 @@ async function transform({ operation, files, options }) {
       x: box.x + x, y: box.y + box.height - y,
       size: 14, font, color: rgb(0.1, 0.12, 0.12),
     });
-    return { filename: 'text-stamped.pdf', output: await pdf.save() };
+    return { filename: outputFilenameFromSource(options, 'edited'), output: await pdf.save() };
   }
   if (operation === 'metadata') {
     // Recover incremental /XRef-stream orphaned /Info dicts before reading or editing (ID 333).
@@ -429,7 +429,7 @@ async function transform({ operation, files, options }) {
         throw new Error(`The field “${name}” uses a type that browser processing cannot fill. Choose Server Processing.`);
       }
     }
-    return { filename: 'filled-forms.pdf', output: await pdf.save() };
+    return { filename: outputFilenameFromSource(options, 'filled_forms'), output: await pdf.save() };
   }
   if (operation === 'flatten') {
     // PDFLib's form.flatten() only burns AcroForm widgets. It leaves regular

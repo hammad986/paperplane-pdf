@@ -22,6 +22,20 @@ from pyasn1_modules import rfc2315
 
 
 # ==============================================================================
+# INTERNAL HELPERS
+# ==============================================================================
+
+def _serialize_pdf_bytes(doc: fitz.Document, *, fast_large: bool = True) -> bytes:
+    """Serialize PDF bytes cleanly while bounding CPU cost on large high-xref docs."""
+    fast_large_save = fast_large and (len(doc) >= 15 or doc.xref_length() >= 1500)
+    return doc.tobytes(
+        garbage=2 if fast_large_save else 4,
+        clean=not fast_large_save,
+        deflate=True,
+    )
+
+
+# ==============================================================================
 # 1. PDF FORM ENGINE
 # ==============================================================================
 
@@ -328,7 +342,7 @@ def flatten_pdf_forms(source: Path, output: Path) -> Path:
                 if list(page.annots() or []):
                     raise RuntimeError("This server build cannot safely flatten PDF annotations.")
 
-        out_bytes = doc.tobytes(garbage=4, clean=True, deflate=True)
+        out_bytes = _serialize_pdf_bytes(doc)
     finally:
         doc.close()
 
@@ -576,7 +590,7 @@ def sign_pdf_digitally(
     sig_widget.rect = fitz.Rect(72, 72, 250, 110)
     page0.add_widget(sig_widget)
 
-    base_bytes = doc.tobytes(garbage=0, deflate=False)
+    base_bytes = doc.tobytes(garbage=0, deflate=True)
     doc.close()
 
     # 3. Create signature dictionary object
@@ -602,7 +616,7 @@ def sign_pdf_digitally(
     doc2.update_object(sig_xref, sig_dict)
     doc2.xref_set_key(w2.xref, "V", f"{sig_xref} 0 R")
 
-    pdf_buffer = bytearray(doc2.tobytes(garbage=0, deflate=False))
+    pdf_buffer = bytearray(doc2.tobytes(garbage=0, deflate=True))
     doc2.close()
 
     # 4. Compute byte ranges
@@ -963,6 +977,8 @@ def inspect_pdf_security(source: Path, password: str = "") -> dict[str, Any]:
         if not signature_fields:
             for xref in range(1, doc.xref_length()):
                 try:
+                    if doc.xref_is_stream(xref):
+                        continue
                     t_kind, t_val = doc.xref_get_key(xref, "Type")
                     ft_kind, ft_val = doc.xref_get_key(xref, "FT")
                     if (t_kind == "name" and t_val == "/Sig") or (ft_kind == "name" and ft_val == "/Sig"):
@@ -1084,6 +1100,8 @@ def sanitize_pdf(
             javascript_markers = re.compile(r"/(?:JS|JavaScript)\b|/S\s*/JavaScript\b")
             for xref in range(1, doc.xref_length()):
                 try:
+                    if doc.xref_is_stream(xref):
+                        continue
                     keys = set(doc.xref_get_keys(xref))
                 except Exception:
                     continue
@@ -1130,7 +1148,7 @@ def sanitize_pdf(
                 for annot in annotations:
                     page.delete_annot(annot)
 
-        out_bytes = doc.tobytes(garbage=4, clean=True, deflate=True)
+        out_bytes = _serialize_pdf_bytes(doc)
         if report is not None:
             report.clear()
             report.update(current_report)
@@ -1193,7 +1211,7 @@ def apply_hardened_redaction(
         if require_match and requested_text and matched_count == 0:
             raise ValueError("The specified keyword or phrase was not found in this PDF, so no redaction was made.")
 
-        out_bytes = doc.tobytes(garbage=4, clean=True, deflate=True)
+        out_bytes = _serialize_pdf_bytes(doc)
     finally:
         doc.close()
 

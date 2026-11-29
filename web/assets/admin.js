@@ -23,8 +23,8 @@
     window.history.replaceState({}, document.title, `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`);
   }
   let sessionToken = sessionStorage.getItem("pp_admin_session") || "";
-  let adminChallenge = "";
-  let adminCodeChallenge = "";
+  let adminChallenge = sessionStorage.getItem("pp_admin_challenge") || "";
+  let adminCodeChallenge = sessionStorage.getItem("pp_admin_code_challenge") || "";
   let recoveryChallenge = "";
   let usersData = [];
   let waitlistData = [];
@@ -92,8 +92,18 @@
     if (btnSubmit1) btnSubmit1.addEventListener("click", handleStep1Submit);
     if (btnSubmit2) btnSubmit2.addEventListener("click", handleStep2Submit);
     if (btnSubmit3) btnSubmit3.addEventListener("click", handleStep3Submit);
-    if (btnBack1) btnBack1.addEventListener("click", () => switchScreen("step1"));
-    if (btnBackFrom3) btnBackFrom3.addEventListener("click", () => { adminCodeChallenge = ""; switchScreen("step1"); });
+    if (btnBack1) btnBack1.addEventListener("click", () => {
+      adminChallenge = "";
+      sessionStorage.removeItem("pp_admin_challenge");
+      switchScreen("step1");
+    });
+    if (btnBackFrom3) btnBackFrom3.addEventListener("click", () => {
+      adminChallenge = "";
+      adminCodeChallenge = "";
+      sessionStorage.removeItem("pp_admin_challenge");
+      sessionStorage.removeItem("pp_admin_code_challenge");
+      switchScreen("step1");
+    });
     if (btnVerifyRecovery) btnVerifyRecovery.addEventListener("click", handleRecoveryVerify);
     if (btnResendRecovery) btnResendRecovery.addEventListener("click", handleRecoverySend);
     if (btnRefresh) btnRefresh.addEventListener("click", fetchDashboardData);
@@ -227,6 +237,10 @@
 
     if (sessionToken) {
       validateSession();
+    } else if (adminCodeChallenge) {
+      switchScreen("step3");
+    } else if (adminChallenge) {
+      switchScreen("step2");
     } else {
       switchScreen("step1");
     }
@@ -261,6 +275,8 @@
     }
     adminChallenge = "";
     adminCodeChallenge = "";
+    sessionStorage.removeItem("pp_admin_challenge");
+    sessionStorage.removeItem("pp_admin_code_challenge");
     switchScreen("recovery");
     const statusBox = document.getElementById("recovery-status");
     const errBox = document.getElementById("recovery-error");
@@ -366,6 +382,9 @@
 
       if (resp.status === 200 && data.challenge) {
         adminChallenge = data.challenge;
+        sessionStorage.setItem("pp_admin_challenge", adminChallenge);
+        adminCodeChallenge = "";
+        sessionStorage.removeItem("pp_admin_code_challenge");
         if (keyInput) keyInput.value = "";
         switchScreen("step2");
         const otpInput = document.getElementById("admin-otp-input");
@@ -392,9 +411,14 @@
     const errBox = document.getElementById("otp-error");
     const btn = document.getElementById("btn-submit-step2");
 
-    const otp = (otpInput ? otpInput.value : "").trim();
-    if (!otp || otp.length < 6) {
+    const otp = (otpInput ? otpInput.value : "").replace(/[\s\-]+/g, "").trim();
+    const challengeToUse = adminChallenge || sessionStorage.getItem("pp_admin_challenge") || "";
+    if (!otp || otp.length !== 6) {
       showError(errBox, "Please enter the complete 6-digit verification code.");
+      return;
+    }
+    if (!challengeToUse) {
+      showError(errBox, "OTP challenge expired. Click Back to Step 1 to request a fresh code.");
       return;
     }
 
@@ -406,14 +430,16 @@
       const resp = await fetch("/api/admin/auth/step2", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ otp, challenge: adminChallenge })
+        body: JSON.stringify({ otp, challenge: challengeToUse })
       });
 
       const data = await resp.json().catch(() => ({}));
 
       if (resp.status === 200 && data.code_challenge) {
         adminChallenge = "";
+        sessionStorage.removeItem("pp_admin_challenge");
         adminCodeChallenge = data.code_challenge;
+        sessionStorage.setItem("pp_admin_code_challenge", adminCodeChallenge);
         if (otpInput) otpInput.value = "";
         switchScreen("step3");
         const codeInput = document.getElementById("admin-code-input");
@@ -441,8 +467,13 @@
     const btn = document.getElementById("btn-submit-step3");
 
     const adminCode = (codeInput ? codeInput.value : "").trim();
+    const codeChallengeToUse = adminCodeChallenge || sessionStorage.getItem("pp_admin_code_challenge") || "";
     if (!adminCode) {
       showError(errBox, "Please enter your Admin Secret Code.");
+      return;
+    }
+    if (!codeChallengeToUse) {
+      showError(errBox, "Verification session expired. Restart owner login.");
       return;
     }
 
@@ -454,7 +485,7 @@
       const resp = await fetch("/api/admin/auth/step3", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code_challenge: adminCodeChallenge, admin_code: adminCode })
+        body: JSON.stringify({ code_challenge: codeChallengeToUse, admin_code: adminCode })
       });
 
       const data = await resp.json().catch(() => ({}));
@@ -462,6 +493,8 @@
       if (resp.status === 200 && data.session_token) {
         adminChallenge = "";
         adminCodeChallenge = "";
+        sessionStorage.removeItem("pp_admin_challenge");
+        sessionStorage.removeItem("pp_admin_code_challenge");
         if (codeInput) codeInput.value = "";
         sessionToken = data.session_token;
         sessionStorage.setItem("pp_admin_session", sessionToken);
@@ -490,6 +523,8 @@
     } catch (e) {}
 
     sessionStorage.removeItem("pp_admin_session");
+    sessionStorage.removeItem("pp_admin_challenge");
+    sessionStorage.removeItem("pp_admin_code_challenge");
     sessionToken = "";
     adminChallenge = "";
     adminCodeChallenge = "";

@@ -233,7 +233,8 @@ def test_v28_frontend_bugfix_contracts():
     assert "totalUploadBytes >= 256 * 1024" in app_js
     assert "state.filesOrigin === 'desk'" in app_js
     assert "state.filesOrigin === 'ai'" in app_js.split("function saveToolSession(", 1)[1].split("toolSessionCache.set(", 1)[0]
-    assert "!modal || modal.hidden || !document.hasFocus()" in app_js
+    assert "if (popupSettled || !modal || modal.hidden || document.visibilityState === 'hidden') return;" in app_js
+    assert "(!document.hasFocus() || document.visibilityState === 'hidden')" in app_js
     assert "if (!message) {" in conv_js
     assert "if (msg) window.showToast(msg, 'error');" in editor_js
     assert "if (detail) window.showToast(detail, 'error', 7000);" in org_js

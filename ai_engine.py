@@ -265,6 +265,16 @@ _PAGE_WORD_NUMBERS = {
     "eight": 8, "eighth": 8, "8th": 8,
     "nine": 9, "ninth": 9, "9th": 9,
     "ten": 10, "tenth": 10, "10th": 10,
+    "eleven": 11, "eleventh": 11, "11th": 11,
+    "twelve": 12, "twelfth": 12, "12th": 12,
+    "thirteen": 13, "thirteenth": 13, "13th": 13,
+    "fourteen": 14, "fourteenth": 14, "14th": 14,
+    "fifteen": 15, "fifteenth": 15, "15th": 15,
+    "sixteen": 16, "sixteenth": 16, "16th": 16,
+    "seventeen": 17, "seventeenth": 17, "17th": 17,
+    "eighteen": 18, "eighteenth": 18, "18th": 18,
+    "nineteen": 19, "nineteenth": 19, "19th": 19,
+    "twenty": 20, "twentieth": 20, "20th": 20,
 }
 
 
@@ -1497,18 +1507,22 @@ def _offline_rag_fallback(system_prompt: str, user_prompt: str) -> str:
 
 
 _SUMMARY_CURRENCY_AMOUNT = re.compile(
-    r"(?:(?P<prefix>[$€£₹¥]\s*|\b(?:USD|EUR|GBP|INR|JPY|CAD|AUD|RMB|CNY|Rs|rupees?|dollars?|euros?|pounds?)\b\.?\s+)"
+    r"(?:(?P<prefix>[$€£₹¥]\s*|\b(?:USD|EUR|GBP|INR|JPY|CAD|AUD|RMB|CNY|Rs|rupees?|dollars?|euros?|pounds?)\b\.?\s*)"
     r"(?P<prefix_amount>\d(?:[\d,]*\d)?(?:\.\d+)?)|"
     r"(?P<suffix_amount>\d(?:[\d,]*\d)?(?:\.\d+)?)\s*(?P<suffix>[$€£₹¥]|\b(?:USD|EUR|GBP|INR|JPY|CAD|AUD|RMB|CNY|Rs|rupees?|dollars?|euros?|pounds?)\b\.?))",
     re.IGNORECASE,
 )
 _SUMMARY_SOURCE_NUMBER = re.compile(r"(?<![\w.])(?:\d[\d,]*\d|\d)(?:\.\d+)?(?!\w|,\d|\.\d)")
 _SUMMARY_CURRENCY_PREFIX = re.compile(
-    r"(?:[$€£₹¥]|\b(?:USD|EUR|GBP|INR|JPY|CAD|AUD|RMB|CNY|Rs|rupees?|dollars?|euros?|pounds?)\b\.?)(?:\s*[:\-–—]?\s*)$",
+    r"(?:[$€£₹¥]|\b(?:USD|EUR|GBP|INR|JPY|CAD|AUD|RMB|CNY|Rs|rupees?|dollars?|euros?|pounds?)\b\.?)\s*[\)\]]?(?:\s*[:\-–—]?\s*)$",
     re.IGNORECASE,
 )
 _SUMMARY_CURRENCY_SUFFIX = re.compile(
-    r"^\s*[\(\[]?\s*(?:[$€£₹¥]|\b(?:USD|EUR|GBP|INR|JPY|CAD|AUD|RMB|CNY|Rs|rupees?|dollars?|euros?|pounds?)\b\.?)\s*[\)\]]?(?!\s*\d)",
+    r"^\s*[\(\[]?\s*(?:in\s+)?(?:[$€£₹¥]|\b(?:USD|EUR|GBP|INR|JPY|CAD|AUD|RMB|CNY|Rs|rupees?|dollars?|euros?|pounds?)\b\.?)\s*[\)\]]?(?!\s*\d)",
+    re.IGNORECASE,
+)
+_SUMMARY_CURRENCY_TOKEN = re.compile(
+    r"(?:[$€£₹¥]|\b(?:USD|EUR|GBP|INR|JPY|CAD|AUD|RMB|CNY|Rs\.?|rupees?|dollars?|euros?|pounds?)\b)",
     re.IGNORECASE,
 )
 _SUMMARY_UNSPECIFIED_CURRENCY = re.compile(
@@ -1517,6 +1531,30 @@ _SUMMARY_UNSPECIFIED_CURRENCY = re.compile(
     r"\[\s*currency\s+(?:unspecified|not\s+specified|unidentified|unknown|not\s+stated|not\s+mentioned|unclear)\s*\])",
     re.IGNORECASE,
 )
+
+
+def _canonical_currency_code(raw_token: str) -> str:
+    token = (raw_token or "").strip().strip("()[] :-–—")
+    if token.lower().startswith("in "):
+        token = token[3:].strip()
+    folded = token.casefold().rstrip(".")
+    if token == "₹" or folded in {"inr", "rs", "rupee", "rupees"}:
+        return "INR"
+    if token == "$" or folded in {"usd", "dollar", "dollars"}:
+        return "USD"
+    if token == "€" or folded in {"eur", "euro", "euros"}:
+        return "EUR"
+    if token == "£" or folded in {"gbp", "pound", "pounds"}:
+        return "GBP"
+    if token == "¥" or folded in {"jpy"}:
+        return "JPY"
+    if folded in {"cad"}:
+        return "CAD"
+    if folded in {"aud"}:
+        return "AUD"
+    if folded in {"rmb", "cny"}:
+        return "CNY"
+    return token
 
 
 def _numeric_amount_key(amount: str) -> str:
@@ -1535,30 +1573,25 @@ def _source_amount_currency(source_text: str, amount: str) -> str | None:
     for source_match in _SUMMARY_SOURCE_NUMBER.finditer(source_text):
         if _numeric_amount_key(source_match.group()) != amount_key:
             continue
-        prefix = source_text[max(0, source_match.start() - 24):source_match.start()]
-        suffix = source_text[source_match.end():source_match.end() + 24]
+        raw_prefix = source_text[max(0, source_match.start() - 40):source_match.start()]
+        raw_suffix = source_text[source_match.end():source_match.end() + 40]
+        # Respect clause boundaries (';', '.') so a currency from a neighboring
+        # figure in the same sentence cannot be attributed to this amount.
+        prefix = re.split(r"[;\n]", raw_prefix)[-1]
+        suffix = re.split(r"[;\n]", raw_suffix)[0]
         currency_match = _SUMMARY_CURRENCY_PREFIX.search(prefix) or _SUMMARY_CURRENCY_SUFFIX.search(suffix)
-        if not currency_match:
-            continue
-        token = currency_match.group().strip().strip("()[] :-–—")
-        folded = token.casefold().rstrip(".")
-        if token == "₹" or folded in {"inr", "rs", "rupee", "rupees"}:
-            return "INR"
-        if folded in {"usd", "dollar", "dollars"}:
-            return "USD"
-        if folded in {"eur", "euro", "euros"}:
-            return "EUR"
-        if folded in {"gbp", "pound", "pounds"}:
-            return "GBP"
-        if folded in {"jpy"}:
-            return "JPY"
-        if folded in {"cad"}:
-            return "CAD"
-        if folded in {"aud"}:
-            return "AUD"
-        if folded in {"rmb", "cny"}:
-            return "CNY"
-        return token
+        if currency_match:
+            return _canonical_currency_code(currency_match.group())
+        # Fallback for same-clause prefix phrases such as "Budget in INR: 900,000"
+        clause_start = max(
+            source_text.rfind("\n", 0, source_match.start()),
+            source_text.rfind(";", 0, source_match.start()),
+            source_text.rfind(".", 0, source_match.start()),
+        ) + 1
+        same_clause_prefix = source_text[max(clause_start, source_match.start() - 48):source_match.start()]
+        clause_currencies = {_canonical_currency_code(m.group()) for m in _SUMMARY_CURRENCY_TOKEN.finditer(same_clause_prefix)}
+        if len(clause_currencies) == 1 and not _SUMMARY_SOURCE_NUMBER.search(same_clause_prefix):
+            return next(iter(clause_currencies))
     return None
 
 
@@ -1696,24 +1729,14 @@ def chat_with_pdf(pdf_path: Path, question: str, filename: str | None = None) ->
         }
 
     rag = LightweightRAG(chunks)
-    page_match = re.search(
-        r"\bpage\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b",
-        question,
-        re.IGNORECASE,
-    )
+    requested_page = _requested_page_number(question)
     broad_summary = bool(re.search(
         r"\b(summar(?:y|ize|ise)|overview|key points|important information|explain(?:s|ed|ing)?|clarify|elaborate|break\s+(?:this|it)\s+down|walk\s+me\s+through)\b"
         r"|\bwhat (?:is|does) (?:this|the|it) (?:pdf|document|file|say|mean)\b|\btell me about (?:this|the|it)\b|\bmore details\b",
         question,
         re.IGNORECASE,
     ))
-    if page_match:
-        page_value = page_match.group(1).lower()
-        page_words = {
-            "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
-            "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
-        }
-        requested_page = int(page_value) if page_value.isdigit() else page_words[page_value]
+    if requested_page is not None:
         retrieved_chunks = [chunk for chunk in chunks if chunk.page_number == requested_page]
         scored_chunks = [(1.0, chunk) for chunk in retrieved_chunks]
     elif broad_summary:
@@ -2097,7 +2120,8 @@ def summarize_pdf(
         summary = _offline_rag_fallback(system_prompt, f"DOCUMENT CONTENT:\n\n{full_text}")
     summary = _remove_unsupported_summary_absence_claims(summary, source_text)
     summary = _restore_explicit_summary_currency(_guard_ai_output(summary), source_text)
-    summary = _remove_unsupported_summary_currency(summary, source_text)
+    if "Executive Summary (Offline Analysis)" not in summary:
+        summary = _remove_unsupported_summary_currency(summary, source_text)
     eligible_pages = {page_number for page_number, _ in page_texts}
     aligned_summary, citations = align_answer_citations(summary, eligible_pages)
     _report_ai_progress(progress_callback, 100, "Executive brief ready.")
@@ -2816,12 +2840,12 @@ def _translate_text_batch(
     try:
         timeout = TRANSLATION_CALL_TIMEOUT_SECONDS
         if deadline is not None:
-            timeout = _bounded_document_timeout(deadline, timeout)
+            timeout = _bounded_document_timeout(deadline, min(timeout, 45.0))
         response = call_llm(
             system_prompt,
             json.dumps(payload, ensure_ascii=False),
             timeout_seconds=timeout,
-            max_attempts=4,
+            max_attempts=3,
         )
         if is_safety_classifier_output(response):
             raise RuntimeError("Translation provider returned safety-classifier JSON instead of translations.")
@@ -3036,6 +3060,7 @@ def translate_pdf_layout(
             if rate_limit_triggered.is_set() and not rate_limited_cooldown_applied:
                 time.sleep(min(4.0, max(0.0, remaining_budget - 5.0)))
                 rate_limited_cooldown_applied = True
+            _report_ai_progress(progress_callback, 82, "Recovering any skipped text blocks…")
             repair_batches: list[tuple[int, list[tuple[int, str]]]] = []
             for batch_number, batch in enumerate(batches, start=1):
                 missing = [(block_id, text) for block_id, text in batch if block_id not in translated_segments]
@@ -3139,6 +3164,7 @@ def translate_pdf_layout(
 
         # Copy the actual page contents so that text successfully translated can
         # be removed from the searchable layer rather than hidden under a box.
+        _report_ai_progress(progress_callback, 85, "Preparing translated PDF layout…")
         out_doc.insert_pdf(doc, links=True, annots=True)
 
         placed: list[tuple[int, fitz.Rect, str, int, int]] = []
@@ -3175,6 +3201,7 @@ def translate_pdf_layout(
             changed_source_chars += len(source_text) * _translation_change_fraction(source_text, translation)
             report_data["blocks_rotated"] += int(bool(rotation))
 
+        _report_ai_progress(progress_callback, 90, "Replacing source text blocks with translations…")
         # Redact only blocks for which a replacement fitted. Keep images and
         # vector artwork, and leave failed/untranslated blocks intact.
         for number, bounds, _, _, _ in placed:
@@ -3192,6 +3219,8 @@ def translate_pdf_layout(
             rendered = text_page.get_pixmap(matrix=fitz.Matrix(4, 4), alpha=True)
             page.insert_image(bounds, stream=rendered.tobytes("png"), overlay=True, rotate=rotation)
             report_data["blocks_translated"] += 1
+
+        _report_ai_progress(progress_callback, 94, "Finalizing translated PDF layers…")
 
         report_data["blocks_preserved"] = report_data["blocks_seen"] - report_data["blocks_translated"]
         total_source_chars = sum(len(source_text) for _, _, source_text in blocks)

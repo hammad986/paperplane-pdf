@@ -349,6 +349,11 @@ def init_db() -> None:
                 connection.execute("ALTER TABLE admin_auth_attempts ADD COLUMN verification_required INTEGER NOT NULL DEFAULT 0")
             except sqlite3.OperationalError:
                 pass
+            for table_name in ("admin_challenges", "admin_recovery_challenges"):
+                try:
+                    connection.execute(f"ALTER TABLE {table_name} ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+                except sqlite3.OperationalError:
+                    pass
 
             # One-way migration for databases created by the pre-Cashfree schema.
             # The legacy identifier is constructed rather than referenced in the
@@ -1354,9 +1359,13 @@ def update_job(job_id: str, **values) -> None:
     }
     if not allowed:
         return
-    assignment = ", ".join(f"{key} = ?" for key in allowed)
+    assignments = [f"{key} = ?" for key in allowed]
+    params = list(allowed.values())
+    if allowed.get("status") == "processing":
+        assignments.append("expires_at = MAX(expires_at, ?)")
+        params.append(time.time() + 3600)
     with closing(connect()) as connection:
-        connection.execute(f"UPDATE jobs SET {assignment} WHERE id = ?", (*allowed.values(), job_id))
+        connection.execute(f"UPDATE jobs SET {', '.join(assignments)} WHERE id = ?", (*params, job_id))
         connection.commit()
 
 
@@ -1427,18 +1436,18 @@ def delete_expired_jobs(ttl_seconds: int | None = None) -> list[str]:
         rows = connection.execute(
             """
             SELECT id FROM jobs
-            WHERE expires_at < ?
-               OR (status IN ('completed', 'failed') AND created_at < ?)
+            WHERE (status IN ('completed', 'failed') AND (expires_at < ? OR created_at < ?))
+               OR (status NOT IN ('completed', 'failed') AND expires_at < ?)
             """,
-            (now, cutoff),
+            (now, cutoff, now),
         ).fetchall()
         connection.execute(
             """
             DELETE FROM jobs
-            WHERE expires_at < ?
-               OR (status IN ('completed', 'failed') AND created_at < ?)
+            WHERE (status IN ('completed', 'failed') AND (expires_at < ? OR created_at < ?))
+               OR (status NOT IN ('completed', 'failed') AND expires_at < ?)
             """,
-            (now, cutoff),
+            (now, cutoff, now),
         )
         connection.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
         connection.commit()
@@ -1924,43 +1933,50 @@ def set_admin_recovery_otp(otp_code: str, client_ip: str, expires_in: int = 600)
     return challenge_id
 
 
+def _normalize_admin_otp(otp_code: str | None) -> str:
+    return re.sub(r"[\s\-]+", "", str(otp_code or "")).strip()
+
+
 def verify_admin_recovery_otp(otp_code: str, challenge_id: str, client_ip: str) -> bool:
-    if not re.fullmatch(r"[0-9]{6}", str(otp_code or "").strip()) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", str(challenge_id or "")):
+    clean_otp = _normalize_admin_otp(otp_code)
+    clean_challenge = str(challenge_id or "").strip()
+    if not re.fullmatch(r"[0-9]{6}", clean_otp) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", clean_challenge):
         return False
     ip_key = _admin_ip_key(client_ip)
     now = time.time()
     with closing(connect()) as connection:
         connection.execute("BEGIN IMMEDIATE")
         row = connection.execute(
-            """SELECT otp_hash, attempts FROM admin_recovery_challenges
-               WHERE id = ? AND client_ip = ? AND expires_at > ?""",
-            (challenge_id, ip_key, now),
+            """SELECT client_ip, otp_hash, attempts FROM admin_recovery_challenges
+               WHERE id = ? AND expires_at > ?""",
+            (clean_challenge, now),
         ).fetchone()
         if not row:
             return False
-        verified = hmac.compare_digest(row["otp_hash"], _admin_otp_digest(str(otp_code).strip()))
-        if verified or row["attempts"] >= 2:
-            connection.execute("DELETE FROM admin_recovery_challenges WHERE id = ?", (challenge_id,))
+        verified = hmac.compare_digest(row["otp_hash"], _admin_otp_digest(clean_otp))
+        if verified or int(row["attempts"] or 0) >= 2:
+            connection.execute("DELETE FROM admin_recovery_challenges WHERE id = ?", (clean_challenge,))
         else:
-            connection.execute("UPDATE admin_recovery_challenges SET attempts = attempts + 1 WHERE id = ?", (challenge_id,))
+            connection.execute("UPDATE admin_recovery_challenges SET attempts = attempts + 1 WHERE id = ?", (clean_challenge,))
         if verified:
-            connection.execute("DELETE FROM admin_auth_attempts WHERE client_ip = ?", (ip_key,))
+            connection.execute("DELETE FROM admin_auth_attempts WHERE client_ip IN (?, ?)", (ip_key, row["client_ip"]))
         connection.commit()
         return verified
 
 
 def set_admin_pending_otp(otp_code: str, email: str, client_ip: str, expires_in: int = 600) -> str:
     challenge_id = secrets.token_urlsafe(32)
+    clean_otp = _normalize_admin_otp(otp_code)
     now = time.time()
     with closing(connect()) as connection:
         connection.execute("DELETE FROM admin_challenges WHERE expires_at <= ?", (now,))
         connection.execute(
-            """INSERT INTO admin_challenges (id, email, client_ip, otp_hash, expires_at)
-               VALUES (?, ?, ?, ?, ?)
+            """INSERT INTO admin_challenges (id, email, client_ip, otp_hash, expires_at, attempts)
+               VALUES (?, ?, ?, ?, ?, 0)
                ON CONFLICT(email, client_ip) DO UPDATE SET
                    id = excluded.id, otp_hash = excluded.otp_hash,
                    expires_at = excluded.expires_at, attempts = 0""",
-            (challenge_id, email, _admin_ip_key(client_ip), _admin_otp_digest(otp_code), now + expires_in),
+            (challenge_id, email, _admin_ip_key(client_ip), _admin_otp_digest(clean_otp), now + expires_in),
         )
         connection.commit()
     return challenge_id
@@ -1973,24 +1989,39 @@ def clear_admin_pending_otp(challenge_id: str) -> None:
 
 
 def verify_admin_otp(otp_code: str, challenge_id: str, client_ip: str) -> str | None:
-    if not re.fullmatch(r"[0-9]{6}", otp_code) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", challenge_id):
+    clean_otp = _normalize_admin_otp(otp_code)
+    clean_challenge = str(challenge_id or "").strip()
+    if not re.fullmatch(r"[0-9]{6}", clean_otp) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", clean_challenge):
         return None
     with closing(connect()) as connection:
         connection.execute("BEGIN IMMEDIATE")
         row = connection.execute(
-            """SELECT email, otp_hash, attempts FROM admin_challenges
-               WHERE id = ? AND client_ip = ? AND expires_at > ?""",
-            (challenge_id, _admin_ip_key(client_ip), time.time()),
+            """SELECT email, client_ip, otp_hash, attempts FROM admin_challenges
+               WHERE id = ? AND expires_at > ?""",
+            (clean_challenge, time.time()),
         ).fetchone()
         if not row:
             return None
-        verified = hmac.compare_digest(row["otp_hash"], _admin_otp_digest(otp_code))
-        if verified or row["attempts"] >= 2:
-            connection.execute("DELETE FROM admin_challenges WHERE id = ?", (challenge_id,))
+        verified = hmac.compare_digest(row["otp_hash"], _admin_otp_digest(clean_otp))
+        if verified or int(row["attempts"] or 0) >= 2:
+            connection.execute("DELETE FROM admin_challenges WHERE id = ?", (clean_challenge,))
         else:
-            connection.execute("UPDATE admin_challenges SET attempts = attempts + 1 WHERE id = ?", (challenge_id,))
+            connection.execute("UPDATE admin_challenges SET attempts = attempts + 1 WHERE id = ?", (clean_challenge,))
         connection.commit()
         return row["email"] if verified else None
+
+
+def get_admin_challenge_ip(challenge_id: str) -> str | None:
+    """Return the originating IP bucket stored for an admin challenge, if any."""
+    clean_challenge = str(challenge_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", clean_challenge):
+        return None
+    with closing(connect()) as connection:
+        row = connection.execute(
+            "SELECT client_ip FROM admin_challenges WHERE id = ?",
+            (clean_challenge,),
+        ).fetchone()
+    return row["client_ip"] if row else None
 
 
 def create_admin_code_challenge(email: str, client_ip: str, expires_in: int = 300) -> str:
@@ -2010,22 +2041,23 @@ def create_admin_code_challenge(email: str, client_ip: str, expires_in: int = 30
 
 
 def get_admin_code_challenge(challenge_id: str, client_ip: str) -> str | None:
-    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", str(challenge_id or "")):
+    clean_challenge = str(challenge_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", clean_challenge):
         return None
-    ip_key = _admin_ip_key(client_ip)
     with closing(connect()) as connection:
         row = connection.execute(
-            "SELECT email FROM admin_code_challenges WHERE id = ? AND client_ip = ? AND expires_at > ?",
-            (challenge_id, ip_key, time.time()),
+            "SELECT email FROM admin_code_challenges WHERE id = ? AND expires_at > ?",
+            (clean_challenge, time.time()),
         ).fetchone()
     return row["email"] if row else None
 
 
 def consume_admin_code_challenge(challenge_id: str, client_ip: str) -> str | None:
-    email = get_admin_code_challenge(challenge_id, client_ip)
+    clean_challenge = str(challenge_id or "").strip()
+    email = get_admin_code_challenge(clean_challenge, client_ip)
     if email:
         with closing(connect()) as connection:
-            connection.execute("DELETE FROM admin_code_challenges WHERE id = ?", (challenge_id,))
+            connection.execute("DELETE FROM admin_code_challenges WHERE id = ?", (clean_challenge,))
             connection.commit()
     return email
 

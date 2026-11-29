@@ -6125,10 +6125,27 @@ body.auth-pending #tool-tier-badge { visibility: hidden; }
 /* Card Footer: Metadata & Quick Hover Actions */
 .thumb-footer {
   width: 100%;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 4px;
   padding: 2px 2px 0 2px;
+}
+
+.organizer-grid.grid-mode .thumb-footer {
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+.organizer-grid.grid-mode .thumb-meta-text {
+  flex: 1 1 100%;
+}
+
+.organizer-grid.grid-mode .thumb-quick-actions {
+  width: 100%;
+  justify-content: flex-end;
+  opacity: 0.72;
 }
 
 .thumb-meta-text {
@@ -11766,11 +11783,14 @@ body:not(.light-mode) .download-hero-text p {
   }
 }
 
-/* ID 486: Mobile 390px header breathing room, search sizing, empty Studio compaction, and healthy tap targets */
+/* ID 486 + ID 504: Mobile 390px header breathing room without truncating workspace pill */
 @media (max-width: 900px) {
   .mobile-view-pill {
-    max-width: min(30vw, 120px) !important;
-    padding: 6px 8px !important;
+    max-width: none !important;
+    overflow: visible !important;
+    text-overflow: clip !important;
+    padding: 5px 8px !important;
+    font-size: 11.5px !important;
   }
   .mobile-brand {
     min-height: 40px !important;
@@ -11797,5 +11817,190 @@ body:not(.light-mode) .download-hero-text p {
     min-height: 44px !important;
     height: 44px !important;
     padding: 3px 6px !important;
+  }
+}
+
+@media (max-width: 480px) {
+  .topbar { padding: 0 8px !important; gap: 4px !important; }
+  .topbar-left { gap: 4px !important; }
+  .mobile-menu-btn { width: 40px !important; min-width: 40px !important; }
+  .mobile-brand { font-size: 14px !important; }
+  .mobile-view-pill { font-size: 11px !important; padding: 4px 7px !important; max-width: none !important; overflow: visible !important; text-overflow: clip !important; }
+}
+
+/* v32 Deep Audit Fixes: z-index stacking, Settings 820px containment, <=900px dock clearance,
+   Convert/Stamp modals at 390px, and ~1360px Studio toolbar rhythm */
+.toast-notice,
+.toast-notice.toast-result-aware-success {
+  z-index: 4000 !important;
+}
+
+.topbar {
+  z-index: 400 !important;
+}
+
+#editor-stamp-picker {
+  z-index: 3300;
+}
+
+.editor-stamp-card {
+  width: min(520px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  box-sizing: border-box;
+}
+
+@media (max-width: 420px) {
+  .editor-stamps-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .editor-custom-stamp-box > div {
+    flex-wrap: wrap;
+  }
+}
+
+@media (min-width: 1241px) and (max-width: 1440px) {
+  html.studio-active body .studio-primary-ribbon {
+    gap: 4px;
+    padding: 6px 8px;
+  }
+  html.studio-active body .studio-primary-ribbon .studio-divider {
+    margin-inline: 2px;
+  }
+  html.studio-active body #save-studio-btn {
+    padding-inline: 10px;
+    white-space: nowrap;
+  }
+}
+
+@media (max-width: 900px) {
+  .topbar {
+    z-index: 400 !important;
+  }
+
+  .workspace-inline-panel,
+  .workspace-inline-panel > .settings-modal-card,
+  .workspace-inline-panel .settings-layout,
+  .workspace-inline-panel .settings-content,
+  .workspace-inline-panel .settings-pane,
+  .workspace-inline-panel .settings-card-item,
+  .workspace-inline-panel .settings-user-info-row {
+    width: 100% !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+    box-sizing: border-box !important;
+  }
+  .workspace-inline-panel > .settings-modal-card {
+    height: auto !important;
+    max-height: none !important;
+    overflow: hidden !important;
+  }
+  .workspace-inline-panel .settings-user-info-row,
+  .workspace-inline-panel #settings-create-key-form {
+    flex-wrap: wrap;
+  }
+  .workspace-inline-panel input,
+  .workspace-inline-panel select,
+  .workspace-inline-panel textarea,
+  .workspace-inline-panel button {
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+  }
+
+  body:not(.studio-active):not(.ai-active) .main-area,
+  body:not(.studio-active):not(.ai-active) .dynamic-workspace,
+  .workspace-inline-panel {
+    padding-bottom: calc(108px + env(safe-area-inset-bottom, 0px)) !important;
+  }
+
+  #run-button,
+  .action-bar,
+  .result-card,
+  .pricing-tier-card,
+  .settings-card-item,
+  .btn-primary-action,
+  .btn-download,
+  .btn-secondary,
+  button,
+  input,
+  select,
+  textarea {
+    scroll-margin-bottom: calc(104px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+@media (max-width: 640px) {
+  #convert-modal .convert-modal-card,
+  #convert-modal .modal-header,
+  #convert-modal .modal-body,
+  #convert-modal .convert-source-box,
+  #convert-modal .convert-direction-tabs,
+  #convert-modal .convert-format-grid {
+    max-width: 100% !important;
+    min-width: 0 !important;
+    box-sizing: border-box !important;
+  }
+  #convert-modal .convert-source-box {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  #convert-modal .convert-source-box > div {
+    min-width: 0;
+    max-width: 100%;
+  }
+  #convert-modal #convert-source-filename {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+}
+
+@media (max-width: 600px) {
+  #result .metadata-result-grid,
+  .metadata-summary-grid {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+}
+
+/* Light-mode legibility for Studio Conversion & Security sub-panels */
+body.light-mode #convert-source-box,
+body.light-mode #convert-options-area,
+body.light-mode #split-summary-box,
+body.light-mode #compress-analysis-box,
+body.light-mode #ocr-progress-box,
+body.light-mode #repair-report-box {
+  background: var(--bg-panel-alt) !important;
+  border-color: var(--border-light) !important;
+  color: var(--text-main) !important;
+}
+
+body.light-mode #convert-source-filename,
+body.light-mode #convert-result-name,
+body.light-mode #convert-modal .convert-option-row label,
+body.light-mode #convert-progress-box > div:first-child,
+body.light-mode #convert-result-stats,
+body.light-mode #compress-analysis-stats,
+body.light-mode #repair-report-msg,
+body.light-mode #security-modal .form-group-row > div,
+body.light-mode #sec-pane-audit > div > div {
+  color: var(--text-main) !important;
+}
+
+body.light-mode #convert-modal .modal-body > div > label,
+body.light-mode #convert-result-time,
+body.light-mode #convert-source-meta {
+  color: var(--text-muted) !important;
+}
+
+/* Tablet settings tabs wrap cleanly onto 2 neat rows without right-edge clipping */
+@media (max-width: 900px) and (min-width: 601px) {
+  .workspace-inline-panel .settings-modal-card .settings-tabs {
+    flex-wrap: wrap !important;
+    overflow-x: visible !important;
+    gap: 8px !important;
+  }
+  .workspace-inline-panel .settings-modal-card .settings-tabs .settings-tab-btn {
+    flex: 1 1 calc(33.333% - 8px) !important;
+    min-width: 0 !important;
+    white-space: normal !important;
   }
 }

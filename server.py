@@ -2815,6 +2815,12 @@ def process(operation: str, inputs: list[Path], options: dict, output_dir: Path)
         url = str(options.get("url", "")).strip()
         if not url.startswith(("http://", "https://")):
             raise ValueError("HTML conversion requires a valid http:// or https:// URL.")
+        parsed_url = urllib.parse.urlsplit(url)
+        host_part = re.sub(r"[^a-zA-Z0-9.-]+", "_", str(parsed_url.netloc or "").split(":")[0]).strip("._")
+        path_part = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(parsed_url.path or "").strip("/")).strip("._")
+        url_stem = "_".join(part for part in (host_part, path_part) if part)[:64].strip("._")
+        if url_stem:
+            output = output_dir / f"{url_stem}_html_to_pdf.pdf"
         return converters.html_to_pdf(url, output, is_url=True)
 
     # 2. PDF to Office / Standard formats
@@ -4527,6 +4533,7 @@ def billing_status(request: Request, user_id: str | None = Depends(current_user)
         "tier_label": label,
         "is_pro": is_pro,
         "is_dev": is_dev,
+        "is_unlimited": is_pro,
         "daily_limit": None if is_pro else FREE_TIER_DAILY_LIMIT,
         "usage_today": usage,
         "remaining_today": "Unlimited" if is_pro else max(0, FREE_TIER_DAILY_LIMIT - usage),
@@ -4675,9 +4682,17 @@ def create_checkout_session(
     }
 
     if checkout_issue == "missing_gateway_credentials":
+        demo_expires_at = (
+            time.time() + 86400
+            if target_tier == "exam_pass"
+            else time.time() + 30 * 86400
+            if target_tier in {"student_pro", "cyber_cafe"}
+            else None
+        )
         set_user_tier(
             user_id, tier=target_tier, status="active",
             customer_id=f"demo_cashfree_{uuid.uuid4().hex[:12]}",
+            expires_at=demo_expires_at,
             cashfree_order_id=order_id, payment_method="cashfree_demo",
         )
         record_billing_event(order_id, "cashfree.demo_order_activated", user["id"], {"user_id": user_id, "tier": target_tier, "currency": currency, "amount": amount, "gateway_environment": "SIMULATION"})
@@ -4864,26 +4879,6 @@ def simulate_free(user_id: str = Depends(current_user)):
         raise HTTPException(401, "Sign in first.")
     set_user_tier(user_id, tier="free", status="inactive")
     return {"status": "success", "tier": "free", "message": "Reset to Free!"}
-
-
-# ----------------------------------------------------------------------
-# Developer API Key Management
-# ----------------------------------------------------------------------
-
-@app.get("/api/developer/keys")
-def get_keys(user_id: str = Depends(current_user)):
-    if not user_id:
-        raise HTTPException(401, "Authentication is required to view API keys.")
-    return {"keys": list_api_keys(user_id)}
-
-
-@app.delete("/api/developer/keys/{key_id}")
-def delete_key(key_id: str, user_id: str = Depends(current_user)):
-    if not user_id:
-        raise HTTPException(401, "Authentication is required.")
-    if revoke_api_key(key_id, user_id):
-        return {"revoked": True}
-    raise HTTPException(404, "API key not found.")
 
 
 # ----------------------------------------------------------------------
@@ -5159,9 +5154,8 @@ async def ai_chat_stream(
                     yield frame("done", citations=[])
                     return
                 yield frame("stage", stage="Searching…")
-                page_match = re.search(r"\bpage\s+(\d+)\b", question, re.IGNORECASE)
-                if page_match:
-                    requested = int(page_match.group(1))
+                requested = ai_engine._requested_page_number(question)
+                if requested is not None:
                     chosen = [chunk for chunk in chunks if chunk.page_number == requested]
                 elif broad_summary:
                     chosen = ai_engine._select_broad_summary_chunks(chunks, max_pages=16)
@@ -5690,18 +5684,22 @@ def _prepare_studio_input_pdf(
     """Authenticate an encrypted Studio PDF with the viewer password into an unlocked work copy."""
     doc = fitz.open(str(source))
     try:
-        if not doc.needs_pass:
+        if not doc.is_encrypted and not doc.needs_pass:
             return source, False, int(doc.permissions)
         clean_pw = password or ""
-        if not clean_pw or doc.authenticate(clean_pw) == 0:
-            raise HTTPException(
-                400,
-                "This PDF is password-protected. Enter its open password in Studio before modifying it.",
-            )
+        needs_open_pw = bool(doc.needs_pass)
+        if needs_open_pw:
+            if not clean_pw or doc.authenticate(clean_pw) == 0:
+                raise HTTPException(
+                    400,
+                    "This PDF is password-protected. Enter its open password in Studio before modifying it.",
+                )
+        elif doc.authenticate("") == 0 and clean_pw:
+            doc.authenticate(clean_pw)
         perms = int(doc.permissions)
         unlocked_path = temp_dir / "studio_unlocked_work.pdf"
         unlocked_path.write_bytes(doc.tobytes(encryption=fitz.PDF_ENCRYPT_NONE, garbage=0, deflate=False))
-        return unlocked_path, True, perms
+        return unlocked_path, needs_open_pw, perms
     finally:
         doc.close()
 
@@ -8398,16 +8396,20 @@ def download(
         if target.is_relative_to(directory.resolve()) and target.exists():
             return owner_scoped_file(target, out_name)
 
-    # Fallback to any non-upload file
+    # Fallback only to real non-input artifacts (never re-serve staged `{uuid}_` uploads)
     if directory.exists():
+        upload_prefix_re = re.compile(r"^[0-9a-fA-F]{32}_")
         candidates = [
             p for p in directory.iterdir()
-            if p.is_file() and not p.name.endswith(".tmp") and not p.name.startswith(".job-")
+            if p.is_file()
+            and not p.name.endswith(".tmp")
+            and not p.name.startswith(".job-")
+            and not upload_prefix_re.match(p.name)
         ]
         if candidates:
             cand = candidates[-1].resolve()
             if cand.is_relative_to(directory.resolve()) and cand.exists():
-                clean_name = re.sub(r"^(?:\d{1,4}_)?[0-9a-fA-F]{16,32}_", "", cand.name) or cand.name
+                clean_name = converters.clean_display_filename(cand.name, cand.name)
                 return owner_scoped_file(cand, clean_name)
 
     raise HTTPException(404, "Job output not found or expired.")
@@ -9811,7 +9813,7 @@ def admin_portal_page():
 
       <div class="field-group" style="text-align: center;">
         <label class="field-label" style="text-align: center;" for="admin-otp-input">Enter 6-Digit Code</label>
-        <input type="text" id="admin-otp-input" class="input-field" maxlength="6" style="font-size: 26px; font-weight: 800; letter-spacing: 10px; text-align: center; font-family: monospace; padding: 14px;" placeholder="000000" autocomplete="off" />
+        <input type="text" id="admin-otp-input" class="input-field" maxlength="16" inputmode="numeric" style="font-size: 26px; font-weight: 800; letter-spacing: 10px; text-align: center; font-family: monospace; padding: 14px;" placeholder="000000" autocomplete="off" />
       </div>
 
       <div class="info-note" style="text-align: center;">
@@ -10231,7 +10233,7 @@ def admin_portal_page():
     </div>
   </main>
 
-  <script src="/assets/admin.js?v=24" defer></script>
+  <script src="/assets/admin.js?v=25" defer></script>
 </body>
 </html>""")
 
@@ -10362,8 +10364,8 @@ async def admin_auth_recovery_verify(request: Request):
     client_ip = get_client_ip(request)
     enforce_rate_limit(f"admin_recovery_verify:{client_ip}", limit=12)
     body = await _read_limited_admin_json(request)
-    otp = str(body.get("otp", "")).strip()
-    challenge = str(body.get("challenge", ""))
+    otp = re.sub(r"[\s\-]+", "", str(body.get("otp", ""))).strip()
+    challenge = str(body.get("challenge", "")).strip()
     if not persistence.verify_admin_recovery_otp(otp, challenge, client_ip):
         record_audit_event("admin_recovery_otp_failed", email=PRIMARY_ADMIN_EMAIL, ip_address=client_ip, details="Invalid or expired superadmin recovery OTP")
         raise HTTPException(status_code=401, detail="Invalid or expired verification code. Request a new code sent to the superadmin email.")
@@ -10447,11 +10449,14 @@ async def admin_auth_step2(request: Request):
         )
 
     body = await _read_limited_admin_json(request)
-    otp = str(body.get("otp", "")).strip()
-    challenge = str(body.get("challenge", ""))
+    otp = re.sub(r"[\s\-]+", "", str(body.get("otp", ""))).strip()
+    challenge = str(body.get("challenge", "")).strip()
+    challenge_origin_ip = persistence.get_admin_challenge_ip(challenge)
     owner_email = verify_admin_otp(otp, challenge, client_ip)
 
     if owner_email not in ADMIN_OWNER_EMAILS:
+        if challenge_origin_ip and persistence._admin_ip_key(challenge_origin_ip) != persistence._admin_ip_key(client_ip):
+            record_admin_failed_attempt(challenge_origin_ip)
         return await _handle_failed_admin_attempt(client_ip, "admin_otp_failed", "Invalid or expired OTP code.")
 
     code_challenge = persistence.create_admin_code_challenge(owner_email, client_ip, expires_in=300)
