@@ -128,11 +128,112 @@ def _current_agentrouter_api_key() -> str:
 
 
 _GENERIC_QUERY_STOPWORDS = frozenset({
-    "about", "based", "between", "compare", "comparing", "difference", "differences",
-    "doc", "document", "documents", "explain", "file", "files", "mention", "mentioned",
-    "mentions", "page", "pages", "pdf", "pdfs", "said", "say", "says", "tell",
-    "tells", "text", "told", "using", "write", "written",
+    "about", "based", "between", "briefly", "clarify", "clearly", "compare",
+    "comparing", "contents", "data", "details", "difference", "differences",
+    "doc", "document", "documents", "elaborate", "everything", "explain",
+    "explained", "explaining", "extract", "extracted", "extracting",
+    "extraction", "fields", "file", "files", "highlights", "info",
+    "information", "key", "mention", "mentioned", "mentions", "overview",
+    "page", "pages", "pdf", "pdfs", "points", "said", "say", "says",
+    "simply", "summarize", "summary", "tell", "tells", "text", "told",
+    "using", "write", "written",
 })
+
+_NON_GENERAL_CHAT_MODELS = {
+    "nvidia/ising-calibration-1.5-31b": "quantum-computing calibration VLM (not trained for general PDF chat/translation/summarization)",
+    "nvidia/llama-3.1-nemotron-safety-guard-8b-v3": "content-safety JSON classifier (outputs safe/unsafe labels, not conversational answers)",
+    "nvidia/llama-3.1-nemoguard-8b-topic-control": "topic-control guard classifier (not a general chat model)",
+    "nvidia/nemotron-3.5-content-safety": "content-safety classifier (not a general chat model)",
+    "nvidia/nemotron-3.5-embed-1b": "embedding model (does not generate chat completions)",
+    "nvidia/nemotron-3.5-embed-8b": "embedding model (does not generate chat completions)",
+}
+
+_SESSION_KB_LOCK = threading.Lock()
+_SESSION_DOCUMENT_KB: dict[str, dict[str, Any]] = {}
+_SESSION_KB_TTL_SECONDS = 1800.0
+_SESSION_KB_MAX_ENTRIES = 48
+
+
+def is_non_general_chat_model(model: str | None) -> str | None:
+    """Return reason string if model is a classifier/embedding/domain-only model unsuitable for general PDF chat."""
+    clean = str(model or "").strip().lower()
+    return _NON_GENERAL_CHAT_MODELS.get(clean)
+
+
+def is_safety_classifier_output(text: str | None) -> bool:
+    """Detect safety-guard JSON labels returned instead of a real PDF answer/translation."""
+    raw = str(text or "").strip()
+    if not raw or not (raw.startswith("{") and raw.endswith("}")):
+        return False
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    keys = {str(k).strip().lower() for k in parsed.keys()}
+    return bool(keys & {"user safety", "response safety", "safety categories", "unsafe categories"})
+
+
+def store_session_document_kb(session_key: str, filename: str, page_count: int, chunks: list["DocumentChunk"], metadata: dict[str, str] | None = None) -> None:
+    """Store ephemeral RAM-only extracted chunks for the active chat session (zero disk persistence)."""
+    if not session_key or not chunks:
+        return
+    now = time.monotonic()
+    with _SESSION_KB_LOCK:
+        stale = [k for k, v in _SESSION_DOCUMENT_KB.items() if now - float(v.get("updated_at", 0.0)) > _SESSION_KB_TTL_SECONDS]
+        for k in stale:
+            _SESSION_DOCUMENT_KB.pop(k, None)
+        while len(_SESSION_DOCUMENT_KB) >= _SESSION_KB_MAX_ENTRIES:
+            oldest_key = min(_SESSION_DOCUMENT_KB, key=lambda k: float(_SESSION_DOCUMENT_KB[k].get("updated_at", 0.0)))
+            _SESSION_DOCUMENT_KB.pop(oldest_key, None)
+        _SESSION_DOCUMENT_KB[session_key] = {
+            "filename": filename,
+            "page_count": page_count,
+            "chunks": list(chunks),
+            "metadata": dict(metadata or {}),
+            "updated_at": now,
+        }
+
+
+def get_session_document_kb(session_key: str) -> dict[str, Any] | None:
+    if not session_key:
+        return None
+    now = time.monotonic()
+    with _SESSION_KB_LOCK:
+        entry = _SESSION_DOCUMENT_KB.get(session_key)
+        if not entry:
+            return None
+        if now - float(entry.get("updated_at", 0.0)) > _SESSION_KB_TTL_SECONDS:
+            _SESSION_DOCUMENT_KB.pop(session_key, None)
+            return None
+        entry["updated_at"] = now
+        return dict(entry)
+
+
+def clear_session_document_kb(session_key: str) -> None:
+    if not session_key:
+        return
+    with _SESSION_KB_LOCK:
+        _SESSION_DOCUMENT_KB.pop(session_key, None)
+
+
+def is_broad_document_chat_query(question: str) -> bool:
+    """Detect overview/explain/follow-up prompts that should inspect loaded document content."""
+    if not question:
+        return False
+    return bool(re.search(
+        r"\b(summar(?:y|ize|ise)|overview|key\s+(?:points|details|facts|info|information)|important information)\b"
+        r"|\b(?:extract|list|pull|show|give\s+me|tell\s+me|outline|read)\b.*\b(?:key\s+(?:details|points|facts|info|information)|details|highlights|contents|everything|all\s+data|data|fields)\b"
+        r"|\b(?:explain|describe)\s+(?:me\s+)?(?:this|it)\s*(?:clearly|simply|briefly|in\s+detail|again|please)?[?.!]*$"
+        r"|\b(?:clarify|elaborate|break\s+(?:this|it)\s+down|walk\s+me\s+through)\s*(?:this|it)?\s*(?:clearly|simply|please)?[?.!]*$"
+        r"|\b(?:about|describe|explain|read)\s+(?:this|the)\s+(?:pdf|document|file|resume|cv|invoice|report|notes?)\b"
+        r"|\bwhat\s+(?:is|does)\s+(?:inside\s+)?(?:this|the|it)\s*(?:pdf|document|file|say|mean|about)?[?.!]*$"
+        r"|\btell\s+me\s+(?:about|more\s+about)\s+(?:this|the|it)\b"
+        r"|\bmore\s+details\b|\bgo\s+deeper\b|\bexpand\s+on\s+(?:this|that)\b",
+        question,
+        re.IGNORECASE,
+    ))
 
 
 def _tokenize(text: str) -> list[str]:
@@ -187,8 +288,6 @@ def has_substantive_excerpt_match(question: str, excerpts_text: str) -> bool:
     if not question or not excerpts_text:
         return False
     if _requested_page_number(question) is not None:
-        return True
-    if re.search(r"\b(summar(?:y|ize|ise)|overview|key points|important information|about (?:this|the) document|describe (?:this|the) document)\b|\bwhat is (?:this|the) (?:pdf|document) about\b|\btell me about (?:this|the) (?:pdf|document)\b", question, re.IGNORECASE):
         return True
     query_tokens = _substantive_query_tokens(question)
     if not query_tokens:
@@ -824,12 +923,36 @@ def get_ai_configuration_health() -> dict[str, Any]:
             "message": "AI provider credentials or model are not configured; AI document tools are unavailable.",
         }
     else:
-        health = {
-            "status": "configured",
-            "provider": provider,
-            "configured": True,
-            "message": "AI provider configuration is present. Run Test Connection to check upstream reachability.",
-        }
+        unsuitable_reason = is_non_general_chat_model(credentials.get("model"))
+        fallback_cfg = credentials.get("fallback") if isinstance(credentials.get("fallback"), dict) else {}
+        fallback_unsuitable = is_non_general_chat_model(fallback_cfg.get("model"))
+        if unsuitable_reason:
+            health = {
+                "status": "model_unsuitable",
+                "provider": provider,
+                "configured": False,
+                "message": (
+                    f"Configured primary model '{credentials.get('model')}' is a {unsuitable_reason}. "
+                    "Use a general-purpose instruct model such as 'nvidia/nemotron-3.5-super-vl-120b-a12b' instead."
+                ),
+            }
+        elif fallback_unsuitable:
+            health = {
+                "status": "configured",
+                "provider": provider,
+                "configured": True,
+                "message": (
+                    f"Primary model is configured, but fallback model '{fallback_cfg.get('model')}' is a {fallback_unsuitable}; "
+                    "replace fallback with a general instruct model such as 'nvidia/nemotron-3.5-lightning-30b-a3b'."
+                ),
+            }
+        else:
+            health = {
+                "status": "configured",
+                "provider": provider,
+                "configured": True,
+                "message": "AI provider configuration is present. Run Test Connection to check upstream reachability.",
+            }
     runtime_status = _get_ai_provider_status()
     runtime_status["applies_to_current_provider"] = runtime_status["last_provider"] == provider
     health["runtime_status"] = runtime_status
@@ -875,7 +998,7 @@ def _provider_request(
     per_attempt_timeout = max(0.1, (total_timeout - total_backoff) / attempts)
     request_deadline = time.monotonic() + total_timeout
     headers = {"Content-Type": "application/json", "User-Agent": "Paperplane-PDF/1.0"}
-    if provider in {"bluesminds", "openrouter", "deepseek", "openai_compatible"}:
+    if provider in {"bluesminds", "openrouter", "deepseek", "openai_compatible", "nvidia"}:
         endpoint = f"{base_url}/chat/completions" if base_url.endswith("/v1") else f"{base_url}/v1/chat/completions"
         headers["Authorization"] = f"Bearer {api_key}"
         if provider == "openrouter":
@@ -959,6 +1082,8 @@ def _provider_request(
                 answer = choices[0].get("message", {}).get("content", "") if choices else ""
             if not isinstance(answer, str) or not answer.strip():
                 raise ValueError("Empty provider response")
+            if is_safety_classifier_output(answer):
+                raise ValueError("Configured model returned safety-classifier JSON instead of assistant text")
             break
         except urllib.error.HTTPError as error:
             logger.warning("AI provider host=%s attempt=%d timeout=%.1fs HTTP=%s",
@@ -1316,7 +1441,7 @@ def _offline_rag_fallback(system_prompt: str, user_prompt: str) -> str:
                     if page_text:
                         return f"{page_text} [Page {requested_number}]"
 
-        if re.search(r"\b(summar(?:y|ize|ise)|overview|key points|important information|about (?:this|the) document|describe (?:this|the) document)\b|\bwhat is (?:this|the) (?:pdf|document) about\b|\btell me about (?:this|the) (?:pdf|document)\b", question, re.IGNORECASE):
+        if is_broad_document_chat_query(question):
             # A broad-summary retrieval deliberately samples pages across the
             # document, so a lexical overlap query may have no topical terms.
             # Return short extractive page notes instead of falsely claiming
@@ -1576,7 +1701,12 @@ def chat_with_pdf(pdf_path: Path, question: str, filename: str | None = None) ->
         question,
         re.IGNORECASE,
     )
-    broad_summary = bool(re.search(r"\b(summar(?:y|ize|ise)|overview|key points|important information)\b|\bwhat is (?:this|the) (?:pdf|document) about\b|\btell me about (?:this|the) (?:pdf|document)\b", question, re.IGNORECASE))
+    broad_summary = bool(re.search(
+        r"\b(summar(?:y|ize|ise)|overview|key points|important information|explain(?:s|ed|ing)?|clarify|elaborate|break\s+(?:this|it)\s+down|walk\s+me\s+through)\b"
+        r"|\bwhat (?:is|does) (?:this|the|it) (?:pdf|document|file|say|mean)\b|\btell me about (?:this|the|it)\b|\bmore details\b",
+        question,
+        re.IGNORECASE,
+    ))
     if page_match:
         page_value = page_match.group(1).lower()
         page_words = {
@@ -1604,13 +1734,9 @@ def chat_with_pdf(pdf_path: Path, question: str, filename: str | None = None) ->
     sparse_response = sparse_document_text_response(chunks, document_page_count, question)
     if sparse_response:
         return sparse_response
-    broad_document_question = bool(re.search(
-        r"\b(?:what is|tell me about|describe) (?:this|the) (?:pdf|document)|\b(?:overview|summar(?:y|ize|ise))\b",
-        question,
-        re.IGNORECASE,
-    ))
-    if broad_document_question and chunks:
-        context_chunks = chunks[:24]
+    broad_document_question = is_broad_document_chat_query(question)
+    if (broad_summary or broad_document_question) and chunks:
+        context_chunks = _select_broad_summary_chunks(chunks, max_pages=16) if len(chunks) > 24 else chunks[:24]
         citation_chunks = context_chunks
     low_score_threshold = 0.15
     if is_short_document and (
@@ -1620,7 +1746,7 @@ def chat_with_pdf(pdf_path: Path, question: str, filename: str | None = None) ->
         # can suppress a one-off field label or identifier, so retain complete
         # document context while keeping citations limited to lexical support.
         context_chunks = chunks
-        citation_chunks = _query_supporting_chunks(chunks, question)
+        citation_chunks = chunks if (broad_summary or broad_document_question) else _query_supporting_chunks(chunks, question)
 
     if not context_chunks:
         extracted_chars = sum(len(re.sub(r"\s+", "", chunk.text)) for chunk in chunks)
@@ -1658,6 +1784,8 @@ def chat_with_pdf(pdf_path: Path, question: str, filename: str | None = None) ->
         answer = _offline_rag_fallback(system_prompt, user_prompt)
     else:
         answer = _guard_ai_output(call_llm(_PAPERPLANE_SYSTEM_PROMPT + " " + system_prompt, user_prompt, timeout_seconds=50))
+        if is_safety_classifier_output(answer):
+            answer = _offline_rag_fallback(system_prompt, user_prompt)
     if not citation_chunks:
         # The full short document was still supplied to the answering engine,
         # but unsupported questions must not receive fabricated answers or broad
@@ -1677,9 +1805,21 @@ def chat_with_pdf(pdf_path: Path, question: str, filename: str | None = None) ->
 
 
 def _is_document_question(question: str) -> bool:
-    """Route clear document references to retrieval; leave ordinary chat direct."""
+    """Route clear document and follow-up explanation references to retrieval."""
     q = question.lower().strip()
-    explicit = ("this document", "the document", "this pdf", "the pdf", "in the pdf", "in this pdf", "this file", "the file", "uploaded file", "in the file", "in this file", "attached pdf", "attached document", "according to", "what does the", "what does this", "on which page", "which page", "summarize this", "summarize the", "in my document", "from the document", "certificate number", "applicant name", "invoice number", "due date", "total amount", "line item", "account number", "contract date", "the deadline", "what is the deadline", "mission budget", "lead director", "launch window", "primary payload")
+    explicit = (
+        "this document", "the document", "this pdf", "the pdf", "in the pdf", "in this pdf",
+        "this file", "the file", "uploaded file", "in the file", "in this file",
+        "attached pdf", "attached document", "according to", "what does the", "what does this",
+        "what does it say", "on which page", "which page", "summarize this", "summarize the",
+        "in my document", "from the document", "explain me this", "explain this pdf",
+        "explain this document", "explain this file", "break this down", "walk me through",
+        "certificate number", "applicant name", "invoice number", "due date", "total amount",
+        "line item", "account number", "contract date", "the deadline", "what is the deadline",
+        "mission budget", "lead director", "launch window", "primary payload",
+    )
+    if re.search(r"\b(?:explain|clarify)\s+(?:me\s+)?(?:this|it)\s*(?:clearly|simply|briefly|in\s+detail|again|please)?[?.!]*$", q):
+        return True
     return bool(re.search(r"\bpage\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b", q)) or any(phrase in q for phrase in explicit)
 
 
@@ -1841,9 +1981,11 @@ def summarize_pdf(
                 system_prompt,
                 f"DOCUMENT CONTENT:\n\n{full_text}",
                 timeout_seconds=_bounded_document_timeout(deadline, SUMMARY_CALL_TIMEOUT_SECONDS),
-                max_attempts=3,
+                max_attempts=4,
                 temperature=0.0,
             )
+            if is_safety_classifier_output(summary):
+                raise RuntimeError("Provider returned safety-classifier JSON instead of an executive brief.")
         except Exception as error:
             logger.warning("Executive Brief provider failed for pages 1-%d; using local extractive fallback (%s)",
                            page_texts[-1][0], type(error).__name__)
@@ -1876,8 +2018,10 @@ def summarize_pdf(
                 timeout = _bounded_document_timeout(
                     deadline, SUMMARY_CALL_TIMEOUT_SECONDS, remaining_calls=remaining_calls
                 )
-                note = call_llm(system_prompt, chunk_prompt, timeout_seconds=timeout, max_attempts=3,
+                note = call_llm(system_prompt, chunk_prompt, timeout_seconds=timeout, max_attempts=4,
                                 temperature=0.0).strip()
+                if is_safety_classifier_output(note):
+                    raise RuntimeError("Provider returned safety-classifier JSON instead of section notes.")
             except Exception as error:
                 logger.warning("Executive Brief provider failed for pages %d-%d; using local extractive fallback (%s)",
                                first_page, last_page, type(error).__name__)
@@ -2677,8 +2821,10 @@ def _translate_text_batch(
             system_prompt,
             json.dumps(payload, ensure_ascii=False),
             timeout_seconds=timeout,
-            max_attempts=3,
+            max_attempts=4,
         )
+        if is_safety_classifier_output(response):
+            raise RuntimeError("Translation provider returned safety-classifier JSON instead of translations.")
     except Exception as error:
         # Preserve only the safe failure class/status; never expose provider bodies.
         status_match = re.search(r"\bHTTP\s+(\d{3})\b", str(error), re.IGNORECASE)
@@ -2830,12 +2976,15 @@ def translate_pdf_layout(
         rate_limit_triggered = threading.Event()
         completed_batches = 0
         _report_ai_progress(progress_callback, 15, f"Translating {len(batches)} document batches…")
-        with ThreadPoolExecutor(max_workers=TRANSLATION_MAX_PARALLEL_BATCHES,
+        max_workers = 1 if len(batches) > 12 else TRANSLATION_MAX_PARALLEL_BATCHES
+        with ThreadPoolExecutor(max_workers=max_workers,
                                 thread_name_prefix="translation") as pool:
             def run_batch(index_and_batch: tuple[int, list[tuple[int, str]]]):
                 idx, b = index_and_batch
                 if rate_limit_triggered.is_set():
-                    time.sleep(1.5)
+                    time.sleep(2.0)
+                elif len(batches) > 6 and idx > 1:
+                    time.sleep(0.2)
                 return _translate_text_batch(b, target_language, deadline=deadline)
 
             future_batches = {

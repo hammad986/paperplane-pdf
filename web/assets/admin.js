@@ -29,6 +29,9 @@
   let usersData = [];
   let waitlistData = [];
   let auditData = [];
+  let auditOffset = 0;
+  const auditLimit = 50;
+  let auditTotalCount = 0;
   let revenueData = null;
   let feedbackData = [];
   let feedbackRequestPending = false;
@@ -128,6 +131,12 @@
     if (tabAiBtn) tabAiBtn.addEventListener("click", () => switchTab("ai"));
     if (tabWaitlistBtn) tabWaitlistBtn.addEventListener("click", () => switchTab("waitlist"));
     if (tabAuditBtn) tabAuditBtn.addEventListener("click", () => switchTab("audit"));
+    document.getElementById("audit-prev-btn")?.addEventListener("click", () => {
+      if (auditOffset > 0) void fetchAuditPage(Math.max(0, auditOffset - auditLimit));
+    });
+    document.getElementById("audit-next-btn")?.addEventListener("click", () => {
+      if (auditOffset + auditLimit < auditTotalCount) void fetchAuditPage(auditOffset + auditLimit);
+    });
 
     // Quick filter pills for Users
     document.querySelectorAll(".filter-pills:not(.feedback-pills) .pill").forEach(pill => {
@@ -570,15 +579,18 @@
       usersData = usersObj.users || [];
       waitlistData = waitlistObj.entries || [];
       auditData = metrics.recent_audits || [];
+      auditOffset = 0;
+      auditTotalCount = Number(metrics.total_audits_count || auditData.length || 0);
 
       setElText("count-users", usersData.length);
       setElText("count-waitlist", waitlistData.length);
-      setElText("count-audit", auditData.length);
+      setElText("count-audit", auditTotalCount || auditData.length);
       setElText("count-feedback", feedbackData.length);
 
       applyFilters();
       renderWaitlist(waitlistData);
       renderAudits(auditData);
+      void fetchAuditPage(0);
       renderRevenue(revenueData);
       renderAiConfig(aiConfigData);
       renderAiHealth(aiHealth);
@@ -784,6 +796,7 @@
     clearInterval(feedbackTimer);
     feedbackTimer = null;
     if (tab === "sessions") void refreshAdminSessions();
+    if (tab === "audit") void fetchAuditPage(auditOffset);
     if (tab === "support") void refreshSupport();
     if (tab === "feedback") {
       void refreshFeedback();
@@ -933,8 +946,42 @@
     }).join("");
   }
 
+  async function fetchAuditPage(nextOffset = 0) {
+    if (!sessionToken) return;
+    try {
+      const safeOffset = Math.max(0, Number(nextOffset) || 0);
+      const resp = await fetch(`/api/admin/audit-summary?limit=${auditLimit}&offset=${safeOffset}`, {
+        headers: { "X-Admin-Session": sessionToken }, cache: "no-store"
+      });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      const logs = data.recent_activity || data.audits || [];
+      auditOffset = Number(data.offset ?? safeOffset);
+      auditTotalCount = Number(data.total_count ?? logs.length ?? 0);
+      auditData = logs;
+      setElText("count-audit", auditTotalCount || auditData.length);
+      if (currentTab === "audit") applyFilters();
+      else renderAudits(auditData);
+    } catch {}
+  }
+
   function renderAudits(list) {
     const tbody = document.getElementById("audit-tbody");
+    const info = document.getElementById("audit-page-info");
+    const prevBtn = document.getElementById("audit-prev-btn");
+    const nextBtn = document.getElementById("audit-next-btn");
+    if (info) {
+      const total = Math.max(auditTotalCount || 0, list.length);
+      if (!total) {
+        info.textContent = "0 security events";
+      } else {
+        const start = auditOffset + 1;
+        const end = auditOffset + list.length;
+        info.textContent = `Showing ${start}–${end} of ${total} events`;
+      }
+    }
+    if (prevBtn) prevBtn.disabled = auditOffset <= 0;
+    if (nextBtn) nextBtn.disabled = (auditOffset + auditLimit) >= (auditTotalCount || 0);
     if (!tbody) return;
     if (!list.length) {
       tbody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: var(--text-muted); padding: 30px;">No recent security events.</td></tr>';

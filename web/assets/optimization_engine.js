@@ -85,25 +85,26 @@
       ? window.setTimeout(() => controller.abort(new DOMException(`${action} timed out`, 'TimeoutError')), effectiveTimeout)
       : null;
 
+    const doFetch = async () => fetch(url, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers,
+      body: form,
+      signal: controller?.signal,
+    });
     let resp;
     try {
-      resp = await fetch(url, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers,
-        body: form,
-        signal: controller?.signal,
-      });
+      resp = await doFetch();
     } catch (err) {
       if (err?.name === 'AbortError' || err?.name === 'TimeoutError') {
         throw new Error(`${action} timed out after ${Math.round(effectiveTimeout / 1000)}s. Please try again.`, { cause: err });
       }
-      resp = await fetch(url, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers,
-        body: form,
-      });
+      // Retry once bounded by the SAME AbortController signal so aborted/timed-out requests never stall silently (ID 376).
+      await new Promise(resolve => setTimeout(resolve, 1200));
+      if (controller?.signal?.aborted) {
+        throw new Error(`${action} timed out after ${Math.round(effectiveTimeout / 1000)}s. Please try again.`, { cause: err });
+      }
+      resp = await doFetch();
     } finally {
       if (timer !== null) clearTimeout(timer);
       if (signal && onExternalAbort) signal.removeEventListener('abort', onExternalAbort);
@@ -185,8 +186,32 @@
     // 1. COMPRESSION MODAL & ENGINE
     // -------------------------------------------------------------------------
 
+    _activeStudioFile() {
+      return (window.PaperplaneEditor && window.PaperplaneEditor.editorState?.sourceFile) || this.currentFile || null;
+    }
+
+    _snapshotUnsavedEdits() {
+      const ed = window.PaperplaneEditor;
+      if (typeof ed?.editorState?.serialize !== 'function') return null;
+      const objs = ed.editorState.serialize();
+      if (!Array.isArray(objs) || !objs.length) return null;
+      return { objects: objs, count: objs.length };
+    }
+
+    _restoreUnsavedEdits(newFile, snapshot) {
+      const ed = window.PaperplaneEditor;
+      if (!snapshot || !snapshot.objects?.length || !ed) return 0;
+      if (typeof ed.restoreSerialized === 'function') {
+        ed.restoreSerialized(snapshot.objects);
+      }
+      try {
+        window.persistPaperplaneStudioEdits?.(newFile, ed.editorState.serialize());
+      } catch { /* ignore local edit persistence failure */ }
+      return snapshot.count || snapshot.objects.length;
+    }
+
     async openCompressModal(file = null) {
-      const targetFile = file || (window.PaperplaneEditor && window.PaperplaneEditor.editorState.sourceFile);
+      const targetFile = file || this._activeStudioFile();
       if (!targetFile) {
         window.showToast('Please open a PDF document in Studio first.', 'warning');
         return;
@@ -260,7 +285,9 @@
 
       if (applyBtn) {
         applyBtn.onclick = async () => {
-          if (!this.currentFile || applyBtn.disabled) return;
+          const activeFile = this._activeStudioFile();
+          if (!activeFile || applyBtn.disabled) return;
+          this.currentFile = activeFile;
           const chosenRadio = modal.querySelector('input[name="compress-preset"]:checked');
           const preset = chosenRadio ? chosenRadio.value : 'balanced';
 
@@ -275,10 +302,11 @@
           applyBtn.textContent = 'Compressing…';
           if (errorBox) { errorBox.hidden = true; errorBox.textContent = ''; }
           window.showToast(`Compressing PDF with ${preset} preset…`, 'info');
+          const unsavedSnapshot = this._snapshotUnsavedEdits();
 
           try {
             const form = new FormData();
-            form.append('file', this.currentFile);
+            form.append('file', activeFile);
             form.append('preset', preset);
             if (targetKb) form.append('target_size_kb', targetKb);
 
@@ -292,22 +320,26 @@
             const savedStr = formatBytes(origSize - outSize);
 
             const blob = await resp.blob();
-            const compressedName = this.currentFile.name;
+            const compressedName = activeFile.name;
             const newFile = new File([blob], compressedName, { type: 'application/pdf' });
             this.currentFile = newFile;
 
             if (window.loadDocumentIntoStudio) {
-              await window.loadDocumentIntoStudio(newFile, {
+              const loaded = await window.loadDocumentIntoStudio(newFile, {
                 pdfPassword: window.getPaperplaneStudioPassword?.() || undefined,
               });
+              if (!loaded) throw new Error('Compressed PDF could not be opened in Studio.');
             }
+            const preservedCount = this._restoreUnsavedEdits(newFile, unsavedSnapshot);
             modal.hidden = true;
             const feedback = document.getElementById('studio-download-feedback');
             if (feedback) {
               const dlUrl = URL.createObjectURL(blob);
               feedback.replaceChildren();
               const msgSpan = document.createElement('span');
-              msgSpan.textContent = `Compressed PDF (${formatBytes(blob.size)}) is open in Studio. `;
+              msgSpan.textContent = preservedCount
+                ? `Compressed PDF (${formatBytes(blob.size)}) is open in Studio (${preservedCount} unsaved annotation${preservedCount === 1 ? '' : 's'} preserved). `
+                : `Compressed PDF (${formatBytes(blob.size)}) is open in Studio. `;
               const link = document.createElement('a');
               link.href = dlUrl;
               link.download = compressedName;
@@ -342,7 +374,7 @@
     // -------------------------------------------------------------------------
 
     openOcrModal(file = null, selectedPages = null) {
-      const targetFile = file || (window.PaperplaneEditor && window.PaperplaneEditor.editorState.sourceFile);
+      const targetFile = file || this._activeStudioFile();
       if (!targetFile) {
         window.showToast('Please open a PDF document in Studio first.', 'warning');
         return;
@@ -406,7 +438,9 @@
 
       if (applyBtn) {
         applyBtn.onclick = async () => {
-          if (!this.currentFile || applyBtn.disabled) return;
+          const activeFile = this._activeStudioFile();
+          if (!activeFile || applyBtn.disabled) return;
+          this.currentFile = activeFile;
 
           const lang = document.getElementById('ocr-language-select')?.value || 'eng';
           const dpi = parseInt(document.getElementById('ocr-dpi-select')?.value || '150', 10);
@@ -422,10 +456,11 @@
           if (progressPct) progressPct.textContent = '35%';
           if (progressBar) progressBar.style.width = '35%';
           applyBtn.disabled = true;
+          const unsavedSnapshot = this._snapshotUnsavedEdits();
 
           try {
             const form = new FormData();
-            form.append('file', this.currentFile);
+            form.append('file', activeFile);
             form.append('language', lang);
             form.append('dpi', dpi);
 
@@ -439,26 +474,38 @@
 
             if (progressBar) progressBar.style.width = '60%';
             if (progressPct) progressPct.textContent = '60%';
+            if (progressStatus) progressStatus.textContent = `Recognizing text with Tesseract (${lang.toUpperCase()})...`;
 
-            const resp = await postStudioForm('/api/studio/ocr', form, 'OCR');
+            const resp = await postStudioForm('/api/studio/ocr', form, 'OCR', { timeoutMs: 120000 });
 
-            if (progressBar) progressBar.style.width = '100%';
-            if (progressPct) progressPct.textContent = '100%';
+            if (progressBar) progressBar.style.width = '90%';
+            if (progressPct) progressPct.textContent = '90%';
+            if (progressStatus) progressStatus.textContent = 'Loading searchable PDF into Studio…';
 
             const ocrdCount = resp.headers.get('X-Pages-OCRed') || '0';
             const charsCount = resp.headers.get('X-Extracted-Chars') || '0';
             const elapsed = resp.headers.get('X-Elapsed-Seconds') || '0';
 
             const blob = await resp.blob();
-            const newFile = new File([blob], this.currentFile.name, { type: 'application/pdf' });
+            const newFile = new File([blob], activeFile.name, { type: 'application/pdf' });
+            this.currentFile = newFile;
 
-            modal.hidden = true;
             if (window.loadDocumentIntoStudio) {
-              await window.loadDocumentIntoStudio(newFile, {
+              const loaded = await window.loadDocumentIntoStudio(newFile, {
                 pdfPassword: window.getPaperplaneStudioPassword?.() || undefined,
               });
+              if (!loaded) throw new Error('OCR completed, but the searchable PDF could not be opened in Studio.');
             }
-            window.showToast(`OCR completed in ${elapsed}s! ${ocrdCount} page(s) recognized (${charsCount} characters). Text is now searchable via Ctrl+F.`, 'success');
+            const preservedCount = this._restoreUnsavedEdits(newFile, unsavedSnapshot);
+            if (progressBar) progressBar.style.width = '100%';
+            if (progressPct) progressPct.textContent = '100%';
+            modal.hidden = true;
+            window.showToast(
+              preservedCount
+                ? `OCR completed in ${elapsed}s! ${ocrdCount} page(s) recognized (${charsCount} chars) · ${preservedCount} annotation(s) preserved.`
+                : `OCR completed in ${elapsed}s! ${ocrdCount} page(s) recognized (${charsCount} characters). Text is now searchable via Ctrl+F.`,
+              'success',
+            );
           } catch (err) {
             if (progressStatus) progressStatus.textContent = `OCR failed: ${err.message}. Your original PDF is unchanged. Retry when ready.`;
             if (progressPct) progressPct.textContent = 'Failed';
@@ -478,7 +525,7 @@
     // -------------------------------------------------------------------------
 
     openRepairModal(file = null) {
-      const targetFile = file || (window.PaperplaneEditor && window.PaperplaneEditor.editorState.sourceFile);
+      const targetFile = file || this._activeStudioFile();
       if (!targetFile) {
         window.showToast('Please open a PDF document in Studio first.', 'warning');
         return;
@@ -520,16 +567,19 @@
 
       if (applyBtn) {
         applyBtn.onclick = async () => {
-          if (!this.currentFile) return;
+          const activeFile = this._activeStudioFile();
+          if (!activeFile) return;
+          this.currentFile = activeFile;
           const chosenRadio = modal.querySelector('input[name="repair-mode"]:checked');
           const mode = chosenRadio ? chosenRadio.value : 'automatic';
 
           applyBtn.disabled = true;
           window.showToast(mode === 'validate_only' ? 'Inspecting PDF syntax...' : 'Executing document repair...', 'info');
+          const unsavedSnapshot = mode === 'validate_only' ? null : this._snapshotUnsavedEdits();
 
           try {
             const form = new FormData();
-            form.append('file', this.currentFile);
+            form.append('file', activeFile);
             form.append('mode', mode);
 
             const resp = await postStudioForm('/api/studio/repair', form, 'Repair');
@@ -561,14 +611,17 @@
             } else {
               const recovered = resp.headers.get('X-Recovered-Pages') || 'all';
               const blob = await resp.blob();
-              const newFile = new File([blob], this.currentFile.name, { type: 'application/pdf' });
+              const newFile = new File([blob], activeFile.name, { type: 'application/pdf' });
+              this.currentFile = newFile;
 
-              modal.hidden = true;
               if (window.loadDocumentIntoStudio) {
-                await window.loadDocumentIntoStudio(newFile, {
+                const loaded = await window.loadDocumentIntoStudio(newFile, {
                   pdfPassword: window.getPaperplaneStudioPassword?.() || undefined,
                 });
+                if (!loaded) throw new Error('Repaired PDF could not be opened in Studio.');
               }
+              this._restoreUnsavedEdits(newFile, unsavedSnapshot);
+              modal.hidden = true;
               window.showToast(`Document repaired! ${recovered} page(s) salvaged and restored.`, 'success');
             }
           } catch (err) {

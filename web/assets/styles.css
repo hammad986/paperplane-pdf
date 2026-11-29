@@ -11592,3 +11592,210 @@ body.dark-mode #summary-display {
   text-decoration: underline;
   text-underline-offset: 3px;
 }
+
+/* ID 463: Studio Server badge on server-backed dropdown actions */
+.studio-server-pill {
+  margin-left: auto;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  opacity: 0.78;
+}
+
+/* ID 465: Render header & sidebar skeleton pills on first paint instead of blank holes */
+.auth-pending .topbar-right {
+  position: relative;
+}
+.auth-pending .topbar-right::before {
+  content: "";
+  position: absolute;
+  inset: 6px 46px 6px auto;
+  width: min(210px, 42vw);
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgba(120, 130, 132, .12), rgba(120, 130, 132, .26), rgba(120, 130, 132, .12));
+  background-size: 200% 100%;
+  animation: auth-shell-shimmer 1.4s ease-in-out infinite;
+  pointer-events: none;
+}
+.auth-pending #quota-container {
+  position: relative;
+}
+.auth-pending #quota-text {
+  opacity: 0.85;
+}
+
+/* ID 475: High-contrast /download hero copy in light and dark themes */
+.download-hero-banner {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-light);
+}
+body.light-mode .download-hero-banner {
+  background: #f8fafc;
+  color: #0f172a;
+  border-color: #cbd5e1;
+}
+body.light-mode .download-hero-text h1,
+body.light-mode .download-hero-text h2,
+body.light-mode .download-hero-text h3 {
+  color: #0f172a;
+}
+body.light-mode .download-hero-text p {
+  color: #334155;
+}
+body.dark-mode .download-hero-banner,
+body:not(.light-mode) .download-hero-banner {
+  background: #162326;
+  color: #f1f5f9;
+  border-color: rgba(148, 163, 184, 0.25);
+}
+body.dark-mode .download-hero-text h1,
+body.dark-mode .download-hero-text h2,
+body.dark-mode .download-hero-text h3,
+body:not(.light-mode) .download-hero-text h1,
+body:not(.light-mode) .download-hero-text h2,
+body:not(.light-mode) .download-hero-text h3 {
+  color: #f8fafc;
+}
+body.dark-mode .download-hero-text p,
+body:not(.light-mode) .download-hero-text p {
+  color: #cbd5e1;
+}
+
+/* ID 474: Keep Scan to PDF compact in flow so #run-button fits inside standard desktop viewports without overlapping #options */
+.dynamic-workspace:has(#scan-camera-control:not([hidden])) {
+  padding-top: 8px !important;
+}
+#view-tool-desk:has(#scan-camera-control:not([hidden])) {
+  gap: 8px;
+}
+#view-tool-desk:has(#scan-camera-control:not([hidden])) .tool-desk-nav-bar {
+  margin-bottom: 0;
+  padding-block: 0 2px;
+}
+#view-tool-desk:has(#scan-camera-control:not([hidden])) .tool-hero-card {
+  padding: 10px 16px;
+}
+#view-tool-desk:has(#scan-camera-control:not([hidden])) .tool-hero-card h1 {
+  font-size: 20px;
+  margin-bottom: 2px;
+}
+#view-tool-desk:has(#scan-camera-control:not([hidden])) .tool-hero-card p {
+  font-size: 12.5px;
+  line-height: 1.35;
+}
+#view-tool-desk:has(#scan-camera-control:not([hidden])) .tool-hero-meta-row {
+  margin-bottom: 2px !important;
+}
+#job-form:has(#scan-camera-control:not([hidden])) {
+  display: grid;
+  gap: 8px;
+}
+#job-form:has(#scan-camera-control:not([hidden])) .dropzone {
+  padding-block: 8px;
+  gap: 3px;
+}
+#job-form:has(#scan-camera-control:not([hidden])) .drop-icon-circle {
+  width: 30px;
+  height: 30px;
+  margin-bottom: 2px;
+}
+#job-form:has(#scan-camera-control:not([hidden])) .dropzone h2 {
+  font-size: 15px;
+  margin-bottom: 1px;
+}
+#job-form:has(#scan-camera-control:not([hidden])) .dropzone p {
+  margin-bottom: 2px;
+}
+#job-form:has(#scan-camera-control:not([hidden])) .scan-camera-control {
+  margin-block: 2px;
+  gap: 4px 10px;
+}
+#job-form:has(#scan-camera-control:not([hidden])) .scan-camera-control .btn-secondary-action {
+  min-height: 36px;
+  padding: 6px 12px;
+}
+#job-form:has(#scan-camera-control:not([hidden])) .options-panel {
+  padding: 8px 14px;
+  gap: 6px;
+}
+#job-form:has(#scan-camera-control:not([hidden])) .option-field {
+  gap: 3px;
+}
+#job-form:has(#scan-camera-control:not([hidden])) .action-bar {
+  margin-top: 0;
+  padding-block: 0;
+}
+.studio-toolbar .zoom-select {
+  min-width: 82px !important;
+  width: auto !important;
+  padding-inline: 8px 22px !important;
+}
+.tool-desk-container {
+  padding-bottom: 24px;
+}
+
+/* ID 470: Wrap Studio top toolbar cleanly at 901px–1240px so buttons never clip */
+@media (min-width: 901px) and (max-width: 1240px) {
+  html.studio-active body .studio-toolbar .studio-primary-ribbon,
+  html.studio-active body .studio-toolbar .studio-sub-ribbon {
+    display: flex !important;
+    flex-flow: row wrap !important;
+    align-items: center !important;
+    justify-content: flex-start !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    gap: 6px !important;
+    padding: 6px 10px !important;
+  }
+  html.studio-active body .studio-toolbar .studio-primary-ribbon > *,
+  html.studio-active body .studio-toolbar .studio-sub-ribbon > * {
+    flex: 0 0 auto !important;
+    max-width: none !important;
+    overflow: visible !important;
+    text-overflow: clip !important;
+    white-space: nowrap !important;
+  }
+  html.studio-active body .studio-toolbar .studio-divider {
+    display: none !important;
+  }
+}
+
+/* ID 486: Mobile 390px header breathing room, search sizing, empty Studio compaction, and healthy tap targets */
+@media (max-width: 900px) {
+  .mobile-view-pill {
+    max-width: min(30vw, 120px) !important;
+    padding: 6px 8px !important;
+  }
+  .mobile-brand {
+    min-height: 40px !important;
+    display: inline-flex !important;
+    align-items: center !important;
+  }
+  .tool-desk-search-wrap input {
+    font-size: 14px;
+  }
+  .tool-desk-directory-filters .filter-pill,
+  .tool-desk-nav-bar .btn-back-home,
+  .seo-related-link,
+  .topbar-action-btn,
+  .mobile-nav-btn {
+    min-height: 40px !important;
+  }
+  html.studio-active body .studio-main-viewport:has(.studio-empty-state) .studio-toolbar {
+    overflow: hidden;
+  }
+  html.studio-active body .studio-main-viewport:has(.studio-empty-state) .studio-sub-ribbon {
+    display: none !important;
+  }
+  html.studio-active body .studio-main-viewport:has(.studio-empty-state) .studio-primary-ribbon {
+    min-height: 44px !important;
+    height: 44px !important;
+    padding: 3px 6px !important;
+  }
+}

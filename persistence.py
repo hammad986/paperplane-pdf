@@ -23,7 +23,8 @@ from config import (
     PAYMENT_GATEWAY_FEE_PERCENT, PAYMENT_GATEWAY_FEE_GST_PERCENT, BLUESMINDS_API_KEY,
     BLUESMINDS_BASE_URL, BLUESMINDS_MODEL, GEMINI_API_KEY, GEMINI_MODEL,
     SESSION_SECRET_KEY,
-    OPENAI_API_KEY, AI_PROVIDER
+    OPENAI_API_KEY, AI_PROVIDER,
+    NVIDIA_API_KEY, NVIDIA_BASE_URL, NVIDIA_PRIMARY_MODEL, NVIDIA_FALLBACK_MODEL,
 )
 
 
@@ -425,13 +426,21 @@ def record_audit_event(
     return log_id
 
 
-def get_recent_audit_logs(limit: int = 50) -> list[dict]:
+def get_recent_audit_logs(limit: int = 50, offset: int = 0) -> list[dict]:
+    safe_limit = max(1, min(500, int(limit or 50)))
+    safe_offset = max(0, int(offset or 0))
     with closing(connect()) as connection:
         rows = connection.execute(
-            "SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT ?",
-            (limit,)
+            "SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            (safe_limit, safe_offset)
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def get_audit_logs_count() -> int:
+    with closing(connect()) as connection:
+        row = connection.execute("SELECT COUNT(*) as cnt FROM audit_logs").fetchone()
+        return int(row["cnt"]) if row else 0
 
 
 def verify_user_credentials(email: str, password: str) -> dict | None:
@@ -1263,8 +1272,11 @@ def verify_api_key(raw_key: str) -> str | None:
         ).fetchone()
         if not row:
             return None
-        connection.execute("UPDATE api_keys SET last_used_at = ? WHERE id = ?", (time.time(), row["id"]))
-        connection.commit()
+        try:
+            connection.execute("UPDATE api_keys SET last_used_at = ? WHERE id = ?", (time.time(), row["id"]))
+            connection.commit()
+        except sqlite3.OperationalError:
+            pass
         return row["user_id"]
 
 
@@ -1277,29 +1289,46 @@ def authenticate(token: str | None) -> str | None:
         return verify_api_key(token)
 
     token_hash = hashlib.sha256(token.encode()).hexdigest()
-    with closing(connect()) as connection:
-        row = connection.execute(
-            "SELECT user_id, expires_at FROM sessions WHERE token_hash = ?",
-            (token_hash,)
-        ).fetchone()
-        now = time.time()
-        if not row or row["expires_at"] < now:
-            return None
-        # Sliding session extension: keep active users logged in reliably without waiting for expiry (ID 452).
-        if row["expires_at"] - now < (13 * 24 * 3600):
-            connection.execute(
-                "UPDATE sessions SET expires_at = ? WHERE token_hash = ?",
-                (now + (14 * 24 * 3600), token_hash),
-            )
-            connection.commit()
-        user = connection.execute("SELECT last_seen_at FROM users WHERE id = ?", (row["user_id"],)).fetchone()
-        if user and (user["last_seen_at"] or 0) < now - 60:
-            connection.execute(
-                "UPDATE users SET last_seen_at = ? WHERE id = ? AND COALESCE(last_seen_at, 0) < ?",
-                (now, row["user_id"], now - 60),
-            )
-            connection.commit()
-        return row["user_id"]
+    last_error: sqlite3.OperationalError | None = None
+    for attempt in range(4):
+        try:
+            with closing(connect()) as connection:
+                row = connection.execute(
+                    "SELECT user_id, expires_at FROM sessions WHERE token_hash = ?",
+                    (token_hash,)
+                ).fetchone()
+                now = time.time()
+                if not row or row["expires_at"] < now:
+                    return None
+                user_id = row["user_id"]
+                # Best-effort sliding extension & presence timestamp: transient SQLite write
+                # contention across workers must NEVER invalidate a valid signed-in session (ID 452).
+                try:
+                    if row["expires_at"] - now < (13 * 24 * 3600):
+                        connection.execute(
+                            "UPDATE sessions SET expires_at = ? WHERE token_hash = ?",
+                            (now + (14 * 24 * 3600), token_hash),
+                        )
+                        connection.commit()
+                    user = connection.execute("SELECT last_seen_at FROM users WHERE id = ?", (user_id,)).fetchone()
+                    if user and (user["last_seen_at"] or 0) < now - 60:
+                        connection.execute(
+                            "UPDATE users SET last_seen_at = ? WHERE id = ? AND COALESCE(last_seen_at, 0) < ?",
+                            (now, user_id, now - 60),
+                        )
+                        connection.commit()
+                except sqlite3.OperationalError:
+                    pass
+                return user_id
+        except sqlite3.OperationalError as exc:
+            last_error = exc
+            if attempt < 3:
+                time.sleep(0.05 * (attempt + 1))
+                continue
+            raise
+    if last_error is not None:
+        raise last_error
+    return None
 
 
 def create_job(operation: str, user_id: str | None, ttl: int, guest_token: str | None = None) -> tuple[str, str | None]:
@@ -2122,9 +2151,10 @@ def admin_get_extended_analytics() -> dict:
         ).fetchall()
         top_operations = [{"operation": r["operation"], "count": r["cnt"]} for r in op_rows]
 
-        # Recent audit logs (last 10 events)
+        # Recent audit logs (up to 50 events for initial dashboard view)
+        total_audits_count = int(connection.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0] or 0)
         audit_rows = connection.execute(
-            "SELECT event_type, email, ip_address, created_at, details FROM audit_logs ORDER BY created_at DESC LIMIT 10"
+            "SELECT event_type, email, ip_address, created_at, details FROM audit_logs ORDER BY created_at DESC LIMIT 50"
         ).fetchall()
         recent_audits = [dict(r) for r in audit_rows]
 
@@ -2149,6 +2179,7 @@ def admin_get_extended_analytics() -> dict:
         "waitlist_platforms": waitlist_platforms,
         "top_operations": top_operations,
         "recent_audits": recent_audits,
+        "total_audits_count": total_audits_count,
     }
 
 
@@ -2599,6 +2630,7 @@ AI_PROVIDER_DEFAULTS = {
     "anthropic": "https://api.anthropic.com",
     "gemini": "https://generativelanguage.googleapis.com",
     "deepseek": "https://api.deepseek.com/v1",
+    "nvidia": NVIDIA_BASE_URL or "https://integrate.api.nvidia.com/v1",
 }
 AI_PROVIDER_HOSTS = {
     "bluesminds": {"api.bluesminds.com"},
@@ -2606,6 +2638,7 @@ AI_PROVIDER_HOSTS = {
     "anthropic": {"api.anthropic.com"},
     "gemini": {"generativelanguage.googleapis.com"},
     "deepseek": {"api.deepseek.com"},
+    "nvidia": {"integrate.api.nvidia.com"},
 }
 
 
@@ -2658,6 +2691,8 @@ def _ai_settings_fernet():
 def _default_ai_provider() -> str:
     if BLUESMINDS_API_KEY:
         return "bluesminds"
+    if NVIDIA_API_KEY:
+        return "nvidia"
     if GEMINI_API_KEY:
         return "gemini"
     if OPENAI_API_KEY:
@@ -2666,6 +2701,8 @@ def _default_ai_provider() -> str:
 
 
 def _environment_ai_key(provider: str) -> str:
+    if provider == "nvidia":
+        return NVIDIA_API_KEY or os.getenv("NVIDIA_API_KEY", "").strip()
     if provider == "gemini":
         return GEMINI_API_KEY or os.getenv("GEMINI_API_KEY", "").strip()
     if provider == "bluesminds":
@@ -2907,7 +2944,12 @@ def get_runtime_ai_credentials() -> dict:
     provider = settings.get("AI_PROVIDER") or _default_ai_provider()
     if provider not in AI_PROVIDER_DEFAULTS:
         raise RuntimeError("The configured AI provider is not supported.")
-    model = settings.get("AI_MODEL") or (GEMINI_MODEL if provider == "gemini" else BLUESMINDS_MODEL if provider == "bluesminds" else "")
+    model = settings.get("AI_MODEL") or (
+        GEMINI_MODEL if provider == "gemini"
+        else BLUESMINDS_MODEL if provider == "bluesminds"
+        else NVIDIA_PRIMARY_MODEL if provider == "nvidia"
+        else ""
+    )
     base_url = settings.get("AI_BASE_URL") or AI_PROVIDER_DEFAULTS[provider]
     base_url = _validate_ai_base_url(provider, base_url)
     return {
@@ -2921,7 +2963,7 @@ def get_runtime_ai_credentials() -> dict:
 
 _AI_PROVIDER_HEALTH_STATUSES = {"not_checked", "available", "rate_limited", "unavailable", "invalid_response"}
 _AI_PROVIDER_HEALTH_FAILURES = {None, "rate_limit", "network", "invalid_response", "provider_error"}
-_AI_PROVIDER_HEALTH_PROVIDERS = {"bluesminds", "openai_compatible", "openrouter", "anthropic", "gemini", "deepseek", "unavailable"}
+_AI_PROVIDER_HEALTH_PROVIDERS = {"bluesminds", "openai_compatible", "openrouter", "anthropic", "gemini", "deepseek", "nvidia", "unavailable"}
 
 
 def set_ai_provider_health_status(status: dict) -> None:

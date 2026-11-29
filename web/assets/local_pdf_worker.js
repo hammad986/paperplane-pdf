@@ -102,6 +102,67 @@ function zipPages(files, extension = 'pdf', pageNumbers = null) {
   return new Blob([...content, ...central, end.buffer], { type: 'application/zip' });
 }
 
+function outputFilenameFromSource(options, suffix, ext = 'pdf') {
+  const rawName = String(options?.originalFilename || '').replace(/\\/g, '/').split('/').pop() || '';
+  const stem = rawName.replace(/\.[^/.]+$/, '').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^[._-]+|[._-]+$/g, '') || 'document';
+  return `${stem}_${suffix}.${ext}`;
+}
+
+function unescapePdfLiteral(raw) {
+  return String(raw || '')
+    .replace(/\\([nrtbf()\\])/g, (_, ch) => ({ n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', '(': '(', ')': ')', '\\': '\\' }[ch] || ch))
+    .replace(/\\([0-7]{1,3})/g, (_, oct) => String.fromCharCode(parseInt(oct, 8)));
+}
+
+function parsePdfDateString(raw) {
+  const clean = String(raw || '').trim();
+  if (!clean) return null;
+  const iso = new Date(clean);
+  if (Number.isFinite(iso.getTime())) return iso;
+  const m = /^D:(\d{4})(\d{2})?(\d{2})?(\d{2})?(\d{2})?(\d{2})?(Z|[+-]\d{2}'?\d{2}'?)?/.exec(clean);
+  if (!m) return null;
+  const yr = m[1], mo = m[2] || '01', dy = m[3] || '01', hh = m[4] || '00', mm = m[5] || '00', ss = m[6] || '00';
+  let tz = 'Z';
+  if (m[7] && m[7] !== 'Z') {
+    const tzm = /^([+-])(\d{2})'?(\d{2})'?$/.exec(m[7]);
+    if (tzm) tz = `${tzm[1]}${tzm[2]}:${tzm[3]}`;
+  }
+  const parsed = new Date(`${yr}-${mo}-${dy}T${hh}:${mm}:${ss}${tz}`);
+  return Number.isFinite(parsed.getTime()) ? parsed : null;
+}
+
+function scanRawPdfInfoProvenance(bytes) {
+  const found = {};
+  try {
+    const raw = new TextDecoder('latin1').decode(bytes);
+    const matches = [...raw.matchAll(/\/(Creator|Producer|CreationDate|ModDate)\s*\(([^()\\]*(?:\\.[^()\\]*)*)\)/g)];
+    for (const m of matches) {
+      const keyMap = { Creator: 'creator', Producer: 'producer', CreationDate: 'creation_date', ModDate: 'modification_date' };
+      const mapped = keyMap[m[1]];
+      if (mapped && !found[mapped]) found[mapped] = unescapePdfLiteral(m[2]).trim();
+    }
+  } catch { /* ignore raw byte scan errors */ }
+  return found;
+}
+
+function recoverOrphanInfoDict(pdf) {
+  try {
+    if (pdf?.context?.trailerInfo?.Info) return;
+    const { PDFName, PDFDict } = self.PDFLib;
+    const provenanceNames = ['Producer', 'Creator', 'CreationDate', 'ModDate', 'Title', 'Author', 'Subject', 'Keywords'].map(k => PDFName.of(k));
+    const typeKey = PDFName.of('Type');
+    for (const [ref, obj] of pdf.context.enumerateIndirectObjects()) {
+      if (!(obj instanceof PDFDict)) continue;
+      if (obj.has(typeKey)) continue;
+      const hits = provenanceNames.filter(k => obj.has(k)).length;
+      if (hits >= 1 && (obj.has(PDFName.of('Producer')) || obj.has(PDFName.of('Creator')) || obj.has(PDFName.of('CreationDate')) || hits >= 2)) {
+        pdf.context.trailerInfo.Info = ref;
+        break;
+      }
+    }
+  } catch { /* keep default trailer Info behavior */ }
+}
+
 async function transform({ operation, files, options }) {
   if (operation === 'annotate') {
     const annotations = options?.annotations;
@@ -136,7 +197,7 @@ async function transform({ operation, files, options }) {
       annotation.set(PDFName.of('QuadPoints'), context.obj([x1, y2, x2, y2, x1, y1, x2, y1]));
       page.node.addAnnot(context.register(annotation));
     }
-    return { filename: 'annotated.pdf', output: await pdf.save() };
+    return { filename: outputFilenameFromSource(options, 'annotated'), output: await pdf.save() };
   }
   if (operation === 'grayscale_pages') {
     const pageSizes = options?.pageSizes;
@@ -155,7 +216,7 @@ async function transform({ operation, files, options }) {
       const page = result.addPage([width, height]);
       page.drawImage(image, { x: 0, y: 0, width, height });
     }
-    return { filename: 'grayscale.pdf', output: await result.save() };
+    return { filename: outputFilenameFromSource(options, 'grayscale'), output: await result.save() };
   }
   if (operation === 'zip_jpg') {
     if (!files.length || files.length > 200) throw new Error('Convert 1–200 pages in your browser, or choose Server Processing.');
@@ -261,12 +322,31 @@ async function transform({ operation, files, options }) {
     return { filename: 'text-stamped.pdf', output: await pdf.save() };
   }
   if (operation === 'metadata') {
+    // Recover incremental /XRef-stream orphaned /Info dicts before reading or editing (ID 333).
+    recoverOrphanInfoDict(pdf);
     const infoDict = pdf.getInfoDict();
+    const preservedInfoObjects = {};
+    for (const rawKey of ['Creator', 'Producer', 'CreationDate', 'ModDate', 'Keywords', 'Trapped']) {
+      try {
+        const keyName = PDFName.of(rawKey);
+        if (infoDict.has(keyName)) preservedInfoObjects[rawKey] = infoDict.get(keyName);
+      } catch { /* ignore lookup failure */ }
+    }
     const extractXmpProvenance = () => {
       try {
         const metaRef = pdf.catalog.lookup(PDFName.of('Metadata'));
         if (!metaRef || typeof metaRef.getContents !== 'function') return {};
-        const rawBytes = PDFLib.decodePDFRawStream ? PDFLib.decodePDFRawStream(metaRef).decode() : metaRef.getContents();
+        let rawBytes;
+        if (PDFLib.decodePDFRawStream) {
+          const decoded = PDFLib.decodePDFRawStream(metaRef);
+          rawBytes = typeof decoded.getBytes === 'function'
+            ? decoded.getBytes()
+            : typeof decoded.decode === 'function'
+              ? decoded.decode()
+              : metaRef.getContents();
+        } else {
+          rawBytes = metaRef.getContents();
+        }
         const xml = new TextDecoder('utf-8', { fatal: false }).decode(rawBytes);
         const tagVal = re => {
           const m = re.exec(xml);
@@ -282,11 +362,12 @@ async function transform({ operation, files, options }) {
         return {};
       }
     };
+    const rawFallback = scanRawPdfInfoProvenance(files[0]);
     const xmpFallback = extractXmpProvenance();
-    const prevCreator = pdf.getCreator() || xmpFallback.creator || '';
-    const prevProducer = pdf.getProducer() || xmpFallback.producer || '';
-    const prevCreationDate = pdf.getCreationDate() || (xmpFallback.creation_date ? new Date(xmpFallback.creation_date) : null);
-    const prevModDate = pdf.getModificationDate() || (xmpFallback.modification_date ? new Date(xmpFallback.modification_date) : null);
+    const prevCreator = pdf.getCreator() || rawFallback.creator || xmpFallback.creator || '';
+    const prevProducer = pdf.getProducer() || rawFallback.producer || xmpFallback.producer || '';
+    const prevCreationDate = pdf.getCreationDate() || parsePdfDateString(rawFallback.creation_date) || parsePdfDateString(xmpFallback.creation_date);
+    const prevModDate = pdf.getModificationDate() || parsePdfDateString(rawFallback.modification_date) || parsePdfDateString(xmpFallback.modification_date);
 
     const keyMap = { title: ['setTitle', 'Title'], author: ['setAuthor', 'Author'], subject: ['setSubject', 'Subject'] };
     for (const [key, [setter, pdfKey]] of Object.entries(keyMap)) {
@@ -306,6 +387,11 @@ async function transform({ operation, files, options }) {
     if (prevModDate instanceof Date && Number.isFinite(prevModDate.getTime())) {
       pdf.setModificationDate(prevModDate);
     }
+    for (const [rawKey, rawVal] of Object.entries(preservedInfoObjects)) {
+      try {
+        if (rawVal) infoDict.set(PDFName.of(rawKey), rawVal);
+      } catch { /* retain setter value */ }
+    }
     const dateString = date => date instanceof Date && Number.isFinite(date.getTime()) ? date.toISOString() : '';
     const output_metadata = {
       title: pdf.getTitle() || '', author: pdf.getAuthor() || '', subject: pdf.getSubject() || '',
@@ -316,7 +402,7 @@ async function transform({ operation, files, options }) {
       modification_date: dateString(pdf.getModificationDate()) || dateString(prevModDate),
       page_count: count,
     };
-    return { filename: 'metadata-updated.pdf', output: await pdf.save({ updateMetadata: false }), output_metadata };
+    return { filename: outputFilenameFromSource(options, 'metadata'), output: await pdf.save({ updateMetadata: false }), output_metadata };
   }
   if (operation === 'forms') {
     let fields = options.fields;
@@ -366,11 +452,11 @@ async function transform({ operation, files, options }) {
     }
     const form = pdf.getForm();
     form.flatten();
-    return { filename: 'flattened.pdf', output: await pdf.save() };
+    return { filename: outputFilenameFromSource(options, 'flattened'), output: await pdf.save() };
   }
   if (operation === 'rotate') {
     pdf.getPages().forEach(page => page.setRotation(degrees(page.getRotation().angle + options.degrees)));
-    return { filename: 'rotated.pdf', output: await pdf.save() };
+    return { filename: outputFilenameFromSource(options, 'rotated'), output: await pdf.save() };
   }
   if (operation === 'watermark') {
     if (options.watermarkImageSelected) {
@@ -407,7 +493,7 @@ async function transform({ operation, files, options }) {
           opacity,
         });
       }
-      return { filename: 'watermarked.pdf', output: await pdf.save() };
+      return { filename: outputFilenameFromSource(options, 'watermarked'), output: await pdf.save() };
     }
     const label = String(options.text || '').trim();
     if (!label) throw new Error('Please provide watermark text.');
@@ -449,7 +535,7 @@ async function transform({ operation, files, options }) {
         setFontAndSize(fontKey, fontSize), setTextRenderingMode(TextRenderingMode.FillAndOutline),
         setTextMatrix(cosine, sine, -sine, cosine, x, y), showText(encoded), endText(), popGraphicsState());
     }
-    return { filename: 'watermarked.pdf', output: await pdf.save() };
+    return { filename: outputFilenameFromSource(options, 'watermarked'), output: await pdf.save() };
   }
   if (operation === 'page_numbers') {
     if (!count) throw new Error('This PDF has no pages to number.');
@@ -494,7 +580,7 @@ async function transform({ operation, files, options }) {
         setTextMatrix(Math.cos(rad), Math.sin(rad), -Math.sin(rad), Math.cos(rad), ...point),
         showText(font.encodeText(label)), endText(), popGraphicsState());
     }
-    return { filename: 'page-numbered.pdf', output: await pdf.save() };
+    return { filename: outputFilenameFromSource(options, 'page_numbered'), output: await pdf.save() };
   }
   if (operation === 'crop') {
     const margins = Object.fromEntries(['left', 'top', 'right', 'bottom'].map(side => {
@@ -516,23 +602,23 @@ async function transform({ operation, files, options }) {
       if (width <= 0 || height <= 0) throw new Error('Crop margins must leave a visible area on every page.');
       page.setCropBox(box.x + mapped.left, box.y + mapped.bottom, width, height);
     }
-    return { filename: 'cropped.pdf', output: await pdf.save() };
+    return { filename: outputFilenameFromSource(options, 'cropped'), output: await pdf.save() };
   }
   if (operation === 'split' && options.splitMode === 'all_pages') {
     if (count > 1000) throw new Error('For a ZIP over 1,000 pages, choose Server Processing.');
     const pages = [];
     for (let index = 0; index < count; index++) pages.push(await copyPages(pdf, [index]));
-    return { filename: 'split-pages.zip', output: zipPages(pages) };
+    return { filename: outputFilenameFromSource(options, 'split_pages', 'zip'), output: zipPages(pages) };
   }
   const selected = pageIndices(options.pages, count);
   if (operation === 'remove') {
     const removed = new Set(selected);
     const kept = pdf.getPageIndices().filter(index => !removed.has(index));
-    return { filename: 'removed-pages.pdf', output: await copyPages(pdf, kept) };
+    return { filename: outputFilenameFromSource(options, 'removed_pages'), output: await copyPages(pdf, kept) };
   }
   if (operation === 'organize' && selected.length !== count) throw new Error('Enter each page exactly once to set the order.');
   return {
-    filename: operation === 'organize' ? 'organized.pdf' : 'extracted-pages.pdf',
+    filename: outputFilenameFromSource(options, operation === 'organize' ? 'organized' : 'extracted_pages'),
     output: await copyPages(pdf, selected),
   };
 }

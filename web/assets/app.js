@@ -56,7 +56,39 @@ const state = {
 
 const CLIENT_SIDE_SUPPORTED_OPERATIONS = new Set(['merge', 'split', 'remove', 'rotate', 'organize', 'scan_pdf', 'jpg_to_pdf', 'pdf_to_jpg', 'grayscale', 'forms', 'flatten', 'metadata', 'pdf_to_text', 'pdf_to_markdown', 'pdf_to_word', 'page_numbers', 'crop', 'watermark', 'edit', 'sign', 'compare', 'annotate']);
 const CLIENT_SIDE_IMAGE_OPERATIONS = new Set(['photo_compress', 'photo_resize', 'photo_merge', 'photo_resizer']);
+const SERVER_DEFAULT_OPERATIONS = new Set(['pdf_to_word']);
 const PROCESSING_MODE_KEY = 'paperplane-pdf-processing-mode';
+const LOCAL_WORD_OPTIN_KEY = 'paperplane-local-word-optin';
+
+function withBrowserTimeout(promise, ms = 15000, message = 'Browser operation timed out after 15s. Choose Server Processing to continue.') {
+  let timerId = null;
+  return Promise.race([
+    Promise.resolve(promise).finally(() => { if (timerId) clearTimeout(timerId); }),
+    new Promise((_, reject) => {
+      timerId = setTimeout(() => reject(new Error(message)), ms);
+    }),
+  ]);
+}
+
+async function checkDailyQuotaBeforeUpload(signal) {
+  if (isPaidTierData(state.user) || isPaidTierData(state.billing)) return { allowed: true };
+  try {
+    const resp = await paperplaneNativeFetch('/api/quota/check', {
+      credentials: 'same-origin',
+      cache: 'no-store',
+      signal,
+    });
+    if (!resp.ok) return { allowed: true };
+    const info = await resp.json();
+    if (info && info.tier) {
+      updateBillingUI({ ...(state.billing || {}), ...info });
+    }
+    return info || { allowed: true };
+  } catch (err) {
+    if (err?.name === 'AbortError') throw err;
+    return { allowed: true };
+  }
+}
 const MAX_PHOTO_BATCH = 12;
 const externalSdkPromises = new Map();
 function loadExternalSdk(src, isReady, timeoutMs = 15000) {
@@ -491,16 +523,17 @@ async function restoreAiWorkspace() {
             state.files = [file];
             state.filesOrigin = 'ai';
           }
-          state.aiConversation = savedChat;
+          state.aiConversation = Array.isArray(savedChat) ? [...savedChat] : [];
           updateAiDocBar();
           renderAiConversation(state.aiConversation);
+          const emptyEl = $('#ai-empty-state');
+          if (emptyEl) emptyEl.hidden = Boolean(state.files.length || state.aiConversation.length);
+          const chatBox = $('#chat-messages');
+          if (chatBox) requestAnimationFrame(() => { chatBox.scrollTop = chatBox.scrollHeight; });
           rememberLocalWork(file?.name || 'AI chat', 'ai');
           resumeBtn.hidden = true;
-          if (restoredText) {
-            restoredText.textContent = file
-              ? `Last document restored from your previous session: ${file.name}`
-              : 'Last AI chat restored from your previous session.';
-          }
+          restoredBanner.hidden = true;
+          showToast(file ? `Restored ${file.name} and your AI session.` : 'Restored your previous AI conversation.', 'success');
         };
       }
       restoredBanner.hidden = false;
@@ -528,14 +561,9 @@ async function restoreStudioWorkspace() {
   const restoreEpoch = studioWorkspaceEpoch;
   studioRestorePromise = (async () => {
     try {
+      let hadUnsavedFlag = false;
       try {
-        if (sessionStorage.getItem(studioUnsavedSessionKey()) === '1') {
-          showToast('The last Studio change was not saved in this browser. Reopen your exported PDF.', 'warning', 7000);
-          showStudioEmptyState();
-          const hint = $('#studio-canvas-area .studio-empty-state p');
-          if (hint) hint.textContent = 'The last Studio change was not saved in this browser. Reopen your exported PDF.';
-          return false;
-        }
+        hadUnsavedFlag = sessionStorage.getItem(studioUnsavedSessionKey()) === '1';
       } catch { /* Storage may be unavailable. */ }
       let saved = pendingStudioRestore;
       if (!saved) {
@@ -545,8 +573,24 @@ async function restoreStudioWorkspace() {
           ]);
           let sessionPosition = null;
           try { sessionPosition = JSON.parse(sessionStorage.getItem(studioPositionSessionKey()) || 'null'); } catch { /* ignore corrupt tab state */ }
-          if (file) saved = { file, position: sessionPosition || position, edits };
+          if (file) {
+            saved = { file, position: sessionPosition || position, edits };
+            if (hadUnsavedFlag) {
+              try { sessionStorage.removeItem(studioUnsavedSessionKey()); } catch { /* ignore */ }
+              hadUnsavedFlag = false;
+            }
+          }
         } catch (error) { console.warn('Paperplane could not read saved Studio work:', error); }
+      } else if (hadUnsavedFlag) {
+        try { sessionStorage.removeItem(studioUnsavedSessionKey()); } catch { /* ignore */ }
+        hadUnsavedFlag = false;
+      }
+      if (!saved && hadUnsavedFlag) {
+        showToast('The last Studio change was not saved in this browser. Reopen your exported PDF.', 'warning', 7000);
+        showStudioEmptyState();
+        const hint = $('#studio-canvas-area .studio-empty-state p');
+        if (hint) hint.textContent = 'The last Studio change was not saved in this browser. Reopen your exported PDF.';
+        return false;
       }
       if (restoreEpoch !== studioWorkspaceEpoch) return false;
       if (!saved) return false;
@@ -2072,7 +2116,12 @@ function renderSidebarTools() {
     toolKeys = (CATEGORY_MAP[cat] || []).filter(key => !AI_WORKSPACE_FEATURE_OPERATIONS.has(key));
   }
 
-  container.innerHTML = toolKeys.map(key => {
+  let extraAiLink = '';
+  if (cat === 'AI') {
+    extraAiLink = `<button type="button" class="sidebar-tool-item" data-workspace-view="ai" style="border-style:dashed;">Open AI Intelligence (Chat, Smart Metadata, Brief)</button>`;
+  }
+
+  container.innerHTML = extraAiLink + toolKeys.map(key => {
     const item = state.operations[key] || { label: key };
     const isActive = key === state.operation;
     return `
@@ -2537,6 +2586,11 @@ function selectOperation(op, switchToDesk = true, preserveOpenCloudModal = false
     }
   }
   const item = state.operations[op] || { label: op, accept: 'pdf', category: 'Organize PDF' };
+  const matchingCategory = Object.keys(CATEGORY_MAP).find(cat => cat !== 'All' && CATEGORY_MAP[cat].includes(op));
+  if (matchingCategory) {
+    state.category = matchingCategory;
+    $$('.nav-category-tab').forEach(btn => btn.classList.toggle('active', btn.dataset.category === matchingCategory));
+  }
   syncToolAvailability();
 
   if ($('#crumb-tool')) $('#crumb-tool').textContent = item.label;
@@ -2709,9 +2763,10 @@ function updateBillingUI(data) {
   const billingExpiryRow = $('#settings-billing-expiry-row');
   const billingExpiryEl = $('#settings-billing-expiry');
   const formattedExpiry = formatPlanExpiryDate(data?.subscription_expires_at);
+  const validityLabel = formattedExpiry || data?.subscription_validity_label || (tier === 'pro' ? 'Active (Legacy Pro · no fixed expiry)' : 'Active');
   if (accountExpiryEl) {
-    if (isPaid && formattedExpiry) {
-      accountExpiryEl.textContent = `Active plan valid until ${formattedExpiry}`;
+    if (isPaid) {
+      accountExpiryEl.textContent = formattedExpiry ? `Active plan valid until ${formattedExpiry}` : validityLabel;
       accountExpiryEl.hidden = false;
     } else {
       accountExpiryEl.textContent = '';
@@ -2719,8 +2774,8 @@ function updateBillingUI(data) {
     }
   }
   if (billingExpiryRow && billingExpiryEl) {
-    if (isPaid && formattedExpiry) {
-      billingExpiryEl.textContent = formattedExpiry;
+    if (isPaid) {
+      billingExpiryEl.textContent = validityLabel;
       billingExpiryRow.hidden = false;
     } else {
       billingExpiryEl.textContent = '—';
@@ -3249,16 +3304,19 @@ if ($('#settings-create-key-form')) {
 function syncClientSideControls() {
   const canSwitch = CLIENT_SIDE_SUPPORTED_OPERATIONS.has(state.operation);
   const localOnly = CLIENT_SIDE_IMAGE_OPERATIONS.has(state.operation);
-  state.clientSideMode = !state.serverFallbackForCurrentRun && (localOnly || (canSwitch && preferLocalProcessing));
-  const label = state.operations[state.operation]?.label || 'this tool';
   const isTextFirstWordExport = state.operation === 'pdf_to_word';
+  let localWordOptIn = false;
+  try { localWordOptIn = sessionStorage.getItem(LOCAL_WORD_OPTIN_KEY) === '1'; } catch { /* ignore */ }
+  const effectiveLocal = isTextFirstWordExport ? localWordOptIn : preferLocalProcessing;
+  state.clientSideMode = !state.serverFallbackForCurrentRun && (localOnly || (canSwitch && effectiveLocal));
+  const label = state.operations[state.operation]?.label || 'this tool';
   const help = state.clientSideMode
     ? label + ' runs in your browser; files stay on this device and are not uploaded.'
     : label + ' uploads files for temporary server processing.';
   const privacyModeLabel = $('#privacy-mode-label');
   if (privacyModeLabel) {
     privacyModeLabel.textContent = isTextFirstWordExport
-      ? (state.clientSideMode ? 'Text-only DOCX' : 'Server DOCX reconstruction')
+      ? (state.clientSideMode ? 'Private (text only)' : 'Server DOCX reconstruction')
       : 'Use browser processing';
   }
   const sidebarToggle = $('#client-privacy-toggle');
@@ -3267,7 +3325,7 @@ function syncClientSideControls() {
     sidebarToggle.disabled = !canSwitch;
     sidebarToggle.setAttribute('aria-label', isTextFirstWordExport
       ? (state.clientSideMode
-        ? 'Use text-only DOCX export for PDF to Word; files stay on this device.'
+        ? 'Use Private (text only) DOCX export for PDF to Word; files stay on this device.'
         : 'Use server DOCX reconstruction for PDF to Word; files are uploaded for temporary processing.')
       : (state.clientSideMode ? 'Browser processing is on for ' : 'Browser processing is off for ') + label + '; ' + (state.clientSideMode ? 'files stay on this device.' : 'files use temporary server processing.'));
     const describedBy = ['privacy-mode-support', isTextFirstWordExport ? 'pdf-to-word-capability-copy' : null]
@@ -3284,13 +3342,13 @@ function syncClientSideControls() {
   const wordCapabilityCopy = $('#pdf-to-word-capability-copy');
   if (wordCapabilityCopy && state.operation === 'pdf_to_word') {
     wordCapabilityCopy.textContent = state.clientSideMode
-      ? 'Browser mode creates an editable text-first DOCX on this device and keeps page boundaries. It does not retain images, exact layout, or table structure. Server Processing attempts to reconstruct detected tables and images, but overall layout can still differ. Scanned PDFs need OCR first.'
-      : 'Server mode rebuilds editable text, detected tables, and embedded images. Columns, spacing, and pagination can change, so review the DOCX before relying on its layout. Scanned pages are inserted as images; run OCR first if you need editable text.';
+      ? 'Private (text only) mode creates an editable DOCX on this device and keeps page boundaries, but omits images, exact layout, and tables. Uncheck for full Server DOCX reconstruction.'
+      : 'Server DOCX reconstruction is active by default and rebuilds editable text, detected tables, and embedded images. Scanned pages are inserted as images; run OCR first if you need editable text.';
   }
   if ($('#settings-client-privacy-support')) {
     $('#settings-client-privacy-support').textContent = preferLocalProcessing
-    ? 'Browser processing is preferred for Merge, Split, Remove, Rotate, Page Organizer, Scan to PDF, JPG/PNG to PDF, PDF-to-JPG, Grayscale PDF, Crop PDF, Add Text & Stamps, Sign PDF, Fill Forms, Flatten Forms, Metadata, PDF-to-Text, Compare PDF text, PDF-to-Markdown (basic), PDF-to-Word (text-first), Page Numbers, text or image watermarks, and basic Annotate PDF text markup for exact single-block phrases (not sticky notes or rectangles). Photo tools always run in your browser.'
-    : 'Temporary server processing is preferred. Browser processing remains available for Merge, Split, Remove, Rotate, Page Organizer, Scan to PDF, JPG/PNG to PDF, PDF-to-JPG, Grayscale PDF, Crop PDF, Add Text & Stamps, Sign PDF, Fill Forms, Flatten Forms, Metadata, PDF-to-Text, Compare PDF text, PDF-to-Markdown (basic), PDF-to-Word (text-first), Page Numbers, text or image watermarks, and basic Annotate PDF text markup for exact single-block phrases (not sticky notes or rectangles); photo tools always run in your browser.';
+    ? 'Browser processing is preferred for Merge, Split, Remove, Rotate, Page Organizer, Scan to PDF, JPG/PNG to PDF, PDF-to-JPG, Grayscale PDF, Crop PDF, Add Text & Stamps, Sign PDF, Fill Forms, Flatten Forms, Metadata, PDF-to-Text, Compare PDF text, PDF-to-Markdown (basic), Page Numbers, text or image watermarks, and basic Annotate PDF text markup. PDF-to-Word defaults to Server DOCX reconstruction with optional Private (text only) browser mode; Photo tools always run in your browser.'
+    : 'Temporary server processing is preferred. Browser processing remains available for Merge, Split, Remove, Rotate, Page Organizer, Scan to PDF, JPG/PNG to PDF, PDF-to-JPG, Grayscale PDF, Crop PDF, Add Text & Stamps, Sign PDF, Fill Forms, Flatten Forms, Metadata, PDF-to-Text, Compare PDF text, PDF-to-Markdown (basic), PDF-to-Word (Private text only), Page Numbers, text or image watermarks, and basic Annotate PDF text markup; photo tools always run in your browser.';
   }
   $('#engine-status-pill')?.classList.toggle('local', state.clientSideMode);
   if ($('#engine-status-text')) $('#engine-status-text').textContent = state.clientSideMode ? 'Browser processing' : 'Temporary server processing';
@@ -3298,13 +3356,18 @@ function syncClientSideControls() {
   if (steps) steps.hidden = state.clientSideMode;
 }
 
-function setClientSideMode(enabled) {
+function setClientSideMode(enabled, { source = 'sidebar' } = {}) {
+  if (source === 'sidebar' && state.operation === 'pdf_to_word') {
+    try { sessionStorage.setItem(LOCAL_WORD_OPTIN_KEY, enabled ? '1' : '0'); } catch { /* ignore */ }
+    updateButton();
+    return;
+  }
   preferLocalProcessing = Boolean(enabled);
   try { localStorage.setItem(PROCESSING_MODE_KEY, enabled ? 'local' : 'server'); } catch { /* Storage may be disabled. */ }
   updateButton();
 }
-$('#client-privacy-toggle').onchange = e => setClientSideMode(e.target.checked);
-$('#settings-client-privacy-toggle').onchange = e => setClientSideMode(e.target.checked);
+$('#client-privacy-toggle').onchange = e => setClientSideMode(e.target.checked, { source: 'sidebar' });
+$('#settings-client-privacy-toggle').onchange = e => setClientSideMode(e.target.checked, { source: 'settings' });
 
 if ($('#theme-toggle')) {
   $('#theme-toggle').onclick = () => {
@@ -3538,10 +3601,23 @@ async function loadDocumentIntoStudio(file, { initialPage = 1, persist = true, r
   if (file === null && state.studio.isLoading) {
     return false;
   }
+  if (restoreEpoch === null) pendingStudioRestore = null;
   const loadEpoch = restoreEpoch === null ? ++studioWorkspaceEpoch : restoreEpoch;
   if (loadEpoch !== studioWorkspaceEpoch) return false;
   state.studio.isLoading = true;
   showStudioLoading('Loading document…');
+
+  // Clear per-document stale banners and security/sanitize reports immediately (IDs 471, 472).
+  const prevFeedback = $('#studio-download-feedback');
+  if (prevFeedback) { prevFeedback.hidden = true; prevFeedback.replaceChildren(); }
+  const prevSanitize = $('#sec-sanitize-report');
+  if (prevSanitize) { prevSanitize.hidden = true; prevSanitize.style.display = 'none'; prevSanitize.replaceChildren(); }
+  const prevAudit = $('#sec-audit-report');
+  if (prevAudit) prevAudit.replaceChildren();
+  const prevVerify = $('#verify-report-container');
+  if (prevVerify) prevVerify.replaceChildren();
+  const prevRepairBox = $('#repair-report-box');
+  if (prevRepairBox) prevRepairBox.style.display = 'none';
 
   const container = $('#studio-thumbnails-container');
   if (container) container.innerHTML = '<div style="color: #94a3b8; font-size: 12px; text-align: center; padding: 20px;"><div class="studio-spinner" style="margin: 0 auto 10px; width: 20px; height: 20px; border-width: 2px;"></div>Rendering previews…</div>';
@@ -3642,6 +3718,15 @@ async function loadDocumentIntoStudio(file, { initialPage = 1, persist = true, r
     state.studio.srcFile = file;
     // Load into Phase 2 PaperplaneEditor
     state.studio.srcFile = srcFile;
+    if (window.PaperplaneSecurityForms) {
+      window.PaperplaneSecurityForms.currentFile = srcFile;
+      if (window.PaperplaneSecurityForms.protectedHandoffFile && window.PaperplaneSecurityForms.protectedHandoffFile !== srcFile) {
+        window.PaperplaneSecurityForms.protectedHandoffFile = null;
+      }
+    }
+    if (window.PaperplaneOptimization) {
+      window.PaperplaneOptimization.currentFile = srcFile;
+    }
     updateStudioAiHandoffButton();
     if (persist) {
       try { sessionStorage.setItem(studioUnsavedSessionKey(), '1'); } catch { /* storage may be disabled */ }
@@ -3655,7 +3740,10 @@ async function loadDocumentIntoStudio(file, { initialPage = 1, persist = true, r
             objects: [],
           }),
         ]);
-        if (loadEpoch !== studioWorkspaceEpoch) return false;
+        if (loadEpoch !== studioWorkspaceEpoch) {
+          try { sessionStorage.removeItem(studioUnsavedSessionKey()); } catch { /* ignore */ }
+          return false;
+        }
         try { sessionStorage.removeItem(studioUnsavedSessionKey()); } catch { /* storage may be disabled */ }
         try { sessionStorage.setItem(studioPositionSessionKey(), JSON.stringify({ page: state.studio.currentPage })); } catch { /* IndexedDB is the durable store. */ }
       } catch (error) {
@@ -3665,6 +3753,8 @@ async function loadDocumentIntoStudio(file, { initialPage = 1, persist = true, r
           showToast('This browser could not save the PDF locally. Export your document before closing this tab.', 'warning', 7000);
         }
       }
+    } else {
+      try { sessionStorage.removeItem(studioUnsavedSessionKey()); } catch { /* ignore */ }
     }
     // Do not advertise a completed page mutation before its saved copy has
     // finished writing: users may reload as soon as the page count changes.
@@ -4232,15 +4322,39 @@ window.jumpToStudioPage = jumpToStudioPage;
 
 async function renderStudioThumbnails() {
   const container = $('#studio-thumbnails-container');
+  if (!container) return;
   container.replaceChildren();
+  let draggedFromPage = null;
+
+  const commitSidebarReorder = async (fromPage, targetPage, insertAfter) => {
+    const total = Number(state.studio.totalCount) || 0;
+    if (!Number.isInteger(fromPage) || !Number.isInteger(targetPage) || fromPage === targetPage || fromPage < 1 || targetPage < 1 || fromPage > total || targetPage > total) {
+      return;
+    }
+    const organizer = window.PaperplanePageOrganizer;
+    if (!organizer || typeof organizer.reorderPages !== 'function') {
+      showToast('Page organizer is still loading. Please retry in a moment.', 'warning');
+      return;
+    }
+    const fromIdx = fromPage - 1;
+    let toIdx = insertAfter ? targetPage : targetPage - 1;
+    if (fromIdx < toIdx) toIdx -= 1;
+    toIdx = Math.max(0, Math.min(total - 1, toIdx));
+    if (fromIdx === toIdx) return;
+    const order = Array.from({ length: total }, (_, idx) => idx + 1);
+    const [movedPage] = order.splice(fromIdx, 1);
+    order.splice(toIdx, 0, movedPage);
+    await organizer.reorderPages(order);
+  };
 
   for (let i = 1; i <= state.studio.totalCount; i++) {
     const page = await state.studio.pdfDoc.getPage(i);
     const viewport = page.getViewport({ scale: 0.25 });
-    
+
     const card = document.createElement('div');
     card.className = `thumb-card ${i === state.studio.currentPage ? 'active' : ''}`;
-    card.dataset.page = i;
+    card.dataset.page = String(i);
+    card.draggable = true;
 
     const thumbCanvas = document.createElement('canvas');
     thumbCanvas.width = viewport.width;
@@ -4251,6 +4365,7 @@ async function renderStudioThumbnails() {
 
     card.innerHTML = `
       <div class="thumb-card-footer">
+        <button type="button" class="thumb-grip" title="Drag to reorder page ${i}" aria-label="Drag page ${i} to reorder" draggable="false">⠿</button>
         <span>Page ${i}</span>
         <div class="thumb-actions">
           <button type="button" class="thumb-action-btn" title="Rotate 90°">⟳</button>
@@ -4259,8 +4374,98 @@ async function renderStudioThumbnails() {
     `;
     card.insertBefore(thumbCanvas, card.firstChild);
 
+    card.addEventListener('dragstart', e => {
+      draggedFromPage = i;
+      card.classList.add('dragging');
+      try {
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', String(i));
+      } catch { /* ignore dataTransfer restrictions */ }
+    });
+    card.addEventListener('dragover', e => {
+      if (!draggedFromPage || draggedFromPage === i) return;
+      e.preventDefault();
+      const rect = card.getBoundingClientRect();
+      const after = e.clientY > rect.top + rect.height / 2;
+      card.classList.toggle('drag-over-bottom', after);
+      card.classList.toggle('drag-over-top', !after);
+    });
+    card.addEventListener('dragleave', () => {
+      card.classList.remove('drag-over-top', 'drag-over-bottom');
+    });
+    card.addEventListener('drop', async e => {
+      e.preventDefault();
+      card.classList.remove('drag-over-top', 'drag-over-bottom');
+      const from = draggedFromPage || parseInt(e.dataTransfer?.getData('text/plain') || '0', 10);
+      draggedFromPage = null;
+      const rect = card.getBoundingClientRect();
+      const after = e.clientY > rect.top + rect.height / 2;
+      await commitSidebarReorder(from, i, after);
+    });
+    card.addEventListener('dragend', () => {
+      draggedFromPage = null;
+      card.classList.remove('dragging', 'drag-over-top', 'drag-over-bottom');
+      container.querySelectorAll('.thumb-card').forEach(c => c.classList.remove('drag-over-top', 'drag-over-bottom'));
+    });
+
+    const gripBtn = card.querySelector('.thumb-grip');
+    if (gripBtn) {
+      let ptrDrag = null;
+      gripBtn.addEventListener('pointerdown', e => {
+        if (e.button !== undefined && e.button !== 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        ptrDrag = { pointerId: e.pointerId, fromPage: i, startY: e.clientY, startX: e.clientX, moved: false };
+        card.classList.add('dragging');
+        try { gripBtn.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+      });
+      gripBtn.addEventListener('pointermove', e => {
+        if (!ptrDrag || e.pointerId !== ptrDrag.pointerId) return;
+        if (!ptrDrag.moved && Math.hypot(e.clientX - ptrDrag.startX, e.clientY - ptrDrag.startY) >= 5) ptrDrag.moved = true;
+        if (!ptrDrag.moved) return;
+        const hitCard = document.elementFromPoint(e.clientX, e.clientY)?.closest('#studio-thumbnails-container .thumb-card');
+        container.querySelectorAll('.thumb-card').forEach(c => {
+          if (c !== hitCard) c.classList.remove('drag-over-top', 'drag-over-bottom');
+        });
+        if (hitCard && Number(hitCard.dataset.page) !== i) {
+          const rect = hitCard.getBoundingClientRect();
+          const after = e.clientY > rect.top + rect.height / 2;
+          hitCard.classList.toggle('drag-over-bottom', after);
+          hitCard.classList.toggle('drag-over-top', !after);
+        }
+      });
+      const finishGripDrag = async (e, cancelled = false) => {
+        if (!ptrDrag || e.pointerId !== ptrDrag.pointerId) return;
+        const activeDrag = ptrDrag;
+        ptrDrag = null;
+        card.classList.remove('dragging');
+        container.querySelectorAll('.thumb-card').forEach(c => c.classList.remove('drag-over-top', 'drag-over-bottom'));
+        if (gripBtn.hasPointerCapture?.(e.pointerId)) {
+          try { gripBtn.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+        }
+        if (cancelled || !activeDrag.moved) return;
+        const hitCard = document.elementFromPoint(e.clientX, e.clientY)?.closest('#studio-thumbnails-container .thumb-card');
+        if (!hitCard) return;
+        const targetPage = parseInt(hitCard.dataset.page || '0', 10);
+        const rect = hitCard.getBoundingClientRect();
+        const after = e.clientY > rect.top + rect.height / 2;
+        await commitSidebarReorder(activeDrag.fromPage, targetPage, after);
+      };
+      gripBtn.addEventListener('pointerup', e => finishGripDrag(e, false));
+      gripBtn.addEventListener('pointercancel', e => finishGripDrag(e, true));
+    }
+
+    const rotateBtn = card.querySelector('.thumb-action-btn');
+    if (rotateBtn) {
+      rotateBtn.addEventListener('click', e => {
+        e.preventDefault();
+        e.stopPropagation();
+        window.PaperplanePageOrganizer?.rotatePages?.([i], 90);
+      });
+    }
+
     card.onclick = (e) => {
-      if (e.target.tagName.toLowerCase() === 'button') return;
+      if (e.target.closest('button')) return;
       $$('.thumb-card').forEach(c => c.classList.remove('active'));
       card.classList.add('active');
       jumpToStudioPage(i);
@@ -4294,7 +4499,7 @@ const studioCloseDocBtn = $('#studio-close-doc-btn');
 if (studioCloseDocBtn) {
   studioCloseDocBtn.onclick = async () => {
     if (state.studio.srcFile) {
-      const confirmed = await window.confirmAction('Start a new blank page? Your current PDF will be removed from this browser workspace.', { confirmLabel: 'Start new page', danger: true });
+      const confirmed = await window.confirmAction('Close the current PDF and start a blank page? Your open PDF will be removed from this Studio tab.', { confirmLabel: 'Close PDF', danger: true });
       if (!confirmed) return;
     }
     const loaded = await loadDocumentIntoStudio(null, { persist: false });
@@ -5596,19 +5801,40 @@ function addFiles(newFiles) {
         try {
           const PDFLib = await window.PaperplanePdfRuntime.ensurePdfLib();
           const doc = await PDFLib.PDFDocument.load(buffer, { ignoreEncryption: true });
+          if (!doc?.context?.trailerInfo?.Info) {
+            try {
+              const { PDFName, PDFDict } = PDFLib;
+              const infoKeys = ['Producer', 'Creator', 'CreationDate', 'ModDate', 'Title', 'Author', 'Subject', 'Keywords'].map(k => PDFName.of(k));
+              for (const [ref, obj] of doc.context.enumerateIndirectObjects()) {
+                if (obj instanceof PDFDict && !obj.has(PDFName.of('Type')) && infoKeys.some(k => obj.has(k))) {
+                  doc.context.trailerInfo.Info = ref;
+                  break;
+                }
+              }
+            } catch { /* ignore orphan lookup */ }
+          }
           const values = { title: doc.getTitle(), author: doc.getAuthor(), subject: doc.getSubject() };
           resolvedValues = values;
         } catch {
-          const pdfjsLib = await window.PaperplanePdfRuntime.ensurePdfJs();
-          const task = pdfjsLib.getDocument({ data: buffer, isEvalSupported: false });
-          const pdfDoc = await task.promise;
+          resolvedValues = null;
+        }
+        if (!resolvedValues || (!resolvedValues.title && !resolvedValues.author && !resolvedValues.subject)) {
           try {
-            const meta = await pdfDoc.getMetadata();
-            const info = meta?.info || {};
-            resolvedValues = { title: info.Title || '', author: info.Author || '', subject: info.Subject || '' };
-          } finally {
-            await task.destroy();
-          }
+            const pdfjsLib = await window.PaperplanePdfRuntime.ensurePdfJs();
+            const task = pdfjsLib.getDocument({ data: buffer.slice(0), isEvalSupported: false });
+            const pdfDoc = await task.promise;
+            try {
+              const meta = await pdfDoc.getMetadata();
+              const info = meta?.info || {};
+              resolvedValues = {
+                title: resolvedValues?.title || info.Title || '',
+                author: resolvedValues?.author || info.Author || '',
+                subject: resolvedValues?.subject || info.Subject || '',
+              };
+            } finally {
+              await task.destroy();
+            }
+          } catch { /* keep partial pdf-lib values */ }
         }
         if (state.operation !== 'metadata' || state.files[0] !== targetFile) return;
         if (!resolvedValues) return;
@@ -6208,22 +6434,22 @@ $('#job-form').onsubmit = async e => {
           return;
         }
       }
-      if (totalUploadBytes >= 256 * 1024 || !state.billing) {
+      const checkScope = totalUploadBytes >= 256 * 1024 ? 'large-upload' : 'standard-upload';
+      if (checkScope || !state.billing) {
         try {
-          const quotaResp = await paperplaneNativeFetch('/api/billing/status', { credentials: 'same-origin', cache: 'no-store' });
+          const quotaResp = await paperplaneNativeFetch('/api/quota/check', { credentials: 'same-origin', cache: 'no-store' });
           if (quotaResp.ok) {
-            const liveBilling = await quotaResp.json();
-            updateBillingUI(liveBilling);
-            if (liveBilling?.tier === 'free') {
-              const liveUsage = Number(liveBilling.usage_today);
-              const liveLimit = Number(liveBilling.daily_limit ?? 10);
-              if (Number.isFinite(liveUsage) && liveLimit >= 0 && liveUsage >= liveLimit) {
-                abortOnExhaustedQuota();
-                return;
-              }
+            const liveQuota = await quotaResp.json();
+            if (liveQuota && liveQuota.tier) {
+              updateBillingUI({ ...(state.billing || {}), ...liveQuota });
+            }
+            if (liveQuota?.allowed === false) {
+              if (liveQuota.message) showResult(liveQuota.message, true);
+              abortOnExhaustedQuota();
+              return;
             }
           }
-        } catch { /* Proceed cleanly if billing status check itself is temporarily unreachable. */ }
+        } catch { /* Proceed cleanly if quota check itself is temporarily unreachable. */ }
       }
     }
   }
@@ -6248,7 +6474,7 @@ $('#job-form').onsubmit = async e => {
       if (sameLocalRequest()) {
         const message = error?.message || 'Browser processing could not complete.';
         const isValidationError = !/choose server processing/i.test(message)
-          && /(?:enter valid page|outside this pdf|at most once|at least one page|enter text to add|form field|crop margins|opacity must be|must contain at least one page|between 1 and)/i.test(message);
+          && /(?:enter valid page|outside this pdf|at most once|at least one page|enter text to add|form field|crop margins|opacity must be|must contain at least one page|between 1 and|not found as a|was not found)/i.test(message);
         if (isValidationError) {
           showResult(message, true);
           showToast(message, 'warning', 4500);
@@ -6486,6 +6712,10 @@ async function waitForJob(url, signal, onProgress = null) {
 }
 
 async function submitAsyncAiJob(operation, rawFile, options, signal, onProgress = null) {
+  const quota = await checkDailyQuotaBeforeUpload(signal);
+  if (quota && quota.allowed === false) {
+    throw new Error(quota.message || 'Daily operation limit reached.');
+  }
   const file = await toSafeUploadFile(rawFile);
   const form = new FormData();
   form.append('operation', operation);
@@ -7341,6 +7571,25 @@ function showPhotoResult(blob, filename, canvas, warning = '', sizeLabel = '') {
 }
 
 function diffPdfTextLines(before, after, workLimit = 250_000) {
+  let prefixLen = 0;
+  const minLen = Math.min(before.length, after.length);
+  while (prefixLen < minLen && before[prefixLen] === after[prefixLen]) prefixLen++;
+  let suffixLen = 0;
+  while (
+    suffixLen < (minLen - prefixLen)
+    && before[before.length - 1 - suffixLen] === after[after.length - 1 - suffixLen]
+  ) {
+    suffixLen++;
+  }
+  const midBefore = before.slice(prefixLen, before.length - suffixLen);
+  const midAfter = after.slice(prefixLen, after.length - suffixLen);
+  const prefixEdits = before.slice(0, prefixLen).map(text => ({ type: ' ', text }));
+  const suffixEdits = suffixLen ? before.slice(before.length - suffixLen).map(text => ({ type: ' ', text })) : [];
+  if (!midBefore.length && !midAfter.length) {
+    return [...prefixEdits, ...suffixEdits];
+  }
+  before = midBefore;
+  after = midAfter;
   const n = before.length;
   const m = after.length;
   const max = n + m;
@@ -7399,7 +7648,7 @@ function diffPdfTextLines(before, after, workLimit = 250_000) {
       x--;
     }
   }
-  return edits.reverse();
+  return [...prefixEdits, ...edits.reverse(), ...suffixEdits];
 }
 
 async function extractSelectablePdfLines(file, isCurrent, localProgress, fileIndex) {
@@ -7757,7 +8006,7 @@ async function processClientSide(isCurrent = () => true) {
     }
     const blob = new Blob([await pdf.save()], { type: 'application/pdf' });
     showLocalResult({
-      output_name: 'scanned-document.pdf', output_size: blob.size,
+      output_name: `${(selectedFiles[0]?.name || 'document').replace(/\.[^/.]+$/, '')}_scanned.pdf`, output_size: blob.size,
       status: 'completed', local_processing: true,
       warning: 'Created locally without automatic contrast or sharpness enhancement.',
     }, URL.createObjectURL(blob), { blob });
@@ -7803,7 +8052,7 @@ async function processClientSide(isCurrent = () => true) {
     }
     const blob = new Blob([await pdf.save()], { type: 'application/pdf' });
     showLocalResult({
-      output_name: 'images-to-pdf.pdf', output_size: blob.size,
+      output_name: `${(selectedFiles[0]?.name || 'images').replace(/\.[^/.]+$/, '')}_images_to_pdf.pdf`, output_size: blob.size,
       status: 'completed', local_processing: true,
     }, URL.createObjectURL(blob), { blob });
     return;
@@ -7951,7 +8200,7 @@ async function processClientSide(isCurrent = () => true) {
     if (!isCurrent()) return;
     const blob = output instanceof Blob ? output : new Blob([output], { type: 'application/zip' });
     showLocalResult({
-      output_name: `${file.name.replace(/\.pdf$/i, '')}-jpg.zip`, output_size: blob.size,
+      output_name: `${file.name.replace(/\.pdf$/i, '')}_jpg.zip`, output_size: blob.size,
       status: 'completed', local_processing: true,
     }, URL.createObjectURL(blob), { blob });
     return;
@@ -8130,7 +8379,7 @@ async function processClientSide(isCurrent = () => true) {
     if (!isCurrent()) return;
     const blob = output instanceof Blob ? output : new Blob([output], { type: 'application/pdf' });
     showLocalResult({
-      output_name: `${source.name.replace(/\.pdf$/i, '')}-signed.pdf`, output_size: blob.size,
+      output_name: `${source.name.replace(/\.pdf$/i, '')}_signed.pdf`, output_size: blob.size,
       status: 'completed', local_processing: true,
     }, URL.createObjectURL(blob), { blob });
     return;
@@ -8149,88 +8398,141 @@ async function processClientSide(isCurrent = () => true) {
     const pageNumber = Number($('#page')?.value || 1);
     const searchText = ($('#text')?.value || '').trim();
     if (!searchText) throw new Error('Enter exact text from the selected page to annotate.');
-    const pdfjsLib = await window.PaperplanePdfRuntime.ensurePdfJs();
-    const loadingTask = pdfjsLib.getDocument({ data: await file.arrayBuffer(), isEvalSupported: false });
-    let pdf;
-    try {
-      pdf = await loadingTask.promise;
-      if (!Number.isInteger(pageNumber) || pageNumber < 1 || pageNumber > pdf.numPages) {
-        throw new Error(`Page ${pageNumber || 1} is outside this ${pdf.numPages}-page PDF.`);
-      }
-      const page = await pdf.getPage(pageNumber);
+    const runAnnotateBrowser = async () => {
+      const pdfjsLib = await window.PaperplanePdfRuntime.ensurePdfJs();
+      const loadingTask = pdfjsLib.getDocument({ data: await file.arrayBuffer(), isEvalSupported: false });
+      let pdf;
       try {
-        const textContent = await page.getTextContent();
-        if (textContent.items.length > 50000) throw new Error('This page has too much text for browser annotation. Choose Server Processing.');
-        const matches = textContent.items.filter(item => typeof item.str === 'string' && item.str.trim() === searchText);
-        if (!matches.length) {
-          const hasPartialMatch = textContent.items.some(item => typeof item.str === 'string' && item.str.includes(searchText));
-          throw new Error(hasPartialMatch
-            ? 'Browser mode needs the full text block exactly as it appears. This phrase spans only part of a block; choose Server Processing to annotate it precisely.'
-            : `The exact text “${searchText.slice(0, 80)}” was not found as a single text block on page ${pageNumber}.`);
+        pdf = await loadingTask.promise;
+        if (!Number.isInteger(pageNumber) || pageNumber < 1 || pageNumber > pdf.numPages) {
+          throw new Error(`Page ${pageNumber || 1} is outside this ${pdf.numPages}-page PDF.`);
         }
-        if (matches.length > 500) throw new Error('This page contains too many matching text blocks for browser annotation. Choose Server Processing.');
-        const annotations = [];
-        for (const item of matches) {
-          const x = Number(item.transform?.[4]);
-          const baseline = Number(item.transform?.[5]);
-          const width = Number(item.width);
-          const height = Number(item.height) || Math.abs(Number(item.transform?.[3])) || 10;
-          if (![x, baseline, width, height].every(Number.isFinite) || width <= 0 || height <= 0) {
-            throw new Error('The PDF text position cannot be read accurately in browser mode. Choose Server Processing.');
+        const page = await pdf.getPage(pageNumber);
+        try {
+          const textContent = await page.getTextContent();
+          if (textContent.items.length > 50000) throw new Error('This page has too much text for browser annotation. Choose Server Processing.');
+          const textItems = textContent.items.filter(item => typeof item.str === 'string' && item.str.trim());
+          const pushItemBox = (item, outList) => {
+            const x = Number(item.transform?.[4]);
+            const baseline = Number(item.transform?.[5]);
+            const width = Number(item.width);
+            const height = Number(item.height) || Math.abs(Number(item.transform?.[3])) || 10;
+            if (![x, baseline, width, height].every(Number.isFinite) || width <= 0 || height <= 0) {
+              throw new Error('The PDF text position cannot be read accurately in browser mode. Choose Server Processing.');
+            }
+            const rect = [x, baseline - height * 0.28, x + width, baseline + height * 0.78];
+            outList.push({ type: annotType, page: pageNumber - 1, rect, text: searchText });
+          };
+          const matches = textItems.filter(item => item.str.trim() === searchText);
+          const annotations = [];
+          let matchCount = 0;
+          if (matches.length) {
+            if (matches.length > 500) throw new Error('This page contains too many matching text blocks for browser annotation. Choose Server Processing.');
+            for (const item of matches) pushItemBox(item, annotations);
+            matchCount = matches.length;
+          } else {
+            // Support multi-run and cross-line phrases across consecutive PDF text blocks.
+            const normTarget = searchText.replace(/\s+/g, ' ').trim();
+            const spans = [];
+            let buf = '';
+            for (const item of textItems) {
+              const seg = item.str.replace(/\s+/g, ' ').trim();
+              if (!seg) continue;
+              const start = buf ? buf.length + 1 : 0;
+              if (buf) buf += ' ';
+              buf += seg;
+              spans.push({ item, start, end: buf.length });
+            }
+            let cursor = 0;
+            while (normTarget && cursor < buf.length) {
+              const hitIdx = buf.indexOf(normTarget, cursor);
+              if (hitIdx < 0) break;
+              const hitEnd = hitIdx + normTarget.length;
+              const covered = spans.filter(s => s.end > hitIdx && s.start < hitEnd).map(s => s.item);
+              if (covered.length) {
+                matchCount += 1;
+                for (const item of covered) pushItemBox(item, annotations);
+                if (matchCount > 500) throw new Error('This page contains too many matching text blocks for browser annotation. Choose Server Processing.');
+              }
+              cursor = hitEnd;
+            }
+            if (!annotations.length) {
+              const hasPartialMatch = textItems.some(item => item.str.includes(searchText));
+              throw new Error(hasPartialMatch
+                ? 'Browser mode needs the full text block exactly as it appears. This phrase spans only part of a block; choose Server Processing to annotate it precisely.'
+                : `The text “${searchText.slice(0, 80)}” was not found on page ${pageNumber}. No changes were made.`);
+            }
           }
-          const rect = [x, baseline - height * 0.28, x + width, baseline + height * 0.78];
-          annotations.push({ type: annotType, page: pageNumber - 1, rect, text: searchText });
+          if (!isCurrent()) return null;
+          const { output } = await window.PaperplanePdfRuntime.transformLocalPdf('annotate', [file], { annotations });
+          if (!isCurrent()) return null;
+          return { output, matchCount };
+        } finally {
+          page.cleanup();
         }
-        if (!isCurrent()) return;
-        const { output } = await window.PaperplanePdfRuntime.transformLocalPdf('annotate', [file], { annotations });
-        if (!isCurrent()) return;
-        const blob = output instanceof Blob ? output : new Blob([output], { type: 'application/pdf' });
-        showLocalResult({
-          output_name: `${file.name.replace(/\.pdf$/i, '')}-annotated.pdf`, output_size: blob.size,
-          status: 'completed', local_processing: true,
-          warning: `Added ${matches.length} searchable ${annotType} annotation${matches.length === 1 ? '' : 's'} on this device. Highlighted text is preserved and remains searchable.`
-        }, URL.createObjectURL(blob), { blob });
-        return;
       } finally {
-        page.cleanup();
+        await Promise.race([
+          Promise.resolve(loadingTask.destroy()).catch(() => {}),
+          new Promise(resolve => setTimeout(resolve, 600)),
+        ]);
       }
-    } finally {
-      await loadingTask.destroy();
-    }
+    };
+    const annotated = await withBrowserTimeout(
+      runAnnotateBrowser(),
+      15000,
+      'Browser annotation timed out after 15 seconds. Choose Server Processing to annotate this PDF.'
+    );
+    if (!annotated || !isCurrent()) return;
+    const blob = annotated.output instanceof Blob ? annotated.output : new Blob([annotated.output], { type: 'application/pdf' });
+    showLocalResult({
+      output_name: `${file.name.replace(/\.pdf$/i, '')}_annotated.pdf`, output_size: blob.size,
+      status: 'completed', local_processing: true,
+      warning: `Added ${annotated.matchCount} searchable ${annotType} annotation${annotated.matchCount === 1 ? '' : 's'} on this device. Highlighted text is preserved and remains searchable.`
+    }, URL.createObjectURL(blob), { blob });
+    return;
   }
 
   if (state.operation === 'compare') {
     if (selectedFiles.length !== 2) throw new Error('Compare requires exactly two PDF files.');
-    const left = await extractSelectablePdfLines(selectedFiles[0], isCurrent, localProgress, 0);
-    if (!left || !isCurrent()) return;
-    const right = await extractSelectablePdfLines(selectedFiles[1], isCurrent, localProgress, 1);
-    if (!right || !isCurrent()) return;
-    if ((!left.join('').trim() && !right.join('').trim())) {
-      throw new Error('No selectable text was found in either PDF. Run OCR first or choose Server Processing.');
-    }
-    if (left.length + right.length > 20_000) {
-      throw new Error('Browser comparison supports up to 20,000 combined text lines. Choose Server Processing for larger files.');
-    }
-    const edits = diffPdfTextLines(left, right);
-    const differences = edits.filter(edit => edit.type !== ' ');
-    const verdict = differences.length === 0
-      ? 'Verdict: Files are identical in selectable text — no differences found.'
-      : `Verdict: ${differences.length} selectable-text differences found.`;
-    const safeName = name => name.replace(/\.pdf$/i, '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_');
-    const output = [
-      verdict,
-      '',
-      'Selectable text comparison',
-      `File A: ${selectedFiles[0].name}`,
-      `File B: ${selectedFiles[1].name}`,
-      'Scope: selectable PDF text only; page layout, images, and scanned text are not compared.',
-      '',
-      ...(differences.length ? differences.map(edit => `${edit.type}${edit.text}`) : ['No text differences found.']),
-      '',
-    ].join('\n');
-    const blob = new Blob([output], { type: 'text/plain;charset=utf-8' });
+    const runCompareBrowser = async () => {
+      const left = await extractSelectablePdfLines(selectedFiles[0], isCurrent, localProgress, 0);
+      if (!left || !isCurrent()) return null;
+      const right = await extractSelectablePdfLines(selectedFiles[1], isCurrent, localProgress, 1);
+      if (!right || !isCurrent()) return null;
+      if ((!left.join('').trim() && !right.join('').trim())) {
+        throw new Error('No selectable text was found in either PDF. Run OCR first or choose Server Processing.');
+      }
+      if (left.length + right.length > 20_000) {
+        throw new Error('Browser comparison supports up to 20,000 combined text lines. Choose Server Processing for larger files.');
+      }
+      const edits = diffPdfTextLines(left, right);
+      const differences = edits.filter(edit => edit.type !== ' ');
+      const verdict = differences.length === 0
+        ? 'Verdict: Files are identical in selectable text — no differences found.'
+        : `Verdict: ${differences.length} selectable-text differences found.`;
+      const safeName = name => name.replace(/\.pdf$/i, '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_');
+      const output = [
+        verdict,
+        '',
+        'Selectable text comparison',
+        `File A: ${selectedFiles[0].name}`,
+        `File B: ${selectedFiles[1].name}`,
+        'Scope: selectable PDF text only; page layout, images, and scanned text are not compared.',
+        '',
+        ...(differences.length ? differences.map(edit => `${edit.type}${edit.text}`) : ['No text differences found.']),
+        '',
+      ].join('\n');
+      return { output, safeName };
+    };
+    const compared = await withBrowserTimeout(
+      runCompareBrowser(),
+      15000,
+      'Browser PDF comparison timed out after 15 seconds. Choose Server Processing to compare these files.'
+    );
+    if (!compared || !isCurrent()) return;
+    const blob = new Blob([compared.output], { type: 'text/plain;charset=utf-8' });
     showLocalResult({
-      output_name: `${safeName(selectedFiles[0].name)}_vs_${safeName(selectedFiles[1].name)}_comparison.txt`,
+      output_name: `${compared.safeName(selectedFiles[0].name)}_vs_${compared.safeName(selectedFiles[1].name)}_compare.txt`,
       output_size: blob.size,
       status: 'completed',
       local_processing: true,
@@ -8307,7 +8609,7 @@ async function processClientSide(isCurrent = () => true) {
       await loadingTask.destroy();
     }
     const blob = new Blob([extractedText], { type: 'text/plain;charset=utf-8' });
-    const outputName = file.name.replace(/\.pdf$/i, '') + '-text.txt';
+    const outputName = file.name.replace(/\.pdf$/i, '') + '_text.txt';
     showLocalResult({
       output_name: outputName,
       output_size: blob.size,
@@ -8365,6 +8667,7 @@ async function processClientSide(isCurrent = () => true) {
   }
   const workerFiles = operation === 'watermark' && $('#watermark_image_file')?.files?.length
     ? [selectedFiles[0], $('#watermark_image_file').files[0]] : selectedFiles;
+  options.originalFilename = selectedFiles[0]?.name || '';
   const { filename, output, output_metadata } = await window.PaperplanePdfRuntime.transformLocalPdf(operation, workerFiles, options);
   if (!isCurrent()) return;
   const blob = output instanceof Blob ? output : new Blob([output], { type: 'application/pdf' });
@@ -8653,6 +8956,7 @@ function resetAiSessionStateForDocument({ clearPdf = false } = {}) {
   const restoredBanner = $('#ai-restored-banner');
   if (restoredBanner) restoredBanner.hidden = true;
   if (clearPdf) state.files = [];
+  fetch('/api/ai/session-kb/clear', { method: 'POST', credentials: 'same-origin' }).catch(() => {});
 }
 
 if (aiClearDocBtn) {
@@ -8787,6 +9091,7 @@ if (chatClearBtn) {
     renderAiConversation([]);
     updateAiDocBar();
     await removeLocalWork('ai-conversation').catch(error => console.warn('Could not clear AI chat locally:', error));
+    fetch('/api/ai/session-kb/clear', { method: 'POST', credentials: 'same-origin' }).catch(() => {});
     clearLocalWorkMarkerIfEmpty();
     showToast('Conversation cleared', 'info');
   };
@@ -8879,14 +9184,23 @@ $('#chat-form').onsubmit = async e => {
   msgs.scrollTop = msgs.scrollHeight;
 
   const form = new FormData();
-  if (state.files.length) {
-    form.append('file', state.files[0]);
-    if (state.files[0].name?.toLowerCase().endsWith('.pdf')) {
+  const activeFile = state.files[0];
+  if (activeFile) {
+    form.append('file', activeFile);
+    form.append('doc_key', `${activeFile.name || 'document.pdf'}:${activeFile.size || 0}`);
+    if (state.files[0]?.name?.toLowerCase().endsWith('.pdf')) {
       writeLocalWork('ai-pdf', localPdfRecord(state.files[0])).catch(error => console.warn('Could not save AI PDF locally:', error));
     }
   }
+  const recentHistory = (state.aiConversation || [])
+    .filter(m => (m.role === 'user' || m.role === 'assistant') && m.text && !m.kind)
+    .slice(-6)
+    .map(m => ({ role: m.role, text: String(m.text).slice(0, 800) }));
+  if (recentHistory.length) {
+    form.append('history', JSON.stringify(recentHistory));
+  }
   form.append('question', question);
-  rememberLocalWork(state.files[0]?.name || 'AI chat');
+  rememberLocalWork(activeFile?.name || 'AI chat');
 
   const btn = $('#chat-send-btn');
   activeAIChatController = new AbortController();
@@ -8899,7 +9213,19 @@ $('#chat-form').onsubmit = async e => {
     const response = await fetch('/api/ai/chat/stream', { method: 'POST', headers: withExpectedUserHeaders('/api/ai/chat/stream', {}), body: form, signal: activeAIChatController.signal, credentials: 'same-origin' });
     if (!response.ok || !response.body) {
       let message = 'AI request failed, please try again';
-      try { const body = await response.json(); if (/not configured/i.test(body.detail || '')) message = 'AI provider is not configured'; } catch { /* retain plain fallback */ }
+      try {
+        const body = await response.json();
+        const detailObj = body && typeof body.detail === 'object' ? body.detail : null;
+        const detailText = typeof body?.detail === 'string' ? body.detail : (detailObj?.message || '');
+        if (response.status === 402 || detailObj?.code === 'TIER_LIMIT_REACHED') {
+          message = detailText || 'Daily operation limit reached (10/10 on Free tier). Sign in or upgrade for more daily capacity.';
+          if (typeof openUpgradeModal === 'function') openUpgradeModal(message);
+        } else if (/not configured/i.test(detailText)) {
+          message = 'AI provider is not configured';
+        } else if (detailText) {
+          message = detailText;
+        }
+      } catch { /* retain plain fallback */ }
       throw new Error(message);
     }
     const reader = response.body.getReader();
@@ -9929,22 +10255,25 @@ function invokeGoogleCodeClientWithPopupFallback(errEl) {
       fallbackTimer = null;
     }
     window.removeEventListener('blur', onWindowBlur);
+    window.removeEventListener('pagehide', onWindowBlur);
     document.removeEventListener('visibilitychange', onVisibilityChange);
   };
   const onWindowBlur = () => cancelFallback();
   const onVisibilityChange = () => {
-    if (document.hidden) cancelFallback();
+    if (document.hidden || document.visibilityState === 'hidden') cancelFallback();
   };
   window.__paperplaneGooglePopupSettled = cancelFallback;
   window.addEventListener('blur', onWindowBlur, { once: true });
+  window.addEventListener('pagehide', onWindowBlur, { once: true });
   document.addEventListener('visibilitychange', onVisibilityChange);
   try {
     googleCodeClient.requestCode();
     fallbackTimer = window.setTimeout(() => {
       window.removeEventListener('blur', onWindowBlur);
+      window.removeEventListener('pagehide', onWindowBlur);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       const modal = $('#auth-modal');
-      if (popupSettled || !modal || modal.hidden || !document.hasFocus()) return;
+      if (popupSettled || !modal || modal.hidden || !document.hasFocus() || document.visibilityState === 'hidden') return;
       renderGoogleFallbackButton();
       if (errEl) {
         errEl.textContent = 'Google Sign-In popup was blocked or suppressed by this browser. Use the Google button below or sign in with email.';
@@ -11071,16 +11400,29 @@ if (document.cookie.includes('paperplane_dashboard_notice=1')) {
     const settingsBtn = $('#dashboard-notice-settings-btn');
     const dismissBtn = $('#dashboard-notice-dismiss-btn');
     if (detail) {
-      detail.textContent = state.user
-        ? `Signed in as ${state.user.email}. Your account profile, daily usage quota, billing plan, and API keys are inside Settings.`
-        : 'You were redirected from /dashboard to Tool Desk. All browser tools work right here, or open Settings to sign in, manage billing, and view usage.';
+      if (state.user) {
+        const tierLabel = state.billing?.tier_label || (state.user.tier || 'Free');
+        const validity = (typeof formatPlanExpiryDate === 'function' ? formatPlanExpiryDate(state.billing?.subscription_expires_at) : null)
+          || state.billing?.subscription_validity_label
+          || 'Active';
+        const used = state.billing?.usage_today ?? 0;
+        const limit = state.billing?.daily_limit ?? state.planLimits?.free_daily_limit ?? 10;
+        const quotaLabel = state.billing?.is_unlimited ? 'Unlimited daily quota' : `${used}/${limit} daily server ops used`;
+        detail.textContent = `Account overview for ${state.user.email} · Plan: ${tierLabel} (${validity}) · ${quotaLabel}. Full controls and API keys are below inside Account & Billing Settings.`;
+      } else {
+        detail.textContent = 'You were redirected from /dashboard to Tool Desk. All browser tools work right here, or open Account & Billing to sign in, manage plans, and view usage.';
+      }
     }
-    if (settingsBtn) settingsBtn.onclick = () => openSettingsModal('account');
+    if (settingsBtn) {
+      settingsBtn.textContent = 'Open Account & Billing';
+      settingsBtn.onclick = () => openSettingsModal('account');
+    }
     if (dismissBtn) dismissBtn.onclick = () => { if (notice) notice.hidden = true; };
     if (notice) notice.hidden = false;
   };
   showDashboardRedirectNotice();
   setTimeout(showDashboardRedirectNotice, 350);
+  document.addEventListener('paperplane:auth-changed', showDashboardRedirectNotice);
   window.addEventListener('paperplane:auth-changed', showDashboardRedirectNotice);
 }
 

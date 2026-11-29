@@ -601,44 +601,51 @@ async def count_ai_and_studio_operations(request: Request, call_next):
     """Apply the same free daily operation quota to billable AI and Studio POST workflows."""
     path = request.url.path
     expected_user = (request.headers.get("x-paperplane-expected-user") or "").strip()
-    if expected_user and (path.startswith("/api/ai/") or path.startswith("/api/studio/")):
-        actual_identity = _quota_identity_from_request(request) or ""
-        if actual_identity != expected_user:
-            return JSONResponse(
-                status_code=409,
-                content={
-                    "detail": "Your active account session changed in another tab. Refresh this page before continuing.",
-                    "code": "SESSION_USER_MISMATCH",
-                },
-            )
-    # Reads such as /api/ai/capabilities are called while rendering tool pages.
-    # Counting them against the provider request budget lets ordinary navigation
-    # exhaust the user's 12 AI calls/minute before they submit a single document.
-    provider_ai_call = request.method == "POST" and (
-        path in _BILLABLE_AI_ENDPOINTS or path == "/api/ai/test-connection"
-    )
-    if provider_ai_call:
-        identity = _quota_identity_from_request(request) or get_client_ip(request)
-        if not consume_rate_limit(f"ai-account:{identity}", 12, window_seconds=60):
-            return JSONResponse(
-                status_code=429,
-                content={"detail": "AI request limit exceeded. Try again in a minute."},
-                headers={"Retry-After": "60"},
-            )
-    _non_billable_studio_posts = {
-        "/api/studio/forms/analyze",
-        "/api/studio/security/inspect",
-        "/api/studio/compress/analyze",
-        "/api/studio/sign/verify",
-    }
-    billable = request.method == "POST" and (
-        path in _BILLABLE_AI_ENDPOINTS
-        or (path.startswith("/api/studio/") and path not in _non_billable_studio_posts)
-    )
+    try:
+        if expected_user and (path.startswith("/api/ai/") or path.startswith("/api/studio/")):
+            actual_identity = _quota_identity_from_request(request) or ""
+            if actual_identity != expected_user:
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "detail": "Your active account session changed in another tab. Refresh this page before continuing.",
+                        "code": "SESSION_USER_MISMATCH",
+                    },
+                )
+        # Reads such as /api/ai/capabilities are called while rendering tool pages.
+        # Counting them against the provider request budget lets ordinary navigation
+        # exhaust the user's 12 AI calls/minute before they submit a single document.
+        provider_ai_call = request.method == "POST" and (
+            path in _BILLABLE_AI_ENDPOINTS or path == "/api/ai/test-connection"
+        )
+        if provider_ai_call:
+            identity = _quota_identity_from_request(request) or get_client_ip(request)
+            if not consume_rate_limit(f"ai-account:{identity}", 12, window_seconds=60):
+                return JSONResponse(
+                    status_code=429,
+                    content={"detail": "AI request limit exceeded. Try again in a minute."},
+                    headers={"Retry-After": "60"},
+                )
+        _non_billable_studio_posts = {
+            "/api/studio/forms/analyze",
+            "/api/studio/security/inspect",
+            "/api/studio/compress/analyze",
+            "/api/studio/sign/verify",
+        }
+        billable = request.method == "POST" and (
+            path in _BILLABLE_AI_ENDPOINTS
+            or (path.startswith("/api/studio/") and path not in _non_billable_studio_posts)
+        )
+        if not billable:
+            user_id = None
+            reservation = None
+        else:
+            user_id = _quota_identity_from_request(request)
+            reservation = False
+    except sqlite3.OperationalError:
+        return JSONResponse(status_code=503, content={"detail": "Database busy while checking session. Please retry."})
     if not billable:
         return await call_next(request)
-
-    user_id = _quota_identity_from_request(request)
     if REQUIRE_AUTH and not user_id:
         return await call_next(request)
     client_ip = quota_client_identity(request)
@@ -1297,9 +1304,9 @@ SEO_CATALOG = {
         "related": ("pdf_to_text", "summarize", "ai_extract", "translate"),
     },
     "ai_extract": {
-        "title": "Extract Data from PDF — AI Invoice & Resume Extraction | Paperplane",
+        "title": "Smart Metadata (Extract PDF Data) — AI Invoice & Resume Extraction | Paperplane",
         "description": "Extract structured invoice, receipt, or resume fields from PDFs into typed JSON and CSV when the configured AI engine is available.",
-        "heading": "Extract structured data from a PDF",
+        "heading": "Smart Metadata — Extract structured data from a PDF",
         "intro": "Turn semi-structured documents into fields that can be reviewed, copied, or passed into a downstream business workflow.",
         "how_to": ("Upload an invoice, resume, or supported PDF", "Choose the extraction schema", "Review and export JSON or CSV"),
         "faqs": (
@@ -2158,7 +2165,10 @@ def current_user(
     elif request and request.cookies.get("paperplane_token"):
         token = request.cookies.get("paperplane_token").strip()
 
-    user_id = authenticate(token) if token else None
+    try:
+        user_id = authenticate(token) if token else None
+    except sqlite3.OperationalError as exc:
+        raise HTTPException(503, "Database busy while checking session. Please retry.") from exc
 
     if REQUIRE_AUTH and not user_id:
         raise HTTPException(
@@ -2186,6 +2196,8 @@ def _resolve_optional_user_id(request: Request) -> str | None:
         return None
     try:
         return authenticate(token)
+    except sqlite3.OperationalError:
+        raise HTTPException(503, "Database busy while checking session. Please retry.")
     except Exception:
         return None
 
@@ -3304,6 +3316,14 @@ def process(operation: str, inputs: list[Path], options: dict, output_dir: Path)
         doc_meta = fitz.open(str(source))
         try:
             existing_meta = dict(doc_meta.metadata or {})
+            raw_info_entries: dict[str, tuple[str, str]] = {}
+            orig_info_xref = doc_meta.xref_get_key(-1, "Info")
+            if orig_info_xref[0] == "xref":
+                orig_ix = int(orig_info_xref[1].split()[0])
+                for pdf_key in ("Creator", "Producer", "CreationDate", "ModDate"):
+                    ktype, kval = doc_meta.xref_get_key(orig_ix, pdf_key)
+                    if ktype not in ("null", "") and kval:
+                        raw_info_entries[pdf_key] = (ktype, kval)
             meta_out: dict[str, str] = {}
             for key in ("title", "author", "subject", "keywords", "creator", "producer", "creationDate", "modDate"):
                 val = str(existing_meta.get(key) or "").strip()
@@ -3320,6 +3340,10 @@ def process(operation: str, inputs: list[Path], options: dict, output_dir: Path)
             info_xref = doc_meta.xref_get_key(-1, "Info")
             if info_xref[0] == "xref":
                 ix = int(info_xref[1].split()[0])
+                for pdf_key, (_ktype, kval) in raw_info_entries.items():
+                    opt_name = pdf_key[0].lower() + pdf_key[1:]
+                    if opt_name not in options and meta_out.get(opt_name):
+                        doc_meta.xref_set_key(ix, pdf_key, f"({kval})" if _ktype == "string" and not kval.startswith("(") else kval)
                 for option_name, pdf_name in (
                     ("title", "Title"), ("author", "Author"), ("subject", "Subject"),
                     ("keywords", "Keywords"), ("creator", "Creator"), ("producer", "Producer"),
@@ -4488,6 +4512,16 @@ def billing_status(request: Request, user_id: str | None = Depends(current_user)
         "free": "Free",
     }
     label = tier_labels.get(tier, "Free")
+    subscription_status = user.get("subscription_status", "inactive") if user else "inactive"
+    subscription_expires_at = user.get("subscription_expires_at") if user else None
+    validity_label = None
+    if is_pro:
+        if subscription_expires_at:
+            validity_label = f"Active ({label})"
+        elif tier == "pro":
+            validity_label = "Legacy Pro · Active (no expiry date)"
+        else:
+            validity_label = f"Active ({label})"
     return {
         "tier": tier,
         "tier_label": label,
@@ -4498,9 +4532,36 @@ def billing_status(request: Request, user_id: str | None = Depends(current_user)
         "remaining_today": "Unlimited" if is_pro else max(0, FREE_TIER_DAILY_LIMIT - usage),
         "pricing": public_pricing_catalog(),
         "plan_limits": plan_limits_payload(tier, authenticated=bool(user_id)),
-        "subscription_status": user.get("subscription_status", "inactive") if user else "inactive",
-        "subscription_expires_at": user.get("subscription_expires_at") if user else None,
+        "subscription_status": subscription_status,
+        "subscription_expires_at": subscription_expires_at,
+        "subscription_validity_label": validity_label,
         "has_payment_customer": bool(user and user.get("payment_customer_id")),
+    }
+
+
+@app.get("/api/quota/check")
+def check_daily_quota_status(request: Request, user_id: str | None = Depends(current_user)):
+    """Check whether the caller still has remaining daily server quota without consuming one."""
+    _assert_expected_user_identity(request, user_id)
+    client_ip = quota_client_identity(request)
+    allowed, usage, tier = check_operation_quota(user_id, client_ip, FREE_TIER_DAILY_LIMIT)
+    is_paid = tier in ("pro", "developer", "student_pro", "cyber_cafe", "exam_pass")
+    limit = None if is_paid else FREE_TIER_DAILY_LIMIT
+    remaining = None if is_paid else max(0, FREE_TIER_DAILY_LIMIT - usage)
+    if allowed:
+        message = ""
+    elif user_id:
+        message = f"Daily limit reached ({FREE_TIER_DAILY_LIMIT}/{FREE_TIER_DAILY_LIMIT} operations on Free Tier). Paid plans have no daily operation cap; upload and batch limits still apply."
+    else:
+        message = f"Daily guest limit reached ({FREE_TIER_DAILY_LIMIT}/{FREE_TIER_DAILY_LIMIT} operations). Create a free account or choose a paid plan with no daily operation cap; upload and batch limits still apply."
+    return {
+        "allowed": allowed,
+        "tier": tier,
+        "signed_in": bool(user_id),
+        "usage_today": usage,
+        "daily_limit": limit,
+        "remaining_today": remaining if remaining is not None else "Unlimited",
+        "message": message,
     }
 
 
@@ -4854,18 +4915,68 @@ def validate_ai_chat_question(question: str) -> None:
             f"AI Chat questions are limited to {AI_CHAT_QUESTION_MAX_CHARS:,} characters.",
         )
 
+def _parse_chat_history(raw_history: str | None) -> list[dict[str, str]]:
+    if not raw_history:
+        return []
+    try:
+        parsed = json.loads(raw_history)
+    except Exception:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    clean: list[dict[str, str]] = []
+    for item in parsed[-8:]:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").strip().lower()
+        text = str(item.get("text") or item.get("content") or "").strip()
+        if role in {"user", "assistant"} and text:
+            clean.append({"role": role, "text": text[:600]})
+    return clean[-6:]
+
+
+def _format_history_block(history_items: list[dict[str, str]]) -> str:
+    if not history_items:
+        return ""
+    lines = [
+        f"{'User' if item['role'] == 'user' else 'Assistant'}: {item['text']}"
+        for item in history_items
+    ]
+    return "RECENT CONVERSATION HISTORY:\n" + "\n".join(lines) + "\n\n"
+
+
+@app.post("/api/ai/session-kb/clear")
+async def ai_clear_session_kb(
+    request: Request,
+    doc_key: str = Form(""),
+    user_id: str | None = Depends(current_user),
+):
+    """Immediately drop RAM-only extracted chunks for the active AI chat document."""
+    _assert_expected_user_identity(request, user_id)
+    base_identity = user_id or quota_client_identity(request)
+    ai_engine.clear_session_document_kb(f"{base_identity}|active")
+    if doc_key.strip():
+        ai_engine.clear_session_document_kb(f"{base_identity}|{doc_key.strip()[:80]}")
+    return {"status": "cleared"}
+
+
 @app.post("/api/ai/chat")
 async def ai_chat(
     request: Request,
     file: UploadFile | None = File(None),
     question: str = Form(...),
+    doc_key: str = Form(""),
+    history: str = Form("[]"),
     user_id: str | None = Depends(current_user)
 ):
     _assert_expected_user_identity(request, user_id)
     validate_ai_chat_question(question)
     temp_dir = Path(tempfile.mkdtemp())
+    base_identity = user_id or quota_client_identity(request)
+    session_kb_key = f"{base_identity}|{doc_key.strip()[:80] or 'active'}"
     try:
         if file is None:
+            cached_kb = ai_engine.get_session_document_kb(session_kb_key) or ai_engine.get_session_document_kb(f"{base_identity}|active")
             greeting = ai_engine._simple_greeting_reply(question)
             if greeting:
                 return {"answer": greeting, "citations": [], "retrieval_method": None, "fallback_used": False}
@@ -4876,6 +4987,37 @@ async def ai_chat(
                 return {"answer": ai_engine._CODE_SCOPE_REPLY, "citations": [], "retrieval_method": None, "fallback_used": False}
             if ai_engine._is_identity_question(question):
                 return {"answer": ai_engine._PAPERPLANE_IDENTITY, "citations": [], "retrieval_method": None, "fallback_used": False}
+            if cached_kb and cached_kb.get("chunks"):
+                chunks = cached_kb["chunks"]
+                broad_summary = ai_engine.is_broad_document_chat_query(question)
+                chosen = (
+                    ai_engine._select_broad_summary_chunks(chunks, max_pages=16)
+                    if broad_summary
+                    else ai_engine.LightweightRAG(chunks).search(question, top_k=8)
+                )
+                allow_broad_fallback = broad_summary or not ai_engine._substantive_query_tokens(question)
+                if not chosen and allow_broad_fallback:
+                    chosen = ai_engine._select_broad_summary_chunks(chunks, max_pages=16)
+                if chosen:
+                    citations = sorted({c.page_number for c in chosen})
+                    ctx = "\n\n---\n\n".join(f"[Page {c.page_number}]:\n{c.text}" for c in chosen)
+                    hist_block = _format_history_block(_parse_chat_history(history))
+                    prompt = (
+                        f"DOCUMENT METADATA\nFilename: {cached_kb.get('filename', 'document.pdf')}\n"
+                        f"Page count: {cached_kb.get('page_count', len(citations))}\n\n"
+                        f"{hist_block}DOCUMENT EXCERPTS:\n{ctx}\n\nUSER QUESTION: {question}"
+                    )
+                    sys_prompt = ai_engine._PAPERPLANE_SYSTEM_PROMPT + " Answer accurately using only the provided document excerpts and cite factual claims as [Page X]."
+                    if ai_engine.AI_KILL_SWITCH or not ai_engine._current_bluesminds_api_key():
+                        ans = ai_engine._offline_rag_fallback(sys_prompt, f"DOCUMENT EXCERPTS:\n{ctx}\n\nUSER QUESTION: {question}")
+                        ans, aligned = ai_engine.align_answer_citations(ans, citations)
+                        return {"answer": ans, "citations": aligned, "retrieval_method": "Session Memory Extraction", "fallback_used": True}
+                    ans = await asyncio.to_thread(ai_engine.call_llm, sys_prompt, prompt, 50)
+                    ans = ai_engine._guard_ai_output(ans)
+                    if ai_engine.is_safety_classifier_output(ans):
+                        ans = ai_engine._offline_rag_fallback(sys_prompt, f"DOCUMENT EXCERPTS:\n{ctx}\n\nUSER QUESTION: {question}")
+                    ans, aligned = ai_engine.align_answer_citations(ans, citations)
+                    return {"answer": ans, "citations": aligned, "retrieval_method": "Session Document KB", "fallback_used": False}
             if ai_engine._is_document_question(question):
                 return {"answer": "No PDF is open. Upload a document for a cited answer, or ask a general question directly.", "citations": [], "retrieval_method": None}
             correction = ai_engine.correct_false_premise(None, question)
@@ -4887,7 +5029,11 @@ async def ai_chat(
         temp_pdf = temp_dir / "chat_doc.pdf"
         await save_upload_spooled_async(file, temp_pdf, max_bytes=upload_limit_bytes_for_user(user_id))
         enforce_ai_document_page_limit(temp_pdf)
-        return await asyncio.to_thread(ai_engine.chat_with_pdf, temp_pdf, question)
+        chunks_loaded = await asyncio.to_thread(ai_engine.extract_chunks_from_pdf, temp_pdf)
+        pg_cnt, pg_meta = await asyncio.to_thread(ai_engine._pdf_metadata_facts, temp_pdf)
+        ai_engine.store_session_document_kb(session_kb_key, file.filename or "document.pdf", pg_cnt, chunks_loaded, pg_meta)
+        ai_engine.store_session_document_kb(f"{base_identity}|active", file.filename or "document.pdf", pg_cnt, chunks_loaded, pg_meta)
+        return await asyncio.to_thread(ai_engine.chat_with_pdf, temp_pdf, question, file.filename)
     except ValueError as ve:
         raise HTTPException(status_code=503, detail=str(ve))
     except RuntimeError as re_err:
@@ -4913,12 +5059,18 @@ async def ai_chat_stream(
     request: Request,
     file: UploadFile | None = File(None),
     question: str = Form(...),
+    doc_key: str = Form(""),
+    history: str = Form("[]"),
     user_id: str | None = Depends(current_user),
 ):
     """SSE chat endpoint: reports real work stages and streams upstream content deltas."""
     _assert_expected_user_identity(request, user_id)
     validate_ai_chat_question(question)
     temp_dir = Path(tempfile.mkdtemp())
+    base_identity = user_id or quota_client_identity(request)
+    session_kb_key = f"{base_identity}|{doc_key.strip()[:80] or 'active'}"
+    parsed_history = _parse_chat_history(history)
+    hist_block = _format_history_block(parsed_history)
 
     def frame(kind: str, **data: Any) -> str:
         return f"event: {kind}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
@@ -4949,22 +5101,42 @@ async def ai_chat_stream(
             system_prompt = ai_engine._PAPERPLANE_SYSTEM_PROMPT
             user_prompt = question
             document_question = ai_engine._is_document_question(question)
-            if file is not None:
-                temp_pdf = temp_dir / "chat_stream.pdf"
-                await save_upload_spooled_async(file, temp_pdf, max_bytes=upload_limit_bytes_for_user(user_id))
-                enforce_ai_document_page_limit(temp_pdf)
-                if re.search(r"\b(how many pages?|page count|number of pages|document title|pdf title|file name|filename|title of (?:this|the) (?:document|pdf)|what(?:'s| is) (?:the )?(?:document )?title)\b", question, re.IGNORECASE):
-                    metadata_result = await asyncio.to_thread(ai_engine.chat_with_pdf, temp_pdf, question, file.filename)
-                    yield frame("replace", text=metadata_result["answer"])
-                    yield frame("done", citations=metadata_result.get("citations", []), mode="document_metadata")
-                    return
-                yield frame("stage", stage="Extracting…")
-                chunks = await asyncio.to_thread(ai_engine.extract_chunks_from_pdf, temp_pdf)
-                page_count, pdf_metadata = await asyncio.to_thread(ai_engine._pdf_metadata_facts, temp_pdf)
-                document_title = pdf_metadata.get("title") or file.filename or "document.pdf"
+            broad_summary = ai_engine.is_broad_document_chat_query(question)
+            cached_kb = (
+                None
+                if file is not None
+                else (
+                    ai_engine.get_session_document_kb(session_kb_key)
+                    or (ai_engine.get_session_document_kb(f"{base_identity}|active") if parsed_history else None)
+                )
+            )
+            has_doc_context = file is not None or bool(cached_kb and cached_kb.get("chunks"))
+            if has_doc_context:
+                if file is not None:
+                    temp_pdf = temp_dir / "chat_stream.pdf"
+                    await save_upload_spooled_async(file, temp_pdf, max_bytes=upload_limit_bytes_for_user(user_id))
+                    enforce_ai_document_page_limit(temp_pdf)
+                    if re.search(r"\b(how many pages?|page count|number of pages|document title|pdf title|file name|filename|title of (?:this|the) (?:document|pdf)|what(?:'s| is) (?:the )?(?:document )?title)\b", question, re.IGNORECASE):
+                        metadata_result = await asyncio.to_thread(ai_engine.chat_with_pdf, temp_pdf, question, file.filename)
+                        yield frame("replace", text=metadata_result["answer"])
+                        yield frame("done", citations=metadata_result.get("citations", []), mode="document_metadata")
+                        return
+                    yield frame("stage", stage="Extracting…")
+                    chunks = await asyncio.to_thread(ai_engine.extract_chunks_from_pdf, temp_pdf)
+                    page_count, pdf_metadata = await asyncio.to_thread(ai_engine._pdf_metadata_facts, temp_pdf)
+                    doc_filename = file.filename or "document.pdf"
+                    ai_engine.store_session_document_kb(session_kb_key, doc_filename, page_count, chunks, pdf_metadata)
+                    ai_engine.store_session_document_kb(f"{base_identity}|active", doc_filename, page_count, chunks, pdf_metadata)
+                else:
+                    temp_pdf = None
+                    chunks = cached_kb["chunks"]
+                    page_count = int(cached_kb.get("page_count") or 1)
+                    pdf_metadata = dict(cached_kb.get("metadata") or {})
+                    doc_filename = str(cached_kb.get("filename") or "document.pdf")
+                document_title = pdf_metadata.get("title") or doc_filename
                 system_prompt += (
                     "\n\nDOCUMENT METADATA\n"
-                    f"Filename: {file.filename or 'document.pdf'}\n"
+                    f"Filename: {doc_filename}\n"
                     f"Page count: {page_count}\n"
                     f"Title: {document_title}\n"
                 )
@@ -4975,11 +5147,12 @@ async def ai_chat_stream(
                     yield frame("replace", text=sparse_response["answer"])
                     yield frame("done", citations=[], mode="sparse_text_guidance")
                     return
-                correction = await asyncio.to_thread(ai_engine.correct_false_premise, temp_pdf, question)
-                if correction:
-                    yield frame("replace", text=correction)
-                    yield frame("done", citations=[])
-                    return
+                if temp_pdf is not None:
+                    correction = await asyncio.to_thread(ai_engine.correct_false_premise, temp_pdf, question)
+                    if correction:
+                        yield frame("replace", text=correction)
+                        yield frame("done", citations=[])
+                        return
                 yield frame("stage", stage="Analysing…")
                 if not chunks:
                     yield frame("replace", text="No readable text was found in this document to answer your question.")
@@ -4987,14 +5160,22 @@ async def ai_chat_stream(
                     return
                 yield frame("stage", stage="Searching…")
                 page_match = re.search(r"\bpage\s+(\d+)\b", question, re.IGNORECASE)
-                broad_summary = bool(re.search(r"\b(summar(?:y|ize|ise)|overview|key points|important information)\b", question, re.IGNORECASE))
                 if page_match:
                     requested = int(page_match.group(1))
                     chosen = [chunk for chunk in chunks if chunk.page_number == requested]
                 elif broad_summary:
-                    chosen = ai_engine._select_broad_summary_chunks(chunks)
+                    chosen = ai_engine._select_broad_summary_chunks(chunks, max_pages=16)
                 else:
                     chosen = ai_engine.LightweightRAG(chunks).search(question, top_k=8)
+                # Keep loaded short documents or conversational follow-ups grounded in the PDF
+                # when no specific unmatched term is queried (ID 490), without masking absent search hits.
+                allow_broad_fallback = broad_summary or (
+                    chunks
+                    and not ai_engine._substantive_query_tokens(question)
+                    and (page_count <= 5 or document_question or parsed_history)
+                )
+                if not chosen and chunks and allow_broad_fallback:
+                    chosen = ai_engine._select_broad_summary_chunks(chunks, max_pages=16)
                 if not chosen:
                     if document_question:
                         yield frame("replace", text="No relevant information found in the document for your question.")
@@ -5006,12 +5187,12 @@ async def ai_chat_stream(
                         return
                     citations = []
                     system_prompt = ai_engine._PAPERPLANE_SYSTEM_PROMPT + " No matching passage was found in the open PDF; answer the user's general question concisely without inventing PDF citations."
-                    user_prompt = question
+                    user_prompt = f"{hist_block}{question}" if hist_block else question
                 else:
                     citations = sorted({chunk.page_number for chunk in chosen})
                     context = "\n\n---\n\n".join(f"[Page {chunk.page_number}]:\n{chunk.text}" for chunk in chosen)
                     system_prompt += " Answer accurately using only the provided document excerpts and cite factual claims as [Page X]."
-                    user_prompt = f"DOCUMENT EXCERPTS:\n{context}\n\nUSER QUESTION: {question}"
+                    user_prompt = f"{hist_block}DOCUMENT EXCERPTS:\n{context}\n\nUSER QUESTION: {question}"
             else:
                 if file is None and document_question:
                     yield frame("replace", text="No PDF is open. Upload a document for a cited answer, or ask a general question directly.")
@@ -5027,10 +5208,11 @@ async def ai_chat_stream(
             # With the external provider deliberately disabled, PDF chat still
             # returns a clearly labelled local extractive answer. It never
             # represents that answer as model-generated.
-            if file is not None and (
+            if has_doc_context and (
                 ai_engine.AI_KILL_SWITCH or not ai_engine._current_bluesminds_api_key()
             ):
-                local_answer = ai_engine._offline_rag_fallback(system_prompt, user_prompt)
+                offline_prompt = f"DOCUMENT EXCERPTS:\n{context}\n\nUSER QUESTION: {question}" if citations else user_prompt
+                local_answer = ai_engine._offline_rag_fallback(system_prompt, offline_prompt)
                 local_answer, local_citations = ai_engine.align_answer_citations(local_answer, citations)
                 yield frame("stage", stage="Generating…")
                 for word in re.findall(r"\S+\s*", local_answer):
@@ -5383,18 +5565,68 @@ def ai_summarize_pdf_export(payload: dict = Body(default={})):
     )
 
 
+def _studio_output_name(upload_or_name: UploadFile | str | None, suffix: str, ext: str = "pdf") -> str:
+    raw_name = getattr(upload_or_name, "filename", upload_or_name)
+    stem = _clean_output_stem(None, {"_original_filename": str(raw_name or "document.pdf")})
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-") or "document"
+    safe_suffix = re.sub(r"[^A-Za-z0-9_-]+", "_", suffix).strip("_-") or "output"
+    return f"{safe_stem}_{safe_suffix}.{ext.lstrip('.')}"
+
+
+def _studio_download_headers(upload_or_name: UploadFile | str | None, suffix: str, ext: str = "pdf") -> dict[str, str]:
+    filename = _studio_output_name(upload_or_name, suffix, ext=ext)
+    return {
+        "Content-Disposition": f'attachment; filename="{filename}"',
+        "Access-Control-Expose-Headers": "Content-Disposition",
+    }
+
+
 @app.get("/api/ai/capabilities", tags=["AI Intelligence"])
-def ai_capabilities():
-    """Expose only whether executive summarization can run, never provider details."""
+def ai_capabilities(probe: bool = False):
+    """Expose only whether executive summarization can run honestly without leaking configuration details."""
     if ai_engine.AI_KILL_SWITCH:
         return {
             "executive_brief_available": False,
             "reason": "ai_service_disabled",
         }
     available = bool(ai_engine._current_bluesminds_api_key())
+    if not available:
+        return {
+            "executive_brief_available": False,
+            "reason": "ai_service_not_configured",
+        }
+    runtime_cfg = ai_engine._runtime_ai_config()
+    if runtime_cfg.get("configuration_error"):
+        return {
+            "executive_brief_available": False,
+            "reason": "ai_service_misconfigured",
+        }
+    if ai_engine.is_non_general_chat_model(runtime_cfg.get("model")):
+        return {
+            "executive_brief_available": False,
+            "reason": "ai_service_unsuitable_target",
+        }
+    runtime_status = ai_engine._get_ai_provider_status()
+    if (
+        runtime_status.get("applies_to_current_provider", False)
+        or runtime_status.get("last_provider") == str(runtime_cfg.get("provider") or "").lower()
+    ):
+        last_status = runtime_status.get("last_status")
+        if last_status in {"rate_limited", "unavailable", "invalid_response"} and not runtime_status.get("fallback_active"):
+            return {
+                "executive_brief_available": False,
+                "reason": f"ai_{last_status}",
+            }
+    if probe:
+        health = ai_engine.test_bluesminds_connectivity()
+        if health.get("status") != "connected":
+            return {
+                "executive_brief_available": False,
+                "reason": "ai_upstream_unreachable",
+            }
     return {
-        "executive_brief_available": available,
-        "reason": None if available else "ai_service_not_configured",
+        "executive_brief_available": True,
+        "reason": None,
     }
 
 
@@ -5441,7 +5673,7 @@ async def pdf_annotate_endpoint(
         return StreamingResponse(
             io.BytesIO(content),
             media_type="application/pdf",
-            headers={"Content-Disposition": 'attachment; filename="annotated.pdf"'}
+            headers=_studio_download_headers(file, "annotated"),
         )
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -5551,7 +5783,7 @@ def studio_apply_edits(
             _reencrypt_studio_output_if_needed(out_path, password, orig_perms)
 
         return FileResponse(
-            out_path, media_type="application/pdf", filename="edited.pdf",
+            out_path, media_type="application/pdf", filename=_studio_output_name(file, "edited"),
             background=BackgroundTask(shutil.rmtree, temp_dir, ignore_errors=True),
         )
     except HTTPException:
@@ -5608,7 +5840,7 @@ async def studio_page_insert(
         return StreamingResponse(
             io.BytesIO(out_path.read_bytes()),
             media_type="application/pdf",
-            headers={"Content-Disposition": 'attachment; filename="with_page.pdf"'}
+            headers=_studio_download_headers(file, "with_page"),
         )
     except HTTPException:
         raise
@@ -5680,7 +5912,7 @@ async def studio_page_delete(
         return StreamingResponse(
             io.BytesIO(out_path.read_bytes()),
             media_type="application/pdf",
-            headers={"Content-Disposition": 'attachment; filename="deleted_page.pdf"'}
+            headers=_studio_download_headers(file, "deleted_page"),
         )
     except HTTPException:
         raise
@@ -5744,7 +5976,7 @@ async def studio_page_duplicate(
         return StreamingResponse(
             io.BytesIO(out_path.read_bytes()),
             media_type="application/pdf",
-            headers={"Content-Disposition": 'attachment; filename="duplicated.pdf"'}
+            headers=_studio_download_headers(file, "duplicated"),
         )
     except HTTPException:
         raise
@@ -5805,7 +6037,7 @@ def studio_pages_reorder(
             _reencrypt_studio_output_if_needed(out_path, password, orig_perms)
 
         return FileResponse(
-            out_path, media_type="application/pdf", filename="reordered.pdf",
+            out_path, media_type="application/pdf", filename=_studio_output_name(file, "reordered"),
             background=BackgroundTask(shutil.rmtree, temp_dir, ignore_errors=True),
         )
     except HTTPException:
@@ -5860,7 +6092,7 @@ async def studio_pages_rotate(
         return StreamingResponse(
             io.BytesIO(out_path.read_bytes()),
             media_type="application/pdf",
-            headers={"Content-Disposition": 'attachment; filename="rotated.pdf"'}
+            headers=_studio_download_headers(file, "rotated"),
         )
     except HTTPException:
         raise
@@ -5916,7 +6148,7 @@ async def studio_pages_crop(
         return StreamingResponse(
             io.BytesIO(out_path.read_bytes()),
             media_type="application/pdf",
-            headers={"Content-Disposition": 'attachment; filename="cropped.pdf"'}
+            headers=_studio_download_headers(file, "cropped"),
         )
     except HTTPException:
         raise
@@ -5972,7 +6204,7 @@ async def studio_pages_resize(
         return StreamingResponse(
             io.BytesIO(out_path.read_bytes()),
             media_type="application/pdf",
-            headers={"Content-Disposition": 'attachment; filename="resized.pdf"'}
+            headers=_studio_download_headers(file, "resized"),
         )
     except HTTPException:
         raise
@@ -6021,7 +6253,7 @@ async def studio_pages_extract(
         return StreamingResponse(
             io.BytesIO(out_path.read_bytes()),
             media_type="application/pdf",
-            headers={"Content-Disposition": 'attachment; filename="extracted.pdf"'}
+            headers=_studio_download_headers(file, "extracted"),
         )
     except HTTPException:
         raise
@@ -6076,7 +6308,7 @@ async def studio_pages_import(
         return StreamingResponse(
             io.BytesIO(out_path.read_bytes()),
             media_type="application/pdf",
-            headers={"Content-Disposition": 'attachment; filename="imported.pdf"'}
+            headers=_studio_download_headers(base_file, "imported"),
         )
     except HTTPException:
         raise
@@ -6192,7 +6424,7 @@ async def studio_documents_split(
         return StreamingResponse(
             io.BytesIO(zip_path.read_bytes()),
             media_type="application/zip",
-            headers={"Content-Disposition": 'attachment; filename="split_documents.zip"'}
+            headers=_studio_download_headers(file, "split", ext="zip"),
         )
     except ValueError as err:
         raise HTTPException(400, str(err)) from err
@@ -6296,7 +6528,7 @@ async def studio_ocr(
             _reencrypt_studio_output_if_needed(out_path, password, orig_perms)
 
         headers = {
-            "Content-Disposition": 'attachment; filename="ocr_searchable.pdf"',
+            **_studio_download_headers(file, "ocr_searchable"),
             "X-Pages-Processed": str(report["pages_processed"]),
             "X-Pages-OCRed": str(report["pages_ocrd"]),
             "X-Already-Searchable": str(report["pages_already_searchable"]),
@@ -6421,7 +6653,7 @@ async def studio_compress(
             _reencrypt_studio_output_if_needed(out_path, password, orig_perms)
 
         headers = {
-            "Content-Disposition": 'attachment; filename="compressed.pdf"',
+            **_studio_download_headers(file, "compressed"),
             "X-Original-Size": str(report["original_size"]),
             "X-Output-Size": str(report["output_size"]),
             "X-Saved-Bytes": str(report["saved_bytes"]),
@@ -6514,7 +6746,7 @@ async def studio_repair(
             _reencrypt_studio_output_if_needed(out_path, password, orig_perms)
 
         headers = {
-            "Content-Disposition": 'attachment; filename="repaired.pdf"',
+            **_studio_download_headers(file, "repaired"),
             "X-Repair-Valid": str(report["valid"]),
             "X-Recovered-Pages": str(report["recovered_pages"]),
             "X-Unrecoverable-Pages": str(report["unrecoverable_pages"]),
@@ -6713,7 +6945,7 @@ async def studio_images_to_pdf(
         val_report = converters.validate_conversion_output(out_pdf, "pdf")
 
         headers = {
-            "Content-Disposition": 'attachment; filename="images_combined.pdf"',
+            **_studio_download_headers(files[0] if files else "images", "combined"),
             "X-Converted-Pages": str(val_report["metrics"]["pages"]),
             "Access-Control-Expose-Headers": "Content-Disposition, X-Converted-Pages"
         }
@@ -6795,7 +7027,7 @@ async def studio_forms_add_field(
         return StreamingResponse(
             io.BytesIO(out_path.read_bytes()),
             media_type="application/pdf",
-            headers={"Content-Disposition": 'attachment; filename="form_field_added.pdf"'}
+            headers=_studio_download_headers(file, "form_field_added"),
         )
     except HTTPException:
         raise
@@ -6828,7 +7060,7 @@ async def studio_forms_fill(
         return StreamingResponse(
             io.BytesIO(out_path.read_bytes()),
             media_type="application/pdf",
-            headers={"Content-Disposition": 'attachment; filename="form_filled.pdf"'}
+            headers=_studio_download_headers(file, "form_filled"),
         )
     except HTTPException:
         raise
@@ -6867,7 +7099,7 @@ async def studio_forms_flatten(
         return StreamingResponse(
             io.BytesIO(out_path.read_bytes()),
             media_type="application/pdf",
-            headers={"Content-Disposition": 'attachment; filename="forms_flattened.pdf"'}
+            headers=_studio_download_headers(file, "forms_flattened"),
         )
     except HTTPException:
         raise
@@ -6898,7 +7130,7 @@ async def studio_forms_reset(
         return StreamingResponse(
             io.BytesIO(out_path.read_bytes()),
             media_type="application/pdf",
-            headers={"Content-Disposition": 'attachment; filename="forms_reset.pdf"'}
+            headers=_studio_download_headers(file, "forms_reset"),
         )
     except HTTPException:
         raise
@@ -6955,7 +7187,7 @@ async def studio_forms_import(
         return StreamingResponse(
             io.BytesIO(out_path.read_bytes()),
             media_type="application/pdf",
-            headers={"Content-Disposition": 'attachment; filename="forms_imported.pdf"'}
+            headers=_studio_download_headers(file, "forms_imported"),
         )
     except HTTPException:
         raise
@@ -7004,7 +7236,7 @@ async def studio_sign_visual(
         return StreamingResponse(
             io.BytesIO(out_path.read_bytes()),
             media_type="application/pdf",
-            headers={"Content-Disposition": 'attachment; filename="visually_signed.pdf"'}
+            headers=_studio_download_headers(file, "visually_signed"),
         )
     except HTTPException:
         raise
@@ -7063,7 +7295,7 @@ async def studio_sign_digital(
         return StreamingResponse(
             io.BytesIO(out_path.read_bytes()),
             media_type="application/pdf",
-            headers={"Content-Disposition": 'attachment; filename="digitally_signed.pdf"'}
+            headers=_studio_download_headers(file, "digitally_signed"),
         )
     except HTTPException:
         raise
@@ -7125,7 +7357,7 @@ async def studio_security_protect(
         return StreamingResponse(
             io.BytesIO(out_path.read_bytes()),
             media_type="application/pdf",
-            headers={"Content-Disposition": 'attachment; filename="protected.pdf"'}
+            headers=_studio_download_headers(file, "protected"),
         )
     except HTTPException:
         raise
@@ -7171,7 +7403,7 @@ async def studio_security_unlock(
         return StreamingResponse(
             io.BytesIO(out_path.read_bytes()),
             media_type="application/pdf",
-            headers={"Content-Disposition": 'attachment; filename="unlocked.pdf"'}
+            headers=_studio_download_headers(file, "unlocked"),
         )
     except HTTPException:
         raise
@@ -7256,7 +7488,7 @@ async def studio_security_sanitize(
             io.BytesIO(out_path.read_bytes()),
             media_type="application/pdf",
             headers={
-                "Content-Disposition": 'attachment; filename="sanitized.pdf"',
+                **_studio_download_headers(file, "sanitized"),
                 "X-Paperplane-Sanitize-Report": json.dumps(sanitize_report, separators=(",", ":")),
             }
         )
@@ -7304,7 +7536,7 @@ async def studio_security_redact(
         return StreamingResponse(
             io.BytesIO(out_path.read_bytes()),
             media_type="application/pdf",
-            headers={"Content-Disposition": 'attachment; filename="redacted.pdf"'}
+            headers=_studio_download_headers(file, "redacted"),
         )
     except HTTPException:
         raise
@@ -7914,7 +8146,9 @@ async def commit_chunked_upload(
     uploads: list[UploadFile] = []
     try:
         for file_index, file_data in enumerate(manifest["files"]):
-            assembled = temporary_output_dir / f"{file_index}-{file_data['name']}"
+            file_dir = temporary_output_dir / str(file_index)
+            file_dir.mkdir(parents=True, exist_ok=True)
+            assembled = file_dir / Path(str(file_data["name"] or "document.pdf")).name
             with assembled.open("xb") as destination:
                 for chunk_index in range(file_data["chunk_count"]):
                     part = session_dir / f"file-{file_index}-chunk-{chunk_index}.part"
@@ -8064,7 +8298,7 @@ def create_job_endpoint(
         if usage_today is None:
             limit_response = _quota_limit_response(get_daily_usage(subject), user_tier, bool(user_id))
             raise HTTPException(402, json.loads(limit_response.body)["detail"])
-        reservation = (subject, usage_day) if operation in {"translate", "summarize", "ai_extract", "ai_chat"} else None
+        reservation = (subject, usage_day)
         usage_refunded = False
         submission_recorded = False
         try:
@@ -8817,6 +9051,7 @@ def web_app_manifest():
 
 
 @app.get("/service-worker.js", include_in_schema=False)
+@app.get("/sw.js", include_in_schema=False)
 def service_worker_script():
     worker_path = ROOT / "web" / "assets" / "service-worker.js"
     if not worker_path.is_file():
@@ -9879,6 +10114,7 @@ def admin_portal_page():
             <label class="field-label" for="ai-provider-select">AI Provider Architecture</label>
             <select id="ai-provider-select" class="form-select">
               <option value="openai_compatible">OpenAI-Compatible / Universal Gateway</option>
+              <option value="nvidia">NVIDIA NIM (integrate.api.nvidia.com)</option>
               <option value="bluesminds">Bluesminds Gateway</option>
               <option value="openrouter">OpenRouter AI</option>
               <option value="anthropic">Anthropic (Claude Direct / Proxy)</option>
@@ -9917,6 +10153,7 @@ def admin_portal_page():
               <select id="ai-fallback-provider-select" class="form-select">
                 <option value="">Disabled</option>
                 <option value="openai_compatible">OpenAI-Compatible / Universal Gateway</option>
+                <option value="nvidia">NVIDIA NIM (integrate.api.nvidia.com)</option>
                 <option value="bluesminds">Bluesminds Gateway</option>
                 <option value="openrouter">OpenRouter AI</option>
                 <option value="anthropic">Anthropic (Claude Direct / Proxy)</option>
@@ -9983,11 +10220,18 @@ def admin_portal_page():
             <tr><td colspan="6" style="text-align: center; color: var(--text-muted); padding: 30px;">Loading security audit logs...</td></tr>
           </tbody>
         </table>
+        <div id="audit-pagination" style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; border-top: 1px solid var(--border-color); flex-wrap: wrap;">
+          <span id="audit-page-info" style="font-size: 13px; color: var(--text-muted);">Showing recent security events</span>
+          <div style="display: flex; gap: 8px;">
+            <button type="button" class="btn btn-xs" id="audit-prev-btn" disabled>Previous</button>
+            <button type="button" class="btn btn-xs" id="audit-next-btn" disabled>Next</button>
+          </div>
+        </div>
       </div>
     </div>
   </main>
 
-  <script src="/assets/admin.js?v=23" defer></script>
+  <script src="/assets/admin.js?v=24" defer></script>
 </body>
 </html>""")
 
@@ -10009,13 +10253,20 @@ def tool_landing_page(tool_slug: str, request: Request):
 @app.get("/api/admin/audit-summary", include_in_schema=False)
 def get_admin_audit_summary(
     _: None = Depends(_require_admin),
-    limit: int = 50
+    limit: int = 50,
+    offset: int = 0,
 ):
-    """Owner-only view of recent logins, registrations, and platform activity."""
-    logs = get_recent_audit_logs(limit=limit)
+    """Owner-only paginated view of logins, registrations, and platform security activity."""
+    safe_limit = max(1, min(500, int(limit or 50)))
+    safe_offset = max(0, int(offset or 0))
+    logs = get_recent_audit_logs(limit=safe_limit, offset=safe_offset)
+    total_count = persistence.get_audit_logs_count()
     return {
         "status": "success",
         "total_records": len(logs),
+        "total_count": total_count,
+        "limit": safe_limit,
+        "offset": safe_offset,
         "recent_activity": logs
     }
 
@@ -10785,32 +11036,40 @@ async def custom_404_handler(request: Request, exc: HTTPException):
   <meta charset="UTF-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
   <title>404 Page Not Found — Paperplane PDF</title>
+  <script src="/assets/theme-init.js?v=13"></script>
   <style>
     * { box-sizing: border-box; }
-    body { display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; background: #0d1416; color: #f0f5f4; font-family: system-ui, -apple-system, sans-serif; margin: 0; text-align: center; }
-    .site-nav { width: 100%; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px 20px; padding: 14px clamp(16px, 4vw, 48px); border-bottom: 1px solid #26363a; background: #121a1c; }
-    .site-brand { color: #f0f5f4; font-size: 17px; font-weight: 800; letter-spacing: -.03em; text-decoration: none; }
-    .site-brand span { color: #ff4b26; }
-    .site-nav-links { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px 18px; }
-    .site-nav-links a { min-height: 36px; display: inline-flex; align-items: center; color: #d8e2df; font-size: 13px; font-weight: 650; text-decoration: none; }
-    .site-nav-links a:hover, .site-nav-links a:focus-visible { color: #ff6a48; text-decoration: underline; text-underline-offset: 3px; }
+    :root { --bg: #0f1618; --panel: #141e21; --border: #28393d; --text: #f0f5f4; --muted: #94a3b8; --nav-text: #d8e2df; }
+    html[data-paperplane-theme="light"] { --bg: #f8faf9; --panel: #ffffff; --border: #d9e2ec; --text: #142023; --muted: #4b5563; --nav-text: #142023; }
+    body { display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, sans-serif; margin: 0; text-align: center; }
+    .site-nav { width: 100%; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px 20px; padding: 12px clamp(16px, 4vw, 32px); border-bottom: 1px solid var(--border); background: var(--panel); }
+    .site-brand { display: inline-flex; align-items: center; gap: 10px; color: var(--text); font-size: 16px; font-weight: 800; letter-spacing: -.03em; text-decoration: none; }
+    .site-brand-mark { width: 28px; height: 28px; border-radius: 8px; background: #ff4b26; color: #fff; display: grid; place-items: center; }
+    .site-nav-links { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px 14px; }
+    .site-nav-links a { min-height: 36px; display: inline-flex; align-items: center; padding: 0 10px; border-radius: 999px; color: var(--nav-text); font-size: 13px; font-weight: 600; text-decoration: none; }
+    .site-nav-links a:hover, .site-nav-links a:focus-visible { background: rgba(255, 75, 38, 0.12); color: #ff4b26; }
+    .site-nav-links a.nav-cta { background: #ff4b26; color: #ffffff; padding: 0 14px; }
     main { flex: 1; display: grid; place-items: center; padding: 20px 12px; }
-    .box { width: min(100%, 480px); padding: 40px 24px; background: #141e21; border: 1px solid #28393d; border-radius: 16px; box-shadow: 0 20px 48px rgba(0,0,0,0.4); margin: 0; }
+    .box { width: min(100%, 480px); padding: 40px 24px; background: var(--panel); border: 1px solid var(--border); border-radius: 16px; box-shadow: 0 20px 48px rgba(0,0,0,0.2); margin: 0; }
     h1 { font-size: 72px; margin: 0; color: #ff4b26; font-weight: 800; line-height: 1; }
     h2 { font-size: 22px; margin: 16px 0 12px; }
-    p { color: #94a3b8; font-size: 14px; line-height: 1.6; margin-bottom: 24px; }
+    p { color: var(--muted); font-size: 14px; line-height: 1.6; margin-bottom: 24px; }
     .btn { display: inline-flex; align-items: center; gap: 8px; background: #ff4b26; color: #fff; padding: 12px 24px; border-radius: 8px; text-decoration: none; font-weight: 700; font-size: 14px; transition: background 0.15s; }
     .btn:hover { background: #e03e1b; }
   </style>
 </head>
 <body>
   <header class="site-nav">
-    <a class="site-brand" href="/tool-desk" aria-label="Paperplane Tool Desk">paperplane<span>.</span></a>
+    <a class="site-brand" href="/" aria-label="Paperplane PDF Home">
+      <span class="site-brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"></line><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></svg></span>
+      <span>paperplane</span>
+    </a>
     <nav class="site-nav-links" aria-label="Main navigation">
       <a href="/tool-desk">Tool Desk</a>
       <a href="/studio">Studio</a>
-      <a href="/ai-intelligence">AI Intelligence</a>
+      <a href="/ai-intelligence">AI Docs</a>
       <a href="/pricing">Pricing</a>
+      <a href="/login" class="nav-cta">Sign In</a>
     </nav>
   </header>
   <main>

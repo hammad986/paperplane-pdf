@@ -959,9 +959,20 @@ def inspect_pdf_security(source: Path, password: str = "") -> dict[str, Any]:
             _verify_signature_widgets(doc, source, signature_fields)
             if signature_fields else ([], [])
         )
+        sig_obj_count = 0
+        if not signature_fields:
+            for xref in range(1, doc.xref_length()):
+                try:
+                    t_kind, t_val = doc.xref_get_key(xref, "Type")
+                    ft_kind, ft_val = doc.xref_get_key(xref, "FT")
+                    if (t_kind == "name" and t_val == "/Sig") or (ft_kind == "name" and ft_val == "/Sig"):
+                        sig_obj_count += 1
+                except Exception:
+                    continue
+        detected_sig_count = max(len(signatures_report), len(signature_fields), sig_obj_count)
         sig_ver = {
-            "is_signed": bool(signatures_report),
-            "signature_count": len(signatures_report),
+            "is_signed": detected_sig_count > 0,
+            "signature_count": detected_sig_count,
         }
 
         # Check JavaScript / active content
