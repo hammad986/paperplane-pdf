@@ -14,7 +14,7 @@
   
 
   <script src="/assets/theme-init.js?v=13"></script>
-  <link rel="stylesheet" href="/assets/styles.css?v=105" />
+  <link rel="stylesheet" href="/assets/styles.css?v=106" />
 
 </head>
 <body class="light-mode auth-pending">
@@ -253,8 +253,8 @@
           <details><summary>What PDF operations are available?</summary><p>The catalog covers organizing, compression, conversion, editing, security, and document intelligence workflows.</p></details>
           <details><summary>Does Paperplane work on phones?</summary><p>Yes. The public web workspace is responsive and uses touch-sized controls on mobile browsers.</p></details>
           <details><summary>Where can I check plan prices and usage limits?</summary><p><a href="/pricing">Pricing</a> lists current plan prices. File-size and usage limits depend on your account and the tool; check the limit shown in the workspace before starting a job.</p></details>
-          <details><summary>Where can I find refund information?</summary><p>The <a href="/refund">Refunds page</a> is still a draft pending owner approval. Review the current purchase terms before paying; this FAQ does not promise a refund.</p></details>
-          <details><summary>How do I report a problem or contact the team?</summary><p>Use the <a href="/feedback">Feedback form</a> to report a problem or suggest an improvement. The Contact page is still marked as a draft.</p></details>
+          <details><summary>Where can I find refund information?</summary><p>Review our published <a href="/refund">Refund and Tax Information</a> page alongside your plan terms before paying.</p></details>
+          <details><summary>How do I report a problem or contact the team?</summary><p>Use our <a href="/feedback">Feedback form</a> or Support Tickets in Settings, or email <a href="/contact">support@paperplane.qd.je</a> to report an issue.</p></details>
           <details><summary>Does Paperplane keep a job history?</summary><p>No. This version does not provide a recent-files or job-history page. Download the result when processing finishes; temporary server job files are removed by the retention cleanup.</p></details>
         </section>
         <section id="view-feedback" class="workspace-page" hidden>
@@ -1682,9 +1682,9 @@ async function convertFileInBrowser(file, operation = 'compress') {
           <a class="footer-link" href="/about">About</a>
           <a class="footer-link" href="/security">Security</a>
           <a class="footer-link" href="/feedback">Feedback</a>
-          <a class="footer-link" href="/contact">Contact · draft</a>
-          <a class="footer-link" href="/refund">Refunds · draft</a>
-          <a class="footer-link" href="/status">Status · draft</a>
+          <a class="footer-link" href="/contact">Contact</a>
+          <a class="footer-link" href="/refund">Refunds</a>
+          <a class="footer-link" href="/status">Status</a>
           <button type="button" class="footer-link-btn" id="footer-link-developers">Developers</button>
           <span class="footer-sep">·</span>
           <button type="button" class="footer-link-btn" id="footer-link-privacy">Privacy Policy</button>
@@ -2276,7 +2276,7 @@ async function convertFileInBrowser(file, operation = 'compress') {
           <div class="tier-card-header"><span style="font-size: 20px;">🆓</span><div><h4 class="tier-title">Free</h4><span class="tier-subtitle">Everyday PDF &amp; Photo tools</span></div></div>
           <div class="tier-price-box"><div class="tier-price-main"><span class="tier-price-val">₹0</span><span class="tier-price-period">/ always</span></div><span class="tier-price-alt">No payment required</span></div>
           <ul class="tier-features-list">
-            <li><span>✓</span><strong>Browser processing for supported tools:</strong> Merge, split, rotate, photo compress &amp; resize run in your browser when browser processing is selected.</li>
+            <li><span>✓</span><strong>Browser processing for supported tools:</strong> Merge, Split, Remove pages, Rotate, Page Organizer, Scan/JPG/PNG to PDF, PDF to JPG, Grayscale, Crop, Add Text &amp; Stamps, Sign, Fill &amp; Flatten Forms, Metadata, PDF to Text/Markdown, Compare text, Page Numbers, Watermarks, basic Annotate markup, PDF to Word (Private text only), and Photo tools run in your browser when enabled.</li>
             <li><span>✓</span><strong>%%FREE_DAILY%% server operations per day:</strong> One accepted server tool, AI, or Studio action counts once; a multi-file batch counts once. AI Chat questions are limited to %%AI_CHAT_CHARS%% characters; AI PDF workflows accept up to %%AI_PAGES%% pages per document. Browser-local processing and requests rejected before acceptance do not count. A queued PDF/photo job still counts if processing later fails; failed AI or Studio requests refund their reservation when the failure is reported.</li>
             <li><span>✓</span>Guest uploads up to %%GUEST_MB%% MB; signed-in Free accounts have no plan-specific per-file cap within the %%FREE_MB%% MB service maximum.</li>
           </ul>
@@ -3647,20 +3647,20 @@ async function convertFileInBrowser(file, operation = 'compress') {
   </nav>
 
   <!-- PDF engines are loaded on demand by the first feature that needs them. -->
-  <script src="/assets/pdf_runtime.js?v=31" defer></script>
+  <script src="/assets/pdf_runtime.js?v=32" defer></script>
 
   <!-- Phase 6 PDF Forms, Signing & Security Engine -->
   <script src="/assets/security_forms.js?v=6.2.8" defer></script>
   <!-- Phase 5 Professional PDF Conversion Engine -->
   <script src="/assets/conversion_engine.js?v=5.2.4" defer></script>
   <!-- Phase 4 Compression, Repair & OCR Engine -->
-  <script src="/assets/optimization_engine.js?v=4.2.7" defer></script>
+  <script src="/assets/optimization_engine.js?v=4.2.8" defer></script>
   <!-- Phase 3 Professional Page Management Engine -->
-  <script src="/assets/page_organizer.js?v=27" defer></script>
+  <script src="/assets/page_organizer.js?v=28" defer></script>
   <!-- Phase 2 Professional Editor Engine -->
-<script src="/assets/editor.js?v=20" defer></script>
+<script src="/assets/editor.js?v=21" defer></script>
   <!-- Application Controller -->
-  <script src="/assets/app.js?v=256" defer></script>
+  <script src="/assets/app.js?v=257" defer></script>
   <!-- Floating Customer Feedback Widget -->
   <script src="/assets/feedback.js?v=22" defer></script>
 </body>

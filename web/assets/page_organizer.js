@@ -1074,9 +1074,23 @@
               drag.sourceCard.classList.remove('dragging');
             }
             this._hideDropIndicator();
-            if (!cancelled && drag.moved && drag.targetPage && drag.targetPage !== drag.sourcePage) {
-              this.draggedPage = drag.sourcePage;
-              this._executeDropReorder(drag.targetPage, drag.isAfter);
+            if (!drag.moved && Math.hypot(endEvent.clientX - drag.startX, endEvent.clientY - drag.startY) >= 5) {
+              drag.moved = true;
+            }
+            if (!cancelled && drag.moved) {
+              const hit = this._resolveClosestCardAtPoint?.(endEvent.clientX, endEvent.clientY);
+              const finalCard = hit?.card;
+              if (finalCard) {
+                const parsedPage = parseInt(finalCard.dataset.page, 10);
+                if (parsedPage) {
+                  drag.targetPage = parsedPage;
+                  drag.isAfter = this._computeDropIsAfter(finalCard, endEvent.clientX, endEvent.clientY);
+                }
+              }
+              if (drag.targetPage && drag.targetPage !== drag.sourcePage) {
+                this.draggedPage = drag.sourcePage;
+                this._executeDropReorder(drag.targetPage, drag.isAfter);
+              }
             }
             this.draggedPage = null;
             if (drag.handle?.hasPointerCapture?.(endEvent.pointerId)) {
@@ -1151,6 +1165,7 @@
 
     _executeDropReorder(targetPage, isAfter) {
       this._hideDropIndicator();
+      if (this._mutatingPages) return;
       const selected = this.state.getSelectedSorted();
       const draggedList = selected.length > 0 && selected.includes(this.draggedPage)
         ? selected
@@ -1165,23 +1180,29 @@
       // Filter out dragged pages
       const remaining = currentOrder.filter(p => !draggedList.includes(p));
 
-      // Locate insertion index
-      let targetIdx = remaining.indexOf(targetPage);
-      if (targetIdx === -1) {
-        targetIdx = remaining.length;
-      } else if (isAfter) {
-        targetIdx += 1;
+      const applyInsertion = afterFlag => {
+        const next = [...remaining];
+        let idx = next.indexOf(targetPage);
+        if (idx === -1) {
+          idx = next.length;
+        } else if (afterFlag) {
+          idx += 1;
+        }
+        next.splice(idx, 0, ...draggedList);
+        return next;
+      };
+
+      let finalOrder = applyInsertion(isAfter);
+      let isUnchanged = finalOrder.every((p, idx) => p === currentOrder[idx]);
+      if (isUnchanged && !draggedList.includes(targetPage)) {
+        // Dropping onto an adjacent page's near half still implies moving past that page.
+        finalOrder = applyInsertion(!isAfter);
+        isUnchanged = finalOrder.every((p, idx) => p === currentOrder[idx]);
       }
-
-      // Insert dragged pages into target position
-      remaining.splice(targetIdx, 0, ...draggedList);
-
-      // Check if order actually changed
-      const isUnchanged = remaining.every((p, idx) => p === currentOrder[idx]);
       if (isUnchanged) return;
 
-      // Execute reorder
-      this.reorderPages(remaining);
+      // Execute reorder and keep dragged selection active
+      this.reorderPages(finalOrder, { selectedOldPages: draggedList });
     }
 
     _updateCardStates() {
@@ -1519,43 +1540,90 @@
       return window.PaperplaneEditor.restoreSerialized(mapped) || 0;
     }
 
-    async reorderPages(newOrderArray) {
-      const previousFile = this.sourceFile;
-      const previousPage = this.state.activePage || 1;
+    async reorderPages(newOrderArray, opts = {}) {
+      if (this._mutatingPages) {
+        window.showToast?.('A page reorder is already in progress. Please wait…', 'info');
+        return;
+      }
       const snapshot = this._snapshotUnsavedAnnotations();
-      window.showToast('Reordering document pages…', 'info');
-      const newFile = await this._sendPageMutation('/api/studio/pages/reorder', {
-        order: JSON.stringify(newOrderArray)
-      });
-
-      if (newFile) {
-        const pageMap = new Map();
-        newOrderArray.forEach((oldPage, idx) => pageMap.set(Number(oldPage), idx + 1));
-        const nextActive = pageMap.get(Number(previousPage)) || 1;
-        await this._reloadPdfAfterMutation(newFile, nextActive);
-        const restored = this._restoreAnnotationsWithPageMap(snapshot, pageMap);
-        requestAnimationFrame(() => window.PaperplaneEditor?.canvas?.syncSize?.());
-        if (previousFile && window.showStudioUndoMutation) {
-          const msg = restored
-            ? `Pages reordered (${restored} unsaved annotation${restored === 1 ? '' : 's'} preserved)`
-            : 'Pages reordered';
-          window.showStudioUndoMutation(previousFile, previousPage, msg, newFile, snapshot);
-        }
-        window.showToast(
-          restored ? `Pages reordered — ${restored} annotation(s) kept on their moved pages.` : 'Pages reordered successfully.',
-          'success'
+      const hasUnsaved = Boolean(
+        snapshot.length > 0
+        && (window.PaperplaneEditor?.hasUnsaved?.() || window.PaperplaneEditor?.editorState?.dirty)
+      );
+      if (hasUnsaved && typeof window.confirmAction === 'function') {
+        const proceed = await window.confirmAction(
+          'You have unsaved annotations on this PDF. Your edits will stay on their moved pages in this browser session, or cancel and click Save / Export PDF first to bake them into the file.',
+          { confirmLabel: 'Reorder Pages' }
         );
+        if (!proceed) return;
+      }
+
+      this._mutatingPages = true;
+      try {
+        const previousFile = this.sourceFile;
+        const previousPage = this.state.activePage || 1;
+        window.showToast('Reordering document pages…', 'info');
+        const newFile = await this._sendPageMutation('/api/studio/pages/reorder', {
+          order: JSON.stringify(newOrderArray)
+        });
+
+        if (newFile) {
+          const pageMap = new Map();
+          newOrderArray.forEach((oldPage, idx) => pageMap.set(Number(oldPage), idx + 1));
+          const selectedOldPages = Array.isArray(opts.selectedOldPages) ? opts.selectedOldPages : [];
+          const primaryOld = selectedOldPages.length ? Number(selectedOldPages[0]) : Number(previousPage);
+          const nextActive = pageMap.get(primaryOld) || pageMap.get(Number(previousPage)) || 1;
+          await this._reloadPdfAfterMutation(newFile, nextActive);
+          const restored = this._restoreAnnotationsWithPageMap(snapshot, pageMap);
+          const restoredSelected = selectedOldPages.map(p => pageMap.get(Number(p))).filter(Boolean);
+          const selectTargets = restoredSelected.length ? restoredSelected : [nextActive];
+          if (this.state && selectTargets.length) {
+            this.state.selectedPages.clear();
+            selectTargets.forEach(p => this.state.selectedPages.add(p));
+            this.state.lastSelectedPage = selectTargets[selectTargets.length - 1];
+            this.state.activePage = nextActive;
+            this._updateCardStates();
+            this._updateBatchToolbar();
+          }
+          requestAnimationFrame(() => {
+            window.PaperplaneEditor?.canvas?.syncSize?.();
+            window.PaperplaneEditor?.canvas?.redraw?.();
+          });
+          if (previousFile && window.showStudioUndoMutation) {
+            const msg = restored
+              ? `Pages reordered (${restored} unsaved annotation${restored === 1 ? '' : 's'} preserved)`
+              : 'Pages reordered';
+            window.showStudioUndoMutation(previousFile, previousPage, msg, newFile, snapshot);
+          }
+          window.showToast(
+            restored ? `Pages reordered — ${restored} annotation(s) kept on their moved pages.` : 'Pages reordered successfully.',
+            'success'
+          );
+        }
+      } finally {
+        this._mutatingPages = false;
       }
     }
 
     moveSelected(delta) {
-      const selected = this.state.getSelectedSorted();
-      if (selected.length === 0) {
-        window.showToast('Select one or more pages to move.', 'info');
+      if (this._mutatingPages) {
+        window.showToast?.('A page change is already in progress. Please wait…', 'info');
         return;
       }
-
       const total = this.state.totalCount;
+      if (total < 2) {
+        window.showToast('Add at least two pages to reorder.', 'info');
+        return;
+      }
+      let selected = this.state.getSelectedSorted();
+      if (selected.length === 0) {
+        const fallback = Math.max(1, Math.min(total, Number(this.state.activePage) || 1));
+        this.state.select(fallback, false, false);
+        this._updateCardStates();
+        this._updateBatchToolbar();
+        selected = [fallback];
+      }
+
       const currentOrder = Array.from({ length: total }, (_, i) => i + 1);
 
       if (delta < 0 && selected[0] === 1) {
@@ -1587,7 +1655,7 @@
         }
       }
 
-      this.reorderPages(newOrder);
+      this.reorderPages(newOrder, { selectedOldPages: selected });
     }
 
     async rotatePages(pages, degrees) {

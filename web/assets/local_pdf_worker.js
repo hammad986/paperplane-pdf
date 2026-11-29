@@ -241,7 +241,7 @@ async function transform({ operation, files, options }) {
       const pages = await result.copyPages(source, source.getPageIndices());
       pages.forEach(page => result.addPage(page));
     }
-    return { filename: 'merged-PDF.pdf', output: await result.save({ updateMetadata: false }) };
+    return { filename: outputFilenameFromSource(options, 'merged'), output: await result.save({ updateMetadata: false }) };
   }
 
   const pdf = await PDFDocument.load(
@@ -414,6 +414,7 @@ async function transform({ operation, files, options }) {
       throw new Error('Provide at least one form field as a valid JSON object.');
     }
     const form = pdf.getForm();
+    let filledCount = 0;
     for (const [name, rawValue] of Object.entries(fields)) {
       const field = form.getField(name);
       const value = rawValue == null ? '' : String(rawValue);
@@ -428,8 +429,13 @@ async function transform({ operation, files, options }) {
       } else {
         throw new Error(`The field “${name}” uses a type that browser processing cannot fill. Choose Server Processing.`);
       }
+      filledCount += 1;
     }
-    return { filename: outputFilenameFromSource(options, 'filled_forms'), output: await pdf.save() };
+    return {
+      filename: outputFilenameFromSource(options, 'filled_forms'),
+      output: await pdf.save(),
+      output_metadata: { fields_filled: filledCount },
+    };
   }
   if (operation === 'flatten') {
     // PDFLib's form.flatten() only burns AcroForm widgets. It leaves regular

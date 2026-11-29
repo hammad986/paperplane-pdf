@@ -1852,8 +1852,15 @@ class PaperplaneEditorController {
     const restored = this.editorState.restoreSerialized(objects);
     this.history.clear();
     this.selection.deselect();
-    if (this.canvas) this.canvas.syncSize();
+    if (this.canvas) {
+      this.canvas.syncSize();
+      requestAnimationFrame(() => {
+        this.canvas?.syncSize?.();
+        this.canvas?.redraw?.();
+      });
+    }
     this._markUnsaved();
+    window.persistPaperplaneStudioEdits?.({ immediate: true });
     this._updateHistoryButtons();
     return restored;
   }
@@ -1951,7 +1958,9 @@ class PaperplaneEditorController {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      const outputFilename = `edited_${this.editorState.sourceName || 'document.pdf'}`;
+      const rawName = String(this.editorState.sourceName || 'document.pdf').replace(/^.*[\\/]/, '');
+      const baseStem = rawName.replace(/\.pdf$/i, '') || 'document';
+      const outputFilename = `${baseStem}_edited.pdf`;
       a.download = outputFilename;
       document.body.appendChild(a);
       a.click();

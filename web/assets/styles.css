@@ -1542,13 +1542,28 @@ textarea::placeholder {
 }
 
 .mark-contrast-preview[data-page-background="unknown"] .mark-preview-page {
-  background: repeating-linear-gradient(135deg, #f4f5f6 0 12px, #20252b 12px 24px);
+  background: #f4f5f6;
+  color: #28313a;
 }
 
 .mark-contrast-preview[data-page-background="unknown"] .mark-preview-mark {
-  background: rgba(255, 255, 255, 0.9);
+  background: rgba(255, 255, 255, 0.92);
   border-radius: 3px;
   text-shadow: none;
+}
+
+.mark-preview-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.mark-preview-page.has-pdf-preview::before {
+  display: none;
 }
 
 @media (max-width: 480px) {
@@ -7594,19 +7609,37 @@ body.auth-pending #tool-tier-badge { visibility: hidden; }
   .studio-active .studio-primary-ribbon > .studio-export-group { order: 7; }
   .studio-active .studio-primary-ribbon > .studio-divider { display: none; }
   .topbar {
-    padding: 0 12px !important;
+    padding: 6px 12px !important;
+    min-height: 56px;
+    height: auto !important;
     display: flex !important;
+    flex-wrap: wrap !important;
     justify-content: space-between !important;
     align-items: center !important;
-    gap: 8px !important;
+    gap: 6px 8px !important;
   }
-  .breadcrumb-trail { display: none !important; }
+  .breadcrumb-trail {
+    order: 3;
+    flex: 1 0 100%;
+    max-width: 100% !important;
+    font-size: 11.5px !important;
+    gap: 4px !important;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  .breadcrumb-trail > b,
+  .breadcrumb-trail > span:last-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
   .workspace-tabs { display: none !important; }
   .topbar-left {
     display: flex !important;
+    flex: 1 1 auto !important;
+    flex-wrap: wrap !important;
     align-items: center !important;
     gap: 6px !important;
-    flex-shrink: 0 !important;
+    min-width: 0 !important;
   }
   .topbar-right {
     display: flex !important;
@@ -8298,8 +8331,19 @@ body:not(.dark-mode) .waitlist-email-input {
     transform: translateY(-2px);
   }
 
-  .breadcrumb-trail { display: none !important; }
   .mobile-view-pill { flex: 0 1 auto; max-width: min(34vw, 140px); min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  @media (min-width: 601px) and (max-width: 900px) {
+    .topbar { height: auto !important; min-height: 60px; flex-wrap: nowrap !important; }
+    .topbar-left { flex: 1 1 auto !important; min-width: 0 !important; flex-wrap: nowrap !important; }
+    .breadcrumb-trail {
+      display: flex !important;
+      flex: 1 1 auto !important;
+      min-width: 0 !important;
+      font-size: 12px !important;
+      gap: 5px !important;
+    }
+    .mobile-view-pill { display: none !important; }
+  }
 
   /* Keep the submit action in the form flow so it cannot cover tool controls. */
   body:not(.studio-active):not(.ai-active) .action-bar {
@@ -10135,7 +10179,7 @@ section, h1, h2, h3 { scroll-margin-top: 104px; }
   html.studio-active body .studio-mobile-dock {
     display: flex !important;
     position: fixed;
-    inset: auto 0 calc(62px + env(safe-area-inset-bottom, 0px)) 0;
+    inset: auto 0 calc(66px + env(safe-area-inset-bottom, 0px)) 0;
     z-index: 950;
     flex-direction: column;
     gap: 5px;
@@ -10456,10 +10500,14 @@ html.studio-active body .studio-main-viewport { min-width: 0; max-width: 100%; b
 }
 #app-shell.ai-active #summary-actions-bar:not([hidden]) { display: flex !important; width: 100%; }
 #app-shell.ai-active #summary-display {
-  flex: 1 1 0;
-  min-height: 90px;
+  flex: 1 1 auto;
+  min-height: 112px;
   max-height: none;
   box-sizing: border-box;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  overflow-y: auto;
+  line-height: 1.55;
 }
 #app-shell.ai-active .extract-runtime-slot { color: var(--text-muted); font-size: 11px; line-height: 1.35; }
 #app-shell.ai-active .extract-runtime-slot #extract-runtime-status:not([hidden]) { display: block; min-width: 0; }
@@ -10512,6 +10560,7 @@ html.studio-active body .studio-main-viewport { min-width: 0; max-width: 100%; b
 
   html.studio-active body { overflow-x: clip !important; overflow-y: auto !important; }
   html.studio-active body #app-shell { min-height: 100dvh !important; height: auto !important; overflow: visible !important; padding-bottom: calc(76px + env(safe-area-inset-bottom, 0px)) !important; }
+  html.studio-active body .studio-canvas-area { padding-bottom: calc(196px + env(safe-area-inset-bottom, 0px)) !important; }
   html.studio-active body #app-shell .main-area { height: auto !important; min-height: 100dvh !important; overflow: visible !important; padding-bottom: 0 !important; }
   html.studio-active body #app-shell .dynamic-workspace { height: auto !important; min-height: 0 !important; overflow: visible !important; padding-bottom: 12px !important; }
   html.studio-active body #view-pdf-studio { height: auto !important; min-height: 0 !important; overflow: visible !important; }

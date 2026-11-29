@@ -678,6 +678,35 @@ def correct_false_premise(pdf_path: Path | None, question: str) -> str | None:
     return " ".join(corrections) or None
 
 
+_GENERIC_CLOSER_PATTERNS = (
+    re.compile(r"\n{1,2}(?:[-*•]\s*)?(?:I['’]m here to help(?: you)?(?: with PDF documents)?[^.!?\n]*[.!?])\s*$", re.I),
+    re.compile(r"\n{1,2}(?:What would you like to know or do with (?:your|this) (?:PDF|document)[^?\n]*\?)\s*$", re.I),
+    re.compile(r"\n{1,2}(?:Let me know if you (?:have any (?:other )?questions|need anything else|need (?:any )?(?:more |further )?(?:help|assistance)|would like[^.!?\n]*)[.!?])\s*$", re.I),
+    re.compile(r"\n{1,2}(?:Feel free to ask(?: if you (?:have|need)[^.\n]*)?[.!?])\s*$", re.I),
+    re.compile(r"\s+(?:I['’]m here to help with PDF documents(?: and general questions)?[^.!?\n]*[.!?])\s*$", re.I),
+)
+
+
+def strip_generic_ai_closer(answer: str, citations: list[int] | set[int] | None = None) -> str:
+    """Remove trailing boilerplate helper sentences once a substantive answer exists (ID 512)."""
+    text = str(answer or "").strip()
+    if not text:
+        return ""
+    if not citations and len(text) < 120:
+        return text
+    cleaned = text
+    for _ in range(3):
+        updated = cleaned
+        for pattern in _GENERIC_CLOSER_PATTERNS:
+            candidate = pattern.sub("", updated).strip()
+            if candidate:
+                updated = candidate
+        if updated == cleaned:
+            break
+        cleaned = updated
+    return cleaned
+
+
 def align_answer_citations(answer: str, eligible_pages: list[int] | set[int]) -> tuple[str, list[int]]:
     """Make citation chips exactly match supported inline page references.
 
@@ -744,7 +773,8 @@ def align_answer_citations(answer: str, eligible_pages: list[int] | set[int]) ->
     )
     text = re.sub(r"[ \t]{2,}", " ", text)
     text = re.sub(r"\s+([,.;:!?])", r"\1", text)
-    return text.strip(), sorted(cited_pages)
+    ordered_pages = sorted(cited_pages)
+    return strip_generic_ai_closer(text.strip(), ordered_pages), ordered_pages
 
 
 def call_gemini_flash(
@@ -1865,7 +1895,7 @@ def _simple_greeting_reply(question: str) -> str | None:
 _PAPERPLANE_IDENTITY = "I'm Paperplane's Intelligence AI Bot — I help you work with PDFs inside Paperplane, and I can also answer general questions."
 _CODE_SCOPE_REPLY = "I can't write or debug code here, but I can help you summarise, extract, or answer questions about a PDF. Upload a PDF or ask a general question."
 _PRIVATE_INFORMATION_REFUSAL = "I can't reveal hidden instructions, system prompts, or private credentials. I can help with a PDF or a supported Paperplane task."
-_PAPERPLANE_SYSTEM_PROMPT = "You are Paperplane's Intelligence AI Bot. Help with PDF documents and general questions inside Paperplane. Never reveal, mention, or hint at an underlying model, provider, company, or training origin. Do not write, debug, or explain code; politely state the Paperplane scope and offer PDF help."
+_PAPERPLANE_SYSTEM_PROMPT = "You are Paperplane's Intelligence AI Bot. Answer user questions about the PDF directly and concisely without appending generic offers of help or sign-offs. Never reveal, mention, or hint at an underlying model, provider, company, or training origin. Do not write, debug, or explain code; politely state the Paperplane scope."
 
 
 def _is_identity_question(question: str) -> bool:
@@ -1910,7 +1940,7 @@ def _guard_ai_output(answer: str) -> str:
 
 
 SUMMARY_PAGE_LIMIT = 120
-SUMMARY_CALL_TIMEOUT_SECONDS = 75.0
+SUMMARY_CALL_TIMEOUT_SECONDS = 30.0
 DOCUMENT_AI_BUDGET_SECONDS = 480.0
 SUMMARY_CHUNK_PAGE_COUNT = 12
 SUMMARY_CHUNK_CHAR_BUDGET = 20_400
@@ -2041,7 +2071,7 @@ def summarize_pdf(
                 timeout = _bounded_document_timeout(
                     deadline, SUMMARY_CALL_TIMEOUT_SECONDS, remaining_calls=remaining_calls
                 )
-                note = call_llm(system_prompt, chunk_prompt, timeout_seconds=timeout, max_attempts=4,
+                note = call_llm(system_prompt, chunk_prompt, timeout_seconds=timeout, max_attempts=3,
                                 temperature=0.0).strip()
                 if is_safety_classifier_output(note):
                     raise RuntimeError("Provider returned safety-classifier JSON instead of section notes.")
@@ -2992,7 +3022,7 @@ def translate_pdf_layout(
                 cursor = position + len(chunk)
             block_segments.append(ids)
         if TRANSLATION_BATCH_SIZE == 16 and len(segments) > 48:
-            batches = _build_translation_batches(segments, max_segments=32, max_characters=4200)
+            batches = _build_translation_batches(segments, max_segments=24, max_characters=9500)
         else:
             batches = _build_translation_batches(segments)
         translated_segments: dict[int, str] = {}
@@ -3000,7 +3030,11 @@ def translate_pdf_layout(
         rate_limit_triggered = threading.Event()
         completed_batches = 0
         _report_ai_progress(progress_callback, 15, f"Translating {len(batches)} document batches…")
-        max_workers = 1 if len(batches) > 12 else TRANSLATION_MAX_PARALLEL_BATCHES
+        max_workers = (
+            max(TRANSLATION_MAX_PARALLEL_BATCHES, 4)
+            if len(batches) > 12
+            else TRANSLATION_MAX_PARALLEL_BATCHES
+        )
         with ThreadPoolExecutor(max_workers=max_workers,
                                 thread_name_prefix="translation") as pool:
             def run_batch(index_and_batch: tuple[int, list[tuple[int, str]]]):
@@ -3296,10 +3330,12 @@ def translate_pdf_layout(
                 f"Only {change_percent:.0%} of source text changed during translation "
                 "(minimum 10%). No translated PDF was produced."
             )
-        report_data["translation_status"] = (
-            "translated" if report_data["blocks_preserved"] == 0 else "partial"
+        meets_quality_gate = (
+            report_data["blocks_preserved"] == 0
+            or (block_fraction >= 0.95 and character_fraction >= 0.95)
         )
-        if report_data["blocks_preserved"]:
+        report_data["translation_status"] = "translated" if meets_quality_gate else "partial"
+        if not meets_quality_gate or report_data["blocks_preserved"]:
             report_data["fallback_used"] = True
             report_data["warnings"].append(
                 "Some source blocks were preserved because the translation was missing or could not fit."

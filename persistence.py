@@ -431,21 +431,91 @@ def record_audit_event(
     return log_id
 
 
-def get_recent_audit_logs(limit: int = 50, offset: int = 0) -> list[dict]:
+def _audit_date_bounds(date_str: str | None) -> tuple[float, float] | None:
+    clean = str(date_str or "").strip()
+    if not clean or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", clean):
+        return None
+    try:
+        day = __import__("datetime").datetime.strptime(clean, "%Y-%m-%d").replace(
+            tzinfo=__import__("datetime").timezone.utc
+        )
+        start_ts = day.timestamp()
+        return start_ts, start_ts + 86400.0
+    except ValueError:
+        return None
+
+
+def get_recent_audit_logs(limit: int = 50, offset: int = 0, date_str: str | None = None) -> list[dict]:
     safe_limit = max(1, min(500, int(limit or 50)))
     safe_offset = max(0, int(offset or 0))
+    bounds = _audit_date_bounds(date_str)
     with closing(connect()) as connection:
-        rows = connection.execute(
-            "SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT ? OFFSET ?",
-            (safe_limit, safe_offset)
-        ).fetchall()
+        if bounds:
+            rows = connection.execute(
+                "SELECT * FROM audit_logs WHERE created_at >= ? AND created_at < ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                (bounds[0], bounds[1], safe_limit, safe_offset),
+            ).fetchall()
+        else:
+            rows = connection.execute(
+                "SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                (safe_limit, safe_offset),
+            ).fetchall()
         return [dict(r) for r in rows]
 
 
-def get_audit_logs_count() -> int:
+def get_audit_logs_count(date_str: str | None = None) -> int:
+    bounds = _audit_date_bounds(date_str)
     with closing(connect()) as connection:
-        row = connection.execute("SELECT COUNT(*) as cnt FROM audit_logs").fetchone()
+        if bounds:
+            row = connection.execute(
+                "SELECT COUNT(*) as cnt FROM audit_logs WHERE created_at >= ? AND created_at < ?",
+                bounds,
+            ).fetchone()
+        else:
+            row = connection.execute("SELECT COUNT(*) as cnt FROM audit_logs").fetchone()
         return int(row["cnt"]) if row else 0
+
+
+def invalidate_admin_sessions_on_secret_change(secret_fingerprint: str) -> bool:
+    """Revoke prior admin sessions/challenges when env credentials rotate (ID 101)."""
+    clean_fp = str(secret_fingerprint or "").strip()
+    if not clean_fp:
+        return False
+    now = time.time()
+    rotated = False
+    with closing(connect()) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            "SELECT value FROM admin_system_settings WHERE key = 'admin_secret_fingerprint'"
+        ).fetchone()
+        previous = str(row["value"] or "").strip() if row else ""
+        has_legacy_sessions = False
+        if not previous:
+            has_legacy_sessions = bool(
+                connection.execute("SELECT 1 FROM admin_sessions LIMIT 1").fetchone()
+            )
+        if (previous and not secrets.compare_digest(previous, clean_fp)) or has_legacy_sessions:
+            connection.execute("DELETE FROM admin_sessions")
+            connection.execute("DELETE FROM admin_challenges")
+            connection.execute("DELETE FROM admin_code_challenges")
+            connection.execute(
+                """
+                INSERT INTO audit_logs (id, event_type, user_id, email, ip_address, user_agent, details, created_at)
+                VALUES (?, 'admin_credentials_rotated', NULL, '', '', '', ?, ?)
+                """,
+                (uuid.uuid4().hex, "Revoked existing admin sessions after env credential update.", now),
+            )
+            rotated = True
+        connection.execute(
+            """
+            INSERT INTO admin_system_settings (key, value, updated_at)
+            VALUES ('admin_secret_fingerprint', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+            """,
+            (clean_fp, now),
+        )
+        connection.commit()
+    return rotated
 
 
 def verify_user_credentials(email: str, password: str) -> dict | None:
@@ -1696,17 +1766,18 @@ def admin_get_analytics() -> dict:
 
         total_waitlist = connection.execute("SELECT COUNT(*) FROM app_waitlist").fetchone()[0]
 
+    pro_only_users = tier_counts.get("pro", 0) + tier_counts.get("student_pro", 0) + tier_counts.get("exam_pass", 0)
+    all_in_one_users = tier_counts.get("cyber_cafe", 0)
+    dev_only_users = tier_counts.get("developer", 0) + tier_counts.get("dev", 0)
     return {
         "total_users": total_users,
         "tier_breakdown": tier_counts,
-        "pro_users": (
-            tier_counts.get("pro", 0)
-            + tier_counts.get("student_pro", 0)
-            + tier_counts.get("exam_pass", 0)
-            + tier_counts.get("cyber_cafe", 0)
-        ),
+        "pro_users": pro_only_users + all_in_one_users,
+        "pro_only_users": pro_only_users,
+        "all_in_one_users": all_in_one_users,
         "exam_pass_users": tier_counts.get("exam_pass", 0),
-        "dev_users": tier_counts.get("developer", 0) + tier_counts.get("dev", 0) + tier_counts.get("cyber_cafe", 0),
+        "dev_users": dev_only_users + all_in_one_users,
+        "dev_only_users": dev_only_users,
         "free_users": tier_counts.get("free", 0),
         "today_active": today_active,
         "new_signups_7d": new_7d,
@@ -2183,24 +2254,25 @@ def admin_get_extended_analytics() -> dict:
         ).fetchall()
         top_operations = [{"operation": r["operation"], "count": r["cnt"]} for r in op_rows]
 
-        # Recent audit logs (up to 50 events for initial dashboard view)
+        # Recent audit logs (25 events per page for initial dashboard view)
         total_audits_count = int(connection.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0] or 0)
         audit_rows = connection.execute(
-            "SELECT event_type, email, ip_address, created_at, details FROM audit_logs ORDER BY created_at DESC LIMIT 50"
+            "SELECT event_type, email, ip_address, created_at, details FROM audit_logs ORDER BY created_at DESC LIMIT 25"
         ).fetchall()
         recent_audits = [dict(r) for r in audit_rows]
 
+    pro_only_users = tier_counts.get("pro", 0) + tier_counts.get("student_pro", 0) + tier_counts.get("exam_pass", 0)
+    all_in_one_users = tier_counts.get("cyber_cafe", 0)
+    dev_only_users = tier_counts.get("developer", 0) + tier_counts.get("dev", 0)
     return {
         "total_users": total_users,
         "tier_breakdown": tier_counts,
-        "pro_users": (
-            tier_counts.get("pro", 0)
-            + tier_counts.get("student_pro", 0)
-            + tier_counts.get("exam_pass", 0)
-            + tier_counts.get("cyber_cafe", 0)
-        ),
+        "pro_users": pro_only_users + all_in_one_users,
+        "pro_only_users": pro_only_users,
+        "all_in_one_users": all_in_one_users,
         "exam_pass_users": tier_counts.get("exam_pass", 0),
-        "dev_users": tier_counts.get("developer", 0) + tier_counts.get("dev", 0) + tier_counts.get("cyber_cafe", 0),
+        "dev_users": dev_only_users + all_in_one_users,
+        "dev_only_users": dev_only_users,
         "free_users": tier_counts.get("free", 0),
         "today_active": today_active,
         "new_signups_7d": new_7d,

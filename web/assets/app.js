@@ -427,27 +427,48 @@ function studioEditRecordMatchesFile(record, file) {
 }
 
 let studioEditPersistTimer = null;
-window.persistPaperplaneStudioEdits = () => {
+let studioEditFlushInFlight = null;
+async function flushStudioEditsToLocal({ suppressWarning = false } = {}) {
   clearTimeout(studioEditPersistTimer);
-  studioEditPersistTimer = setTimeout(async () => {
-    const editor = window.PaperplaneEditor;
-    const source = editor?.editorState?.sourceFile;
-    if (!source || !(source instanceof Blob)) return;
-    const objects = editor.editorState.serialize().map(object => {
-      const clean = { ...object };
-      delete clean._imgEl;
-      return clean;
-    });
-    try {
-      await writeLocalWork('studio-edits', {
-        version: 1,
-        source: studioSourceIdentity(source),
-        objects,
-      });
-    } catch (error) {
+  studioEditPersistTimer = null;
+  const editor = window.PaperplaneEditor;
+  const source = editor?.editorState?.sourceFile;
+  if (!source || !(source instanceof Blob)) return false;
+  const objects = editor.editorState.serialize().map(object => {
+    const clean = { ...object };
+    delete clean._imgEl;
+    return clean;
+  });
+  const writePromise = writeLocalWork('studio-edits', {
+    version: 1,
+    source: studioSourceIdentity(source),
+    objects,
+  });
+  studioEditFlushInFlight = writePromise;
+  try {
+    await writePromise;
+    return true;
+  } catch (error) {
+    if (!suppressWarning && error?.name !== 'AbortError') {
       console.warn('Paperplane could not save Studio annotations locally:', error);
-      showToast('Studio changes could not be saved in this browser. Export the PDF before closing this tab.', 'warning', 7000);
+      if (error?.name === 'QuotaExceededError') {
+        showToast('Browser storage quota is full for offline backups. Export the PDF before closing this tab.', 'warning', 7000);
+      }
     }
+    return false;
+  } finally {
+    if (studioEditFlushInFlight === writePromise) studioEditFlushInFlight = null;
+  }
+}
+
+window.persistPaperplaneStudioEdits = ({ immediate = false, suppressWarning = false } = {}) => {
+  clearTimeout(studioEditPersistTimer);
+  if (immediate) {
+    void flushStudioEditsToLocal({ suppressWarning });
+    return;
+  }
+  studioEditPersistTimer = setTimeout(() => {
+    void flushStudioEditsToLocal({ suppressWarning });
   }, 180);
 };
 
@@ -577,7 +598,7 @@ async function restoreAiWorkspace() {
     updateAiDocBar();
     renderAiConversation(state.aiConversation);
     aiWorkspaceRestored = true;
-    return false;
+    return Boolean(file || savedChat.length);
   } catch (error) {
     console.warn('Paperplane could not restore AI work from this browser:', error);
     if (restoreEpoch === aiWorkspaceEpoch) aiWorkspaceRestored = true;
@@ -870,9 +891,15 @@ window.addEventListener('storage', event => {
   if (event.key === AUTH_SYNC_KEY) void checkAuthStatus({ fromOtherTab: true });
 });
 
-// Only unsaved Studio edits require confirmation before leaving the page.
+// Flush unsaved Studio edits immediately when leaving/hiding the tab (ID 467).
+window.addEventListener('pagehide', () => {
+  if (window.PaperplaneEditor?.editorState?.dirty) {
+    void flushStudioEditsToLocal({ suppressWarning: true });
+  }
+});
 window.addEventListener('beforeunload', event => {
   if (!window.PaperplaneEditor?.editorState?.dirty) return;
+  void flushStudioEditsToLocal({ suppressWarning: true });
   event.preventDefault();
   event.returnValue = '';
 });
@@ -2048,7 +2075,10 @@ function showStudioEmptyState() {
     empty.innerHTML = '<h2>No document open</h2><p>Open PDF, Import, or start a New Page.</p><div><button type="button" class="studio-empty-open">Open PDF</button><button type="button" class="studio-empty-new">New Page</button></div>';
     area.appendChild(empty);
     empty.querySelector('.studio-empty-open')?.addEventListener('click', () => $('#studio-upload-btn')?.click());
-    empty.querySelector('.studio-empty-new')?.addEventListener('click', () => loadDocumentIntoStudio(new File([generateBlankA4PdfBytes()], 'blank-page.pdf', { type: 'application/pdf' })));
+    empty.querySelector('.studio-empty-new')?.addEventListener('click', async () => {
+      if (!await confirmReplacingStudioDocument()) return;
+      loadDocumentIntoStudio(new File([generateBlankA4PdfBytes()], 'blank-page.pdf', { type: 'application/pdf' }));
+    });
   }
 }
 
@@ -3422,7 +3452,7 @@ function syncClientSideControls() {
   const privacyModeLabel = $('#privacy-mode-label');
   if (privacyModeLabel) {
     privacyModeLabel.textContent = isTextFirstWordExport
-      ? (state.clientSideMode ? 'Private (text only)' : 'Server DOCX reconstruction')
+      ? 'Use browser processing (Private, text only)'
       : 'Use browser processing';
   }
   const sidebarToggle = $('#client-privacy-toggle');
@@ -4602,6 +4632,18 @@ async function renderStudioThumbnails() {
   }
 }
 
+async function confirmReplacingStudioDocument() {
+  const dirtyCount = window.PaperplaneEditor?.editorState?.serialize?.()?.length || 0;
+  const hasUnsaved = Boolean(
+    dirtyCount > 0 && (window.PaperplaneEditor?.hasUnsaved?.() || window.PaperplaneEditor?.editorState?.dirty)
+  );
+  if (!hasUnsaved || typeof window.confirmAction !== 'function') return true;
+  return window.confirmAction(
+    'You have unsaved annotations on the open PDF. Loading another document will discard them unless you cancel and click Save / Export PDF first.',
+    { confirmLabel: 'Replace Document', danger: true }
+  );
+}
+
 // Studio Document Open Button
 const studioUploadBtn = $('#studio-upload-btn');
 const studioFileInput = $('#studio-file-input');
@@ -4609,13 +4651,16 @@ if (studioUploadBtn && studioFileInput) {
   studioUploadBtn.onclick = () => {
     studioFileInput.click();
   };
-  studioFileInput.onchange = (e) => {
-    const file = e.target.files[0];
-    if (file) {
-      loadDocumentIntoStudio(file).then((loaded) => {
-        if (loaded) showToast(`Loaded ${file.name} into Studio!`);
-        else showToast('Could not load this PDF in Studio. Check that the file is a valid, readable PDF.', 'error', 5500);
-      });
+  studioFileInput.onchange = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      if (!await confirmReplacingStudioDocument()) return;
+      const loaded = await loadDocumentIntoStudio(file);
+      if (loaded) showToast(`Loaded ${file.name} into Studio!`);
+      else showToast('Could not load this PDF in Studio. Check that the file is a valid, readable PDF.', 'error', 5500);
+    } finally {
+      e.target.value = '';
     }
   };
 }
@@ -5385,7 +5430,7 @@ function renderOptions() {
     fields += field('opacity', 'Opacity (0.05 to 0.8)', 'number', '0.2', '0.05', '0.8', '0.01');
     fields += '<div class="option-field"><label for="mark_color">Mark colour</label><input id="mark_color" type="color" value="#243b53"></div>';
     fields += selectField('mark_background', 'Page background behind mark', [{value:'unknown',label:'Unknown / mixed'}, {value:'light',label:'Mostly light'}, {value:'dark',label:'Mostly dark'}]);
-    fields += '<div class="option-field option-field-wide"><div id="mark_preview" class="mark-contrast-preview" data-operation="watermark"><div class="mark-preview-page" aria-hidden="true"><span class="mark-preview-mark"></span></div><p class="mark-preview-caption"></p></div></div>';
+    fields += '<div class="option-field option-field-wide"><div id="mark_preview" class="mark-contrast-preview" data-operation="watermark"><div class="mark-preview-page" aria-hidden="true"><canvas class="mark-preview-canvas" hidden></canvas><span class="mark-preview-mark"></span></div><p class="mark-preview-caption"></p></div></div>';
     fields += '<div class="option-field option-field-wide"><small class="option-help">Text and PNG/JPEG image watermarks can run locally in your browser. Unsupported image formats need temporary server processing and an upload confirmation.</small></div>';
     fields += '<div class="option-field"><label for="watermark_image_file">Or Select Watermark Image</label><input id="watermark_image_file" type="file" accept="image/*"></div>';
   } else if (state.operation === 'page_numbers') {
@@ -5395,7 +5440,7 @@ function renderOptions() {
     fields += field('start_page', 'First Page to Number', 'number', '1', '1', '9999', '1');
     fields += '<div class="option-field"><label for="mark_color">Number colour</label><input id="mark_color" type="color" value="#243b53"></div>';
     fields += selectField('mark_background', 'Page background behind number', [{value:'unknown',label:'Unknown / mixed'}, {value:'light',label:'Mostly light'}, {value:'dark',label:'Mostly dark'}]);
-    fields += '<div class="option-field option-field-wide"><div id="mark_preview" class="mark-contrast-preview" data-operation="page_numbers"><div class="mark-preview-page" aria-hidden="true"><span class="mark-preview-mark"></span></div><p class="mark-preview-caption"></p></div></div>';
+    fields += '<div class="option-field option-field-wide"><div id="mark_preview" class="mark-contrast-preview" data-operation="page_numbers"><div class="mark-preview-page" aria-hidden="true"><canvas class="mark-preview-canvas" hidden></canvas><span class="mark-preview-mark"></span></div><p class="mark-preview-caption"></p></div></div>';
   } else if (['protect', 'unlock'].includes(state.operation)) {
     fields += field('password', 'PDF Password', 'password', 'Enter password');
     fields += '<div class="option-field option-field-wide"><button type="button" class="btn-secondary-action" id="open-security-audit-tool-btn">Open Security Audit &amp; Sanitize</button><small class="option-help">Upload a PDF above, then inspect or sanitize that file here.</small></div>';
@@ -5441,7 +5486,7 @@ function renderOptions() {
   } else if (state.operation === 'sign') {
     fields += '<div class="option-field"><label for="signature_color">Signature colour</label><input id="signature_color" type="color" value="#243b53"></div>';
     fields += selectField('mark_background', 'Page background behind signature', [{value:'unknown',label:'Unknown / mixed'}, {value:'light',label:'Mostly light'}, {value:'dark',label:'Mostly dark'}]);
-    fields += '<div class="option-field option-field-wide"><div id="mark_preview" class="mark-contrast-preview" data-operation="sign"><div class="mark-preview-page" aria-hidden="true"><span class="mark-preview-mark"></span></div><p class="mark-preview-caption"></p></div></div>';
+    fields += '<div class="option-field option-field-wide"><div id="mark_preview" class="mark-contrast-preview" data-operation="sign"><div class="mark-preview-page" aria-hidden="true"><canvas class="mark-preview-canvas" hidden></canvas><span class="mark-preview-mark"></span></div><p class="mark-preview-caption"></p></div></div>';
     fields += '<div class="option-field option-field-wide sign-draw-field"><label for="sign-draw-canvas">Draw your signature</label><p class="option-help" id="sign-draw-instructions">Use a mouse, stylus, or finger to draw. A transparent signature image is placed in the PDF with a contrasting edge. If drawing is unavailable, enter a printed name below.</p><canvas id="sign-draw-canvas" width="700" height="180" role="img" aria-label="Signature drawing area" aria-describedby="sign-draw-instructions"></canvas><div class="sign-draw-actions"><button type="button" class="btn-secondary" id="sign-clear-canvas">Clear drawing</button><span id="sign-draw-status" role="status" aria-live="polite">Draw a signature or enter a printed signer name.</span></div><input type="hidden" id="signature_data" value=""></div>';
     fields += field('signature', 'Printed signer name (optional)', 'text', 'For example, Alex Morgan');
     fields += '<p class="option-help option-field-wide">The drawn signature or printed name is a visual mark and does not verify the signer’s identity. Use Studio → Digital Signatures for cryptographic signing.</p>';
@@ -5465,6 +5510,9 @@ function renderOptions() {
     ['title', 'author', 'subject'].forEach(id => {
       $(`#${id}`)?.addEventListener('input', event => { event.currentTarget.dataset.userEdited = 'true'; });
     });
+    if (state.files[0]?.name.toLowerCase().endsWith('.pdf')) {
+      void prefillMetadataFields(state.files[0]);
+    }
   }
 
   if (state.operation === 'split' && $('#split_mode') && $('#pages')) {
@@ -5602,14 +5650,20 @@ function renderOptions() {
     mark.className = `mark-preview-mark ${operation === 'watermark' ? 'is-watermark' : operation === 'sign' ? 'is-signature' : 'is-page-number'} ${selectedPosition.toLowerCase().replaceAll(' ', '-')}`;
     caption.textContent = `${operation === 'watermark' ? 'Centered diagonal watermark' : operation === 'sign' ? 'Signature area at the lower right of page 1' : `${selectedPosition} · ${numberLabel}`} · ${background === 'unknown' ? 'Unknown or mixed backgrounds: choose the dominant background and inspect every page.' : `Preview on a mostly ${background} background; inspect each page before sharing.`}`;
   };
-  if (state.operation === 'page_numbers') {
+  if (['page_numbers', 'watermark', 'sign'].includes(state.operation)) {
+    const activePreviewOp = state.operation;
     refreshActiveMarkPreviewPageCount = async () => {
       const previewFile = state.files.find(file => file instanceof File && file.name.toLowerCase().endsWith('.pdf'));
       const requestId = ++markPreviewPageCountRequest;
+      const currentPreview = $('#mark_preview');
+      const canvas = currentPreview?.querySelector('.mark-preview-canvas');
+      const previewPage = currentPreview?.querySelector('.mark-preview-page');
       if (!previewFile) {
-        const currentPreview = $('#mark_preview');
         if (currentPreview?.isConnected) {
           delete currentPreview.dataset.pdfPageCount;
+          if (canvas) canvas.hidden = true;
+          previewPage?.classList.remove('has-pdf-preview');
+          if (previewPage) previewPage.style.aspectRatio = '';
           updateMarkPreview();
         }
         return;
@@ -5619,9 +5673,39 @@ function renderOptions() {
         const data = await previewFile.arrayBuffer();
         const pdfjsLib = await window.PaperplanePdfRuntime.ensurePdfJs();
         pdf = await pdfjsLib.getDocument({ data, isEvalSupported: false }).promise;
-        const currentPreview = $('#mark_preview');
-        if (requestId === markPreviewPageCountRequest && state.operation === 'page_numbers' && state.files.includes(previewFile) && currentPreview?.isConnected) {
+        if (requestId !== markPreviewPageCountRequest || state.operation !== activePreviewOp || !state.files.includes(previewFile)) {
+          return;
+        }
+        const livePreview = $('#mark_preview');
+        const liveCanvas = livePreview?.querySelector('.mark-preview-canvas');
+        const livePage = livePreview?.querySelector('.mark-preview-page');
+        if (livePreview?.isConnected) {
+          const currentPreview = livePreview;
           currentPreview.dataset.pdfPageCount = String(pdf.numPages);
+          if (liveCanvas && livePage) {
+            try {
+              const firstPage = await pdf.getPage(1);
+              const baseVp = firstPage.getViewport({ scale: 1 });
+              const targetWidth = Math.max(180, Math.min(280, Math.round(livePage.clientWidth || 220)));
+              const scale = targetWidth / Math.max(1, baseVp.width);
+              const vp = firstPage.getViewport({ scale });
+              liveCanvas.width = Math.max(1, Math.round(vp.width));
+              liveCanvas.height = Math.max(1, Math.round(vp.height));
+              const ctx = liveCanvas.getContext('2d');
+              if (ctx) {
+                ctx.fillStyle = '#ffffff';
+                ctx.fillRect(0, 0, liveCanvas.width, liveCanvas.height);
+                await firstPage.render({ canvasContext: ctx, viewport: vp }).promise;
+                if (requestId === markPreviewPageCountRequest && liveCanvas.isConnected) {
+                  liveCanvas.hidden = false;
+                  livePage.classList.add('has-pdf-preview');
+                  livePage.style.aspectRatio = `${vp.width} / ${vp.height}`;
+                }
+              }
+            } catch {
+              /* Fall back to styled placeholder page if PDF page render fails */
+            }
+          }
           updateMarkPreview();
         }
       } catch (error) {
@@ -5940,62 +6024,64 @@ function addFiles(newFiles) {
   updateButton();
   void refreshActiveMarkPreviewPageCount?.();
 
-  if (state.operation === 'metadata' && state.files[0]?.name.toLowerCase().endsWith('.pdf')) {
-    const targetFile = state.files[0];
-    ['title', 'author', 'subject'].forEach(id => {
-      const input = $(`#${id}`);
-      if (input) input.dataset.userEdited = '';
-    });
-    void (async () => {
-      try {
-        const buffer = await targetFile.arrayBuffer();
-        let resolvedValues = null;
+async function prefillMetadataFields(targetFile) {
+  if (!targetFile || !targetFile.name.toLowerCase().endsWith('.pdf')) return;
+  ['title', 'author', 'subject'].forEach(id => {
+    const input = $(`#${id}`);
+    if (input) input.dataset.userEdited = '';
+  });
+  try {
+    const buffer = await targetFile.arrayBuffer();
+    let resolvedValues = null;
+    try {
+      const PDFLib = await window.PaperplanePdfRuntime.ensurePdfLib();
+      const doc = await PDFLib.PDFDocument.load(buffer, { ignoreEncryption: true });
+      if (!doc?.context?.trailerInfo?.Info) {
         try {
-          const PDFLib = await window.PaperplanePdfRuntime.ensurePdfLib();
-          const doc = await PDFLib.PDFDocument.load(buffer, { ignoreEncryption: true });
-          if (!doc?.context?.trailerInfo?.Info) {
-            try {
-              const { PDFName, PDFDict } = PDFLib;
-              const infoKeys = ['Producer', 'Creator', 'CreationDate', 'ModDate', 'Title', 'Author', 'Subject', 'Keywords'].map(k => PDFName.of(k));
-              for (const [ref, obj] of doc.context.enumerateIndirectObjects()) {
-                if (obj instanceof PDFDict && !obj.has(PDFName.of('Type')) && infoKeys.some(k => obj.has(k))) {
-                  doc.context.trailerInfo.Info = ref;
-                  break;
-                }
-              }
-            } catch { /* ignore orphan lookup */ }
-          }
-          const values = { title: doc.getTitle(), author: doc.getAuthor(), subject: doc.getSubject() };
-          resolvedValues = values;
-        } catch {
-          resolvedValues = null;
-        }
-        if (!resolvedValues || (!resolvedValues.title && !resolvedValues.author && !resolvedValues.subject)) {
-          try {
-            const pdfjsLib = await window.PaperplanePdfRuntime.ensurePdfJs();
-            const task = pdfjsLib.getDocument({ data: buffer.slice(0), isEvalSupported: false });
-            const pdfDoc = await task.promise;
-            try {
-              const meta = await pdfDoc.getMetadata();
-              const info = meta?.info || {};
-              resolvedValues = {
-                title: resolvedValues?.title || info.Title || '',
-                author: resolvedValues?.author || info.Author || '',
-                subject: resolvedValues?.subject || info.Subject || '',
-              };
-            } finally {
-              await task.destroy();
+          const { PDFName, PDFDict } = PDFLib;
+          const infoKeys = ['Producer', 'Creator', 'CreationDate', 'ModDate', 'Title', 'Author', 'Subject', 'Keywords'].map(k => PDFName.of(k));
+          for (const [ref, obj] of doc.context.enumerateIndirectObjects()) {
+            if (obj instanceof PDFDict && !obj.has(PDFName.of('Type')) && infoKeys.some(k => obj.has(k))) {
+              doc.context.trailerInfo.Info = ref;
+              break;
             }
-          } catch { /* keep partial pdf-lib values */ }
+          }
+        } catch { /* ignore orphan lookup */ }
+      }
+      const values = { title: doc.getTitle(), author: doc.getAuthor(), subject: doc.getSubject() };
+      resolvedValues = values;
+    } catch {
+      resolvedValues = null;
+    }
+    if (!resolvedValues || (!resolvedValues.title && !resolvedValues.author && !resolvedValues.subject)) {
+      try {
+        const pdfjsLib = await window.PaperplanePdfRuntime.ensurePdfJs();
+        const task = pdfjsLib.getDocument({ data: buffer.slice(0), isEvalSupported: false });
+        const pdfDoc = await task.promise;
+        try {
+          const meta = await pdfDoc.getMetadata();
+          const info = meta?.info || {};
+          resolvedValues = {
+            title: resolvedValues?.title || info.Title || '',
+            author: resolvedValues?.author || info.Author || '',
+            subject: resolvedValues?.subject || info.Subject || '',
+          };
+        } finally {
+          await task.destroy();
         }
-        if (state.operation !== 'metadata' || state.files[0] !== targetFile) return;
-        if (!resolvedValues) return;
-        Object.entries(resolvedValues).forEach(([id, value]) => {
-          const input = $(`#${id}`);
-          if (input && input.dataset.userEdited !== 'true') input.value = value || '';
-        });
-      } catch { /* Keep the editable fields available when metadata cannot be read. */ }
-    })();
+      } catch { /* keep partial pdf-lib values */ }
+    }
+    if (state.operation !== 'metadata' || state.files[0] !== targetFile) return;
+    if (!resolvedValues) return;
+    Object.entries(resolvedValues).forEach(([id, value]) => {
+      const input = $(`#${id}`);
+      if (input && input.dataset.userEdited !== 'true') input.value = value || '';
+    });
+  } catch { /* Keep the editable fields available when metadata cannot be read. */ }
+}
+
+  if (state.operation === 'metadata' && state.files[0]?.name.toLowerCase().endsWith('.pdf')) {
+    void prefillMetadataFields(state.files[0]);
   }
 
   // If on Split tool, analyze page count dynamically
@@ -6223,6 +6309,20 @@ function checkAccessRequirement(operation, files = []) {
   return true;
 }
 
+async function checkServerQuotaForUpload(operation) {
+  if (!operation || state.clientSideMode) return true;
+  if (isPaidTierData(state.user) || isPaidTierData(state.billing)) return true;
+  const quota = await checkDailyQuotaBeforeUpload();
+  if (quota && quota.allowed === false) {
+    const msg = quota.message || 'Daily operation limit reached on Free Tier.';
+    openUpgradeModal(msg);
+    showResult(msg, true);
+    showToast(msg, 'warning', 4500);
+    return false;
+  }
+  return true;
+}
+
 async function waitForInitialAuth() {
   if (!document.body.classList.contains('auth-pending')) return true;
   await new Promise(resolve => {
@@ -6283,6 +6383,7 @@ $('#scan-camera-input')?.addEventListener('change', async event => {
   try {
     if (!selected.length) return;
     if (!await waitForInitialAuth() || operation !== state.operation || !checkAccessRequirement(operation, selected)) return;
+    if (!await checkServerQuotaForUpload(operation) || operation !== state.operation) return;
     addFiles(selected);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'The camera photo could not be opened.';
@@ -6301,6 +6402,7 @@ $('#file-input').onchange = async e => {
     if (!await waitForInitialAuth() || operation !== state.operation || !checkAccessRequirement(operation, selected)) {
       return;
     }
+    if (!await checkServerQuotaForUpload(operation) || operation !== state.operation) return;
     addFiles(selected);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'The selected file could not be opened.';
@@ -6367,6 +6469,7 @@ $('#dropzone').ondrop = async e => {
   const dropped = [...e.dataTransfer.files];
   const operation = state.operation;
   if (!await waitForInitialAuth() || operation !== state.operation || !checkAccessRequirement(operation, dropped)) return;
+  if (!await checkServerQuotaForUpload(operation) || operation !== state.operation) return;
   addFiles(dropped);
 };
 
@@ -6421,9 +6524,11 @@ $('#cloud-form').onsubmit = async e => {
         rememberLocalWork(file.name);
         updateAiDocBar();
       } else if (state.activeView === 'studio') {
+        if (!await confirmReplacingStudioDocument()) return;
         const loaded = await loadDocumentIntoStudio(file);
         if (!loaded) throw new Error('The PDF could not be opened in Studio. Your current document is still available.');
       } else {
+        if (!await checkServerQuotaForUpload(state.operation)) return;
         addFiles([file]);
       }
       closeCloudModal();
@@ -6769,8 +6874,10 @@ $('#job-form').onsubmit = async e => {
           ? 'The AI provider did not return a result before the time limit. No output was created; retry later.'
           : 'AI request cancelled. No output was created.'
         : error.message;
-      showResult(message, true);
-      showToast(message, controller.signal.aborted && !deskAiRequestTimedOut ? 'info' : 'error', 6000);
+      showResult(message, true, {
+        retryable: state.files.length > 0,
+        onRetry: () => $('#job-form')?.requestSubmit?.(),
+      });
     } finally {
       window.clearTimeout(timeout);
       if (activeDeskAiController === controller) activeDeskAiController = null;
@@ -7023,17 +7130,31 @@ async function countPdfPagesInBlob(blob) {
   finally { await document.destroy(); }
 }
 
+const sessionOutputFilenameCounts = new Map();
+function dedupeSessionOutputName(rawName) {
+  const clean = String(rawName || 'document.pdf').replace(/^.*[\\/]/, '') || 'document.pdf';
+  const seen = sessionOutputFilenameCounts.get(clean) || 0;
+  sessionOutputFilenameCounts.set(clean, seen + 1);
+  if (seen === 0) return clean;
+  const dotIdx = clean.lastIndexOf('.');
+  if (dotIdx > 0) return `${clean.slice(0, dotIdx)} (${seen})${clean.slice(dotIdx)}`;
+  return `${clean} (${seen})`;
+}
+
 function showDownloadResult(job, downloadUrl, { silent = false, blob = null } = {}) {
   const previous = toolSessionCache.get(state.operation)?.result?.downloadUrl;
   if (previous?.startsWith('blob:') && previous !== downloadUrl) URL.revokeObjectURL(previous);
-  state.activeToolResult = { job: { ...job }, downloadUrl, blob };
+  const rawOutName = job?.output_name || 'document.pdf';
+  const outName = silent ? rawOutName : dedupeSessionOutputName(rawOutName);
+  const storedJob = { ...job, output_name: outName };
+  state.activeToolResult = { job: storedJob, downloadUrl, blob };
   toolSessionCache.set(state.operation, {
     files: [...state.files],
     splitPageCount: state.splitPageCount ?? null,
     formValues: captureToolFormValues(),
     result: state.activeToolResult
   });
-  rememberLocalWork(job?.output_name || 'processed PDF');
+  rememberLocalWork(outName || 'processed PDF');
   const result = $('#result');
   result.className = 'result-card';
   const content = $('#result-content');
@@ -7042,13 +7163,17 @@ function showDownloadResult(job, downloadUrl, { silent = false, blob = null } = 
     content.replaceChildren();
   }
   $('#result-title').textContent = 'Your document is ready!';
-  const outName = job.output_name || 'document.pdf';
   const isPdf = outName.toLowerCase().endsWith('.pdf');
   const baseResultMeta = `${outName} · ${job.output_size_label || formatBytes(job.output_size)}`;
   const serverPageCount = Number.isInteger(Number(job.page_count)) && Number(job.page_count) > 0
     ? Number(job.page_count) : null;
   const pageCountLabel = count => `${count} ${count === 1 ? 'page' : 'pages'}`;
   const dimensions = job.dimensions ? ' · ' + job.dimensions.join(' × ') + ' px' : '';
+  const fieldsFilledRaw = job?.fields_filled ?? job?.output_metadata?.fields_filled;
+  const fieldsFilled = Number(fieldsFilledRaw);
+  const formsSummary = state.operation === 'forms' && Number.isFinite(fieldsFilled) && fieldsFilled >= 0
+    ? ` · ${fieldsFilled} ${fieldsFilled === 1 ? 'field' : 'fields'} filled`
+    : '';
   const compressionReduction = state.operation === 'compress' && state.files[0]?.size > 0
     ? 1 - (Number(job.output_size || 0) / state.files[0].size)
     : 0;
@@ -7072,20 +7197,20 @@ function showDownloadResult(job, downloadUrl, { silent = false, blob = null } = 
   const warning = [job.warning, targetMissWarning, qualityWarning, wordExportDisclosure].filter(Boolean).map(message => ` · ${message}`).join('');
   const resultMeta = $('#result-meta');
   delete resultMeta.dataset.pageCountState;
-  resultMeta.textContent = `${baseResultMeta}${isPdf && serverPageCount ? ` · ${pageCountLabel(serverPageCount)}` : ''}${dimensions}${warning}`;
+  resultMeta.textContent = `${baseResultMeta}${isPdf && serverPageCount ? ` · ${pageCountLabel(serverPageCount)}` : ''}${formsSummary}${dimensions}${warning}`;
   if (isPdf && !serverPageCount && blob) {
     const displayedResult = state.activeToolResult;
     resultMeta.dataset.pageCountState = 'loading';
-    resultMeta.textContent = `${baseResultMeta} · Reading page count…${dimensions}${warning}`;
+    resultMeta.textContent = `${baseResultMeta} · Reading page count…${formsSummary}${dimensions}${warning}`;
     countPdfPagesInBlob(blob).then(count => {
       if (!count || state.activeToolResult !== displayedResult || !resultMeta.isConnected) return;
       resultMeta.dataset.pageCountState = 'ready';
-      resultMeta.textContent = `${baseResultMeta} · ${pageCountLabel(count)}${dimensions}${warning}`;
+      resultMeta.textContent = `${baseResultMeta} · ${pageCountLabel(count)}${formsSummary}${dimensions}${warning}`;
     }).catch(error => {
       if (state.activeToolResult !== displayedResult || !resultMeta.isConnected) return;
       resultMeta.dataset.pageCountState = 'unavailable';
       console.warn('Could not read the output PDF page count:', error);
-      resultMeta.textContent = `${baseResultMeta} · Page count unavailable${dimensions}${warning}`;
+      resultMeta.textContent = `${baseResultMeta} · Page count unavailable${formsSummary}${dimensions}${warning}`;
     });
   }
   const dlLink = $('#result-download-link');
@@ -7402,7 +7527,11 @@ function renderTranslationResult(blob, name, targetLanguage, translatedPercent, 
     ? `<p class="translation-review-note" role="status">The translation reported ${warningCountValue} ${warningLabel}. Review the translated PDF before sharing it.</p>`
     : '';
   const downloadLabel = isPartial ? 'Download partial translation' : 'Download translated PDF';
-  showRichAiResult(resultTitle, resultSummary, `<p>${resultMessage}</p>${warningNotice}<div class="ai-result-actions"><a class="btn-download" href="${url}" download="${escapeHtml(name)}">${downloadLabel}</a><button type="button" class="btn-secondary-action" id="translation-view-studio-btn">View in Studio</button></div>`, { keepTranslationUrl: true });
+  const retryButtonHtml = isPartial ? '<button type="button" class="btn-secondary-action" id="translation-retry-btn">Retry translation</button>' : '';
+  showRichAiResult(resultTitle, resultSummary, `<p>${resultMessage}</p>${warningNotice}<div class="ai-result-actions"><a class="btn-download" href="${url}" download="${escapeHtml(name)}">${downloadLabel}</a><button type="button" class="btn-secondary-action" id="translation-view-studio-btn">View in Studio</button>${retryButtonHtml}</div>`, { keepTranslationUrl: true });
+  $('#translation-retry-btn')?.addEventListener('click', () => {
+    $('#job-form')?.requestSubmit?.();
+  }, { once: true });
   $('#translation-view-studio-btn')?.addEventListener('click', async event => {
     event.currentTarget.disabled = true;
     event.currentTarget.textContent = 'Opening in Studio…';
@@ -7559,10 +7688,13 @@ function showSummaryDeskResult(summary, citations = [], summaryMode = null) {
   currentSummaryText = summary || '';
   const fileName = (state.files[0]?.name || 'document').replace(/\.[^/.]+$/, '');
   const mode = getSummaryModeLabel(currentSummaryText, summaryMode);
+  const offlineBanner = mode.label === 'Offline Analysis'
+    ? '<p class="ai-summary-offline-note" role="status">Showing offline extractive highlights because live AI synthesis was unavailable or timed out. Retry later for full AI synthesis.</p>'
+    : '';
   showRichAiResult(
     'Executive briefing ready',
     `${fileName} · formatted Markdown · ${mode.detail}`,
-    `<article class="ai-result-markdown">${renderMarkdown(currentSummaryText)}</article>${summaryCitationHtml(citations)}<div class="ai-result-actions"><button type="button" class="btn-demo-upgrade" id="desk-copy-summary-btn">Copy Summary</button><button type="button" class="btn-demo-upgrade" id="desk-download-summary-txt-btn">Download TXT</button><button type="button" class="btn-demo-upgrade" id="desk-download-summary-pdf-btn">Download PDF</button></div>`,
+    `${offlineBanner}<article class="ai-result-markdown">${renderMarkdown(currentSummaryText)}</article>${summaryCitationHtml(citations)}<div class="ai-result-actions"><button type="button" class="btn-demo-upgrade" id="desk-copy-summary-btn">Copy Summary</button><button type="button" class="btn-demo-upgrade" id="desk-download-summary-txt-btn">Download TXT</button><button type="button" class="btn-demo-upgrade" id="desk-download-summary-pdf-btn">Download PDF</button></div>`,
   );
   $('#desk-copy-summary-btn')?.addEventListener('click', async () => {
     await navigator.clipboard.writeText(currentSummaryText);
@@ -8158,7 +8290,8 @@ async function processClientSide(isCurrent = () => true) {
     if (blob.size < minKb * 1000 || blob.size > maxKb * 1000) {
       throw new Error('The output did not fit the selected file-size range. Try the JPEG format or a different image.');
     }
-    showLocalPhotoResult(blob, asPdf ? 'exam-photo.pdf' : 'exam-photo.jpg', canvas, '', `${blob.size.toLocaleString()} bytes`);
+    const examStem = String(file?.name || 'exam_photo').replace(/\.[^/.]+$/, '').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^[._-]+|[._-]+$/g, '') || 'exam_photo';
+    showLocalPhotoResult(blob, `${examStem}_exam_photo.${asPdf ? 'pdf' : 'jpg'}`, canvas, '', `${blob.size.toLocaleString()} bytes`);
     return;
   }
 
@@ -8936,7 +9069,8 @@ function setExecutiveBriefAvailability(available) {
 async function checkExecutiveBriefAvailability() {
   try {
     const capability = await safeFetch('/api/ai/capabilities');
-    setExecutiveBriefAvailability(capability.executive_brief_available === true);
+    const disabledByKillSwitch = capability.executive_brief_available === false && capability.reason === 'ai_service_disabled';
+    setExecutiveBriefAvailability(disabledByKillSwitch ? false : null);
   } catch {
     // Keep the action available if the capability check itself is temporarily unavailable;
     // the operation endpoint will return the specific actionable service error.
@@ -9133,6 +9267,7 @@ async function openAiDocumentInStudio() {
   const targetPage = Math.max(1, Number(state.aiContextPage) || 1);
 
   if (!isSameDocument) {
+    if (!await confirmReplacingStudioDocument()) return;
     const loaded = await loadDocumentIntoStudio(file, { initialPage: targetPage });
     if (!loaded) return;
   }
@@ -9583,7 +9718,10 @@ async function generateExecutiveBrief() {
     if (!currentSummaryText.trim()) throw new Error('Paperplane AI returned an empty executive brief. Please retry.');
     const summaryMode = getSummaryModeLabel(currentSummaryText, res.summary_mode);
     if (summaryModeBadge) summaryModeBadge.textContent = summaryMode.label;
-    summaryBox.innerHTML = `${renderMarkdown(currentSummaryText)}${summaryCitationHtml(res.citations)}`;
+    const offlineBanner = summaryMode.label === 'Offline Analysis'
+      ? '<p class="ai-summary-offline-note" role="status">Showing offline extractive highlights because live AI synthesis did not finish in time. Click Generate Executive Brief to retry live synthesis.</p>'
+      : '';
+    summaryBox.innerHTML = `${offlineBanner}${renderMarkdown(currentSummaryText)}${summaryCitationHtml(res.citations)}`;
     if (actionsBar) actionsBar.hidden = false;
     await checkAuthStatus();
     showToast('Executive brief generated successfully!', 'success');
@@ -11666,7 +11804,16 @@ if (document.cookie.includes('paperplane_dashboard_notice=1')) {
     const dismissBtn = $('#dashboard-notice-dismiss-btn');
     if (detail) {
       if (state.user) {
-        const tierLabel = state.billing?.tier_label || (state.user.tier || 'Free');
+        const tierKey = String(state.billing?.tier || state.user.tier || 'free').toLowerCase();
+        const tierMap = {
+          free: 'Free',
+          pro: 'Pro Plan',
+          developer: 'Developer API',
+          student_pro: 'Student Pro',
+          exam_pass: 'Exam Pass',
+          cyber_cafe: 'All-In-One',
+        };
+        const tierLabel = state.billing?.tier_label || state.user.tier_label || tierMap[tierKey] || 'Free';
         const validity = (typeof formatPlanExpiryDate === 'function' ? formatPlanExpiryDate(state.billing?.subscription_expires_at) : null)
           || state.billing?.subscription_validity_label
           || 'Active';
@@ -11678,8 +11825,8 @@ if (document.cookie.includes('paperplane_dashboard_notice=1')) {
         );
         const used = state.billing?.usage_today ?? 0;
         const limit = state.billing?.daily_limit ?? state.planLimits?.free_daily_limit ?? 10;
-        const quotaLabel = isUnlimited ? `Unlimited daily quota (${used} ops today)` : `${used}/${limit} daily server ops used`;
-        detail.textContent = `Account overview for ${state.user.email} · Plan: ${tierLabel} (${validity}) · ${quotaLabel}. Full controls and API keys are below inside Account & Billing Settings.`;
+        const quotaLabel = isUnlimited ? `${used} ops today · No daily cap` : `${used}/${limit} daily ops used`;
+        detail.textContent = `Account overview for ${state.user.email} · Plan: ${tierLabel} (${validity}) · ${quotaLabel}. Full controls and API keys are inside Account & Billing Settings.`;
       } else {
         detail.textContent = 'You were redirected from /dashboard to Tool Desk. All browser tools work right here, or open Account & Billing to sign in, manage plans, and view usage.';
       }
@@ -11695,6 +11842,8 @@ if (document.cookie.includes('paperplane_dashboard_notice=1')) {
   setTimeout(showDashboardRedirectNotice, 350);
   document.addEventListener('paperplane:auth-changed', showDashboardRedirectNotice);
   window.addEventListener('paperplane:auth-changed', showDashboardRedirectNotice);
+  document.addEventListener('paperplane:operations-today', showDashboardRedirectNotice);
+  window.addEventListener('paperplane:operations-today', showDashboardRedirectNotice);
 }
 
 const initialRouteSlug = window.location.pathname.replace(/\/+$/, '').toLowerCase();
@@ -11938,6 +12087,24 @@ function showPublicInfoLanding() {
   if (crumbTool) crumbTool.textContent = routeHeading || 'Information';
   const routeTitle = document.querySelector('meta[property="og:title"]')?.content;
   if (routeTitle) document.title = routeTitle;
+  const statusDetailEl = document.getElementById('service-status-live-detail');
+  if (statusDetailEl) {
+    statusDetailEl.textContent = 'Checking live service health…';
+    paperplaneNativeFetch('/api/health', { cache: 'no-store' })
+      .then(resp => (resp.ok ? resp.json() : Promise.reject(new Error(`HTTP ${resp.status}`))))
+      .then(health => {
+        if (!statusDetailEl.isConnected) return;
+        const ok = health?.status === 'ok';
+        const env = health?.environment ? ` · Env: ${health.environment}` : '';
+        const ver = health?.version ? ` · Build: ${health.version}` : '';
+        statusDetailEl.textContent = `${ok ? 'API & database responding normally (HTTP 200)' : `Service reported: ${health?.status || 'degraded'}`}${env}${ver}.`;
+      })
+      .catch(() => {
+        if (statusDetailEl.isConnected) {
+          statusDetailEl.textContent = 'Live /api/health probe did not respond from this browser.';
+        }
+      });
+  }
 }
 
 function handleInitialRouting() {

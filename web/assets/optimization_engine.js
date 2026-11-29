@@ -458,6 +458,8 @@
           applyBtn.disabled = true;
           const unsavedSnapshot = this._snapshotUnsavedEdits();
 
+          let ocrProgressTimer = null;
+          const ocrStartMs = Date.now();
           try {
             const form = new FormData();
             form.append('file', activeFile);
@@ -472,11 +474,24 @@
               form.append('mode', chosenScope);
             }
 
-            if (progressBar) progressBar.style.width = '60%';
-            if (progressPct) progressPct.textContent = '60%';
+            let pctVal = 60;
+            if (progressBar) progressBar.style.width = `${pctVal}%`;
+            if (progressPct) progressPct.textContent = `${pctVal}%`;
             if (progressStatus) progressStatus.textContent = `Recognizing text with Tesseract (${lang.toUpperCase()})...`;
 
-            const resp = await postStudioForm('/api/studio/ocr', form, 'OCR', { timeoutMs: 120000 });
+            ocrProgressTimer = window.setInterval(() => {
+              pctVal = Math.min(88, pctVal + 2);
+              const secs = Math.max(1, Math.round((Date.now() - ocrStartMs) / 1000));
+              if (progressBar) progressBar.style.width = `${pctVal}%`;
+              if (progressPct) progressPct.textContent = `${pctVal}%`;
+              if (progressStatus) progressStatus.textContent = `Recognizing text with Tesseract (${lang.toUpperCase()})... ${secs}s elapsed`;
+            }, 3000);
+
+            const resp = await postStudioForm('/api/studio/ocr', form, 'OCR', { timeoutMs: 420000 });
+            if (ocrProgressTimer) {
+              window.clearInterval(ocrProgressTimer);
+              ocrProgressTimer = null;
+            }
 
             if (progressBar) progressBar.style.width = '90%';
             if (progressPct) progressPct.textContent = '90%';
@@ -513,6 +528,10 @@
             applyBtn.textContent = 'Retry OCR →';
             window.showToast(`OCR error: ${err.message}`, 'error');
           } finally {
+            if (ocrProgressTimer) {
+              window.clearInterval(ocrProgressTimer);
+              ocrProgressTimer = null;
+            }
             applyBtn.disabled = false;
             if (applyBtn.textContent === 'Running OCR…') applyBtn.textContent = 'Start OCR Processing →';
           }

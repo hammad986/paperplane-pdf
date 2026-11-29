@@ -30,8 +30,10 @@
   let waitlistData = [];
   let auditData = [];
   let auditOffset = 0;
-  const auditLimit = 50;
+  const auditLimit = 25;
   let auditTotalCount = 0;
+  let auditDateFilter = "";
+  let geoipConfigured = false;
   let revenueData = null;
   let feedbackData = [];
   let feedbackRequestPending = false;
@@ -146,6 +148,20 @@
     });
     document.getElementById("audit-next-btn")?.addEventListener("click", () => {
       if (auditOffset + auditLimit < auditTotalCount) void fetchAuditPage(auditOffset + auditLimit);
+    });
+    const auditDateInput = document.getElementById("audit-date-filter");
+    if (auditDateInput) {
+      auditDateInput.addEventListener("change", () => {
+        auditDateFilter = String(auditDateInput.value || "").trim();
+        auditOffset = 0;
+        void fetchAuditPage(0);
+      });
+    }
+    document.getElementById("audit-date-clear-btn")?.addEventListener("click", () => {
+      auditDateFilter = "";
+      if (auditDateInput) auditDateInput.value = "";
+      auditOffset = 0;
+      void fetchAuditPage(0);
     });
 
     // Quick filter pills for Users
@@ -616,6 +632,7 @@
       auditData = metrics.recent_audits || [];
       auditOffset = 0;
       auditTotalCount = Number(metrics.total_audits_count || auditData.length || 0);
+      geoipConfigured = Boolean(metrics.geoip_configured);
 
       setElText("count-users", usersData.length);
       setElText("count-waitlist", waitlistData.length);
@@ -759,7 +776,8 @@
     rows.replaceChildren();
     tiers.forEach(([tier, rawCount], index) => {
       const count = Number(rawCount) || 0;
-      const percent = total ? Math.round((count / total) * 100) : 0;
+      const pctNum = total ? ((count / total) * 100) : 0;
+      const percent = total ? pctNum.toFixed(1).replace(/\.0$/, "") : "0";
       const label = analyticsPlanNames[tier] || `${planDisplayName(tier)} (other)`;
       const color = colors[index % colors.length];
       if (count > 0) {
@@ -985,7 +1003,8 @@
     if (!sessionToken) return;
     try {
       const safeOffset = Math.max(0, Number(nextOffset) || 0);
-      const resp = await fetch(`/api/admin/audit-summary?limit=${auditLimit}&offset=${safeOffset}`, {
+      const dateQuery = auditDateFilter ? `&date=${encodeURIComponent(auditDateFilter)}` : "";
+      const resp = await fetch(`/api/admin/audit-summary?limit=${auditLimit}&offset=${safeOffset}${dateQuery}`, {
         headers: { "X-Admin-Session": sessionToken }, cache: "no-store"
       });
       if (!resp.ok) return;
@@ -993,6 +1012,7 @@
       const logs = data.recent_activity || data.audits || [];
       auditOffset = Number(data.offset ?? safeOffset);
       auditTotalCount = Number(data.total_count ?? logs.length ?? 0);
+      if (typeof data.geoip_configured === "boolean") geoipConfigured = data.geoip_configured;
       auditData = logs;
       setElText("count-audit", auditTotalCount || auditData.length);
       if (currentTab === "audit") applyFilters();
@@ -1005,6 +1025,10 @@
     const info = document.getElementById("audit-page-info");
     const prevBtn = document.getElementById("audit-prev-btn");
     const nextBtn = document.getElementById("audit-next-btn");
+    const hasAnyLocation = list.some(a => Boolean(a && a.location));
+    const showLocationCol = geoipConfigured || hasAnyLocation;
+    const locHeader = document.querySelector("#panel-audit th.audit-loc-col");
+    if (locHeader) locHeader.hidden = !showLocationCol;
     if (info) {
       const total = Math.max(auditTotalCount || 0, list.length);
       if (!total) {
@@ -1019,16 +1043,18 @@
     if (nextBtn) nextBtn.disabled = (auditOffset + auditLimit) >= (auditTotalCount || 0);
     if (!tbody) return;
     if (!list.length) {
-      tbody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: var(--text-muted); padding: 30px;">No recent security events.</td></tr>';
+      const cols = showLocationCol ? 6 : 5;
+      tbody.innerHTML = `<tr><td colspan="${cols}" style="text-align: center; color: var(--text-muted); padding: 30px;">No recent security events.</td></tr>`;
       return;
     }
     tbody.innerHTML = list.map(a => {
       const dateStr = a.created_at ? new Date(a.created_at * 1000).toLocaleString() : "—";
+      const locCell = showLocationCol ? `<td class="audit-loc-col">${escapeHtml(a.location || "—")}</td>` : "";
       return `<tr>
         <td><code style="color: var(--pro-color);">${escapeHtml(a.event_type || "audit")}</code></td>
         <td>${escapeHtml(a.email || "—")}</td>
         <td style="font-family: monospace;">${escapeHtml(a.ip_address || "—")}</td>
-        <td>${escapeHtml(a.location || "—")}</td>
+        ${locCell}
         <td>${dateStr}</td>
         <td style="color: var(--text-muted);">${escapeHtml(a.details || "—")}</td>
       </tr>`;

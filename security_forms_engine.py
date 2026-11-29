@@ -158,8 +158,8 @@ def add_form_field(source: Path, output: Path, field_data: dict[str, Any]) -> Pa
     return output
 
 
-def fill_pdf_forms(source: Path, output: Path, field_values: dict[str, Any]) -> Path:
-    """Fills existing AcroForm fields in a PDF document and updates their visual appearances."""
+def fill_pdf_forms_with_count(source: Path, output: Path, field_values: dict[str, Any]) -> tuple[Path, int]:
+    """Fills existing AcroForm fields in a PDF document, returning (output, filled_count)."""
     if not source.exists():
         raise ValueError(f"File '{source.name}' does not exist.")
 
@@ -199,7 +199,13 @@ def fill_pdf_forms(source: Path, output: Path, field_values: dict[str, Any]) -> 
         doc.close()
 
     output.write_bytes(out_bytes)
-    return output
+    return output, updated_count
+
+
+def fill_pdf_forms(source: Path, output: Path, field_values: dict[str, Any]) -> Path:
+    """Fills existing AcroForm fields in a PDF document and updates their visual appearances."""
+    out_path, _count = fill_pdf_forms_with_count(source, output, field_values)
+    return out_path
 
 
 def mask_aadhaar_pdf(source: Path, output: Path) -> Path:

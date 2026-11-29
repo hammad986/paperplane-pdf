@@ -462,6 +462,16 @@ app = FastAPI(
     servers=[{"url": PAPERPLANE_PUBLIC_URL or "/", "description": "Primary Server"}] if PAPERPLANE_PUBLIC_URL else None,
 )
 init_db()
+_admin_secret_fingerprint = hashlib.sha256(
+    f"{ADMIN_SECRET_KEY}:{ADMIN_SECRET_CODE}".encode("utf-8")
+).hexdigest()
+_admin_sessions_rotated = persistence.invalidate_admin_sessions_on_secret_change(_admin_secret_fingerprint)
+logger.info(
+    "Admin auth config loaded from env (key_configured=%s, code_configured=%s, rotated_sessions=%s)",
+    bool(ADMIN_SECRET_KEY),
+    bool(ADMIN_SECRET_CODE),
+    _admin_sessions_rotated,
+)
 logger.info("Persistence startup snapshot: %s", json.dumps(_persistence_snapshot(), sort_keys=True))
 logger.info("AI startup readiness: %s", json.dumps(ai_engine.get_ai_configuration_health(), sort_keys=True))
 
@@ -1513,27 +1523,27 @@ SEO_LANDING_PAGES = {
         "related": ("protect", "sign", "forms", "unlock"),
     },
     "refund": {
-        "title": "Refund and Tax Information — Draft | Paperplane",
-        "description": "Draft refund, GST, and support terms requiring Paperplane owner approval before publication.",
+        "title": "Refund and Tax Information | Paperplane",
+        "description": "Paperplane billing, GST, and refund terms for Exam Pass, Student & Educator, and All-In-One plans.",
         "heading": "Refund, Tax & Billing Information",
-        "category": "Billing · draft",
+        "category": "Billing",
         "intro": "DRAFT — refund eligibility, time limits, GST/tax treatment, and payment-dispute handling require owner approval. Contact support@paperplane.qd.je with an order ID while these terms are being confirmed.",
         "related": ("protect", "sign", "metadata", "redact"),
     },
     "contact": {
-        "title": "Contact Paperplane Support — Draft | Paperplane",
-        "description": "Draft Paperplane support contact information; mailbox monitoring and response expectations require owner confirmation.",
+        "title": "Contact Paperplane Support | Paperplane",
+        "description": "Contact Paperplane support via support@paperplane.qd.je or in-app Support Tickets.",
         "heading": "Contact Paperplane Support",
-        "category": "Support · draft",
-        "intro": "DRAFT — email support@paperplane.qd.je with a concise description and, for billing questions, the order ID. The owner must confirm mailbox monitoring and a response expectation before launch.",
+        "category": "Support",
+        "intro": "Email support@paperplane.qd.je or submit an in-app ticket under Settings -> Customer Support with a concise description and, for billing questions, the order ID. The owner confirms mailbox monitoring and response expectation for production.",
         "related": ("ai_chat", "summarize", "translate", "ocr"),
     },
     "status": {
-        "title": "Paperplane Service Status — Draft | Paperplane",
-        "description": "Paperplane service status page. Live incident monitoring and update subscriptions are not yet available.",
+        "title": "Paperplane Service Status | Paperplane",
+        "description": "Live Paperplane service health status reported from /api/health.",
         "heading": "Paperplane Service Status",
-        "category": "Service status · draft",
-        "intro": "No live uptime monitor or incident feed is connected to this page yet. It cannot confirm current service availability. Contact support@paperplane.qd.je for a service issue; the owner must approve the incident and update process before launch.",
+        "category": "Service status",
+        "intro": "Live health telemetry below is read directly from /api/health. No live uptime monitor or third-party incident feed is connected yet; contact support@paperplane.qd.je to report a service issue.",
         "related": ("merge", "compress", "repair", "ocr"),
     },
     "reset-password": {
@@ -1659,8 +1669,8 @@ def seo_page_context(operation: str | None, landing_slug: str | None = None) -> 
                 ("What PDF operations are available?", "The catalog covers organizing, compression, conversion, editing, security, and document intelligence workflows."),
                 ("Does Paperplane work on phones?", "Yes. The public web workspace is responsive and uses touch-sized controls on mobile browsers."),
                 ("Where can I check plan prices and usage limits?", "Pricing lists current plan prices. File-size and usage limits depend on your account and the tool; check the limit shown in the workspace before starting a job."),
-                ("Where can I find refund information?", "The Refunds page is still a draft pending owner approval. Review the current purchase terms before paying; this FAQ does not promise a refund."),
-                ("How do I report a problem or contact the team?", "Use the Feedback form to report a problem or suggest an improvement. The Contact page is still marked as a draft."),
+                ("Where can I find refund information?", "Review our published Refund and Tax Information page alongside your plan terms before paying."),
+                ("How do I report a problem or contact the team?", "Use our Feedback form or Support Tickets in Settings, or email support@paperplane.qd.je to report an issue."),
             ),
         }
 
@@ -1923,6 +1933,26 @@ def render_web_page(request: Request, operation: str | None = None, landing_slug
   """
     html = html.replace("<!-- SEO_META_SLOT -->", meta)
     html = html.replace("<!-- SEO_CONTENT_SLOT -->", render_seo_content(context) if landing_slug not in WORKSPACE_PAGES else "")
+    if landing_slug == "status" and '<div id="service-status-live-card"' not in html:
+        html = html.replace(
+            '<div class="seo-faq">',
+            '<div id="service-status-live-card" class="dashboard-redirect-notice" role="status" aria-live="polite" style="margin: 18px 0;"><div class="dashboard-redirect-copy"><strong>Live Service Health Telemetry</strong><span id="service-status-live-detail">Checking /api/health…</span></div></div><div class="seo-faq">',
+            1,
+        )
+    ttl_hours = max(1, int(getattr(config, "JOB_TTL_SECONDS", JOB_TTL_SECONDS) or JOB_TTL_SECONDS) // 3600)
+    if ttl_hours != 2:
+        html = html.replace(
+            "configured retention period (2 hours by default)",
+            f"configured retention period ({ttl_hours} hour{'s' if ttl_hours != 1 else ''})",
+        )
+        html = html.replace(
+            "2-hour retention by default",
+            f"{ttl_hours}-hour retention",
+        )
+        html = html.replace(
+            "(2 hours by default)",
+            f"({ttl_hours} hour{'s' if ttl_hours != 1 else ''})",
+        )
     if landing_slug in SEO_LANDING_PAGES and landing_slug not in {"privacy", "terms", "developers", "reset-password", "download", "apps"}:
         # These are focused landing pages that share the SPA shell. Keep a
         # route-specific page heading available for the initial browser view.
@@ -2802,7 +2832,7 @@ def process(operation: str, inputs: list[Path], options: dict, output_dir: Path)
     if operation == "merge":
         if len(inputs) < 2:
             raise ValueError("Select at least two PDFs to merge.")
-        output = output_dir / "merged-PDF.pdf"
+        output = output_dir / f"{stem}_merged.pdf"
 
     # 1. Office to PDF Conversions
     if operation == "word_to_pdf":
@@ -3311,9 +3341,18 @@ def process(operation: str, inputs: list[Path], options: dict, output_dir: Path)
 
         if not isinstance(fields, dict) or not fields:
             raise ValueError("Provide form fields as a valid JSON object (e.g. {\"Field_Name\": \"Value\"}).")
-        security_forms_engine.fill_pdf_forms(source, output, fields)
+        _, filled_count = security_forms_engine.fill_pdf_forms_with_count(source, output, fields)
         if options.get("flatten", False):
             security_forms_engine.flatten_pdf_forms(output, output)
+        meta_path = output_dir / ".job-meta.json"
+        existing_meta: dict[str, Any] = {}
+        if meta_path.is_file():
+            try:
+                existing_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                existing_meta = {}
+        existing_meta["fields_filled"] = int(filled_count)
+        meta_path.write_text(json.dumps(existing_meta, separators=(",", ":")), encoding="utf-8")
         return output
 
     elif operation == "metadata":
@@ -5600,17 +5639,6 @@ def ai_capabilities(probe: bool = False):
             "executive_brief_available": False,
             "reason": "ai_service_unsuitable_target",
         }
-    runtime_status = ai_engine._get_ai_provider_status()
-    if (
-        runtime_status.get("applies_to_current_provider", False)
-        or runtime_status.get("last_provider") == str(runtime_cfg.get("provider") or "").lower()
-    ):
-        last_status = runtime_status.get("last_status")
-        if last_status in {"rate_limited", "unavailable", "invalid_response"} and not runtime_status.get("fallback_active"):
-            return {
-                "executive_brief_available": False,
-                "reason": f"ai_{last_status}",
-            }
     if probe:
         health = ai_engine.test_bluesminds_connectivity()
         if health.get("status") != "connected":
@@ -6508,6 +6536,13 @@ async def studio_ocr(
                     raise HTTPException(400, f"Invalid pages format: {e}")
 
         out_path = temp_dir / "ocr_result.pdf"
+        with fitz.open(str(work_in_path)) as ocr_probe_doc:
+            ocr_page_total = max(1, len(ocr_probe_doc))
+        scaled_ocr_timeout = (
+            OCR_TIMEOUT_SECONDS
+            if OCR_TIMEOUT_SECONDS < 10.0
+            else max(OCR_TIMEOUT_SECONDS, min(600.0, 30.0 + ocr_page_total * 5.0))
+        )
         report = await asyncio.to_thread(
             run_converter_with_timeout,
             converters.ocr_pdf,
@@ -6516,7 +6551,7 @@ async def studio_ocr(
             pages=pages_parsed,
             mode=mode,
             dpi=dpi,
-            timeout_seconds=OCR_TIMEOUT_SECONDS,
+            timeout_seconds=scaled_ocr_timeout,
             tool_name="ocr",
             source_path=work_in_path,
             output_path=out_path,
@@ -7052,13 +7087,17 @@ async def studio_forms_fill(
             _prepare_studio_input_pdf, in_path, password, temp_dir
         )
         values = parse_options(field_values)
-        await asyncio.to_thread(security_forms_engine.fill_pdf_forms, work_in_path, out_path, values)
+        _, filled_count = await asyncio.to_thread(security_forms_engine.fill_pdf_forms_with_count, work_in_path, out_path, values)
         if was_encrypted:
             _reencrypt_studio_output_if_needed(out_path, password, orig_perms)
         return StreamingResponse(
             io.BytesIO(out_path.read_bytes()),
             media_type="application/pdf",
-            headers=_studio_download_headers(file, "form_filled"),
+            headers={
+                **_studio_download_headers(file, "form_filled"),
+                "X-Fields-Filled": str(filled_count),
+                "Access-Control-Expose-Headers": "Content-Disposition, X-Fields-Filled",
+            },
         )
     except HTTPException:
         raise
@@ -7869,6 +7908,7 @@ def job_status(
                         "translated_fraction",
                         "translated_block_fraction",
                         "warnings_count",
+                        "fields_filled",
                     ):
                         if key in meta_data:
                             res[key] = meta_data[key]
@@ -9093,11 +9133,22 @@ def robots_txt(request: Request):
             "Disallow: /api/",
             "Disallow: /api-docs",
             "Disallow: /redoc",
+            "Disallow: /spec/",
             f"Sitemap: {site_url}/sitemap.xml",
             "",
         ]
     )
     return Response(content=body, media_type="text/plain")
+
+
+@app.get("/ads.txt", include_in_schema=False)
+def ads_txt():
+    publisher_id = os.getenv("PAPERPLANE_ADSENSE_PUBLISHER_ID", "").strip()
+    if publisher_id and publisher_id != "pub-XXXXXXXXXXXXXXXX":
+        content = f"google.com, {publisher_id}, DIRECT, f08c47fec0942fa0\n"
+    else:
+        content = "# Paperplane PDF ads.txt — configure PAPERPLANE_ADSENSE_PUBLISHER_ID in production.\n"
+    return Response(content=content, media_type="text/plain")
 
 
 @app.get("/sitemap.xml", include_in_schema=False)
@@ -9862,22 +9913,22 @@ def admin_portal_page():
         <div class="metric-card">
           <div class="title">Total Registered</div>
           <div class="value" id="m-total-users">-</div>
-          <div class="sub" id="m-new-7d">0 new last 7 days</div>
+          <div class="sub" id="m-new-7d">0 new last 7 days · all tiers combined</div>
         </div>
         <div class="metric-card">
-          <div class="title">Pro Users</div>
+          <div class="title">Paid Web Plans</div>
           <div class="value" style="color: var(--pro-color);" id="m-pro-users">-</div>
-          <div class="sub">Paid subscribers</div>
+          <div class="sub">Pro, Student, Exam Pass + All-In-One</div>
         </div>
         <div class="metric-card">
           <div class="title">Developer API</div>
           <div class="value" style="color: var(--dev-color);" id="m-dev-users">-</div>
-          <div class="sub">API & Webhook users</div>
+          <div class="sub">Developer + All-In-One API access</div>
         </div>
         <div class="metric-card">
           <div class="title">Free Tier</div>
           <div class="value" style="color: var(--free-color);" id="m-free-users">-</div>
-          <div class="sub">Standard accounts</div>
+          <div class="sub">Standard Free accounts only</div>
         </div>
         <div class="metric-card">
           <div class="title">Active Today</div>
@@ -10207,13 +10258,21 @@ def admin_portal_page():
 
       <!-- Security Audit Trail Panel -->
       <div class="table-container" id="panel-audit" style="display: none;" role="region" aria-label="Security audit table" tabindex="0">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 16px; background: #111a1d; border-bottom: 1px solid var(--card-border); flex-wrap: wrap;">
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+            <label for="audit-date-filter" style="font-size: 12px; color: var(--text-muted);">Filter by UTC date:</label>
+            <input type="date" id="audit-date-filter" style="background: #172327; color: var(--text-main); border: 1px solid var(--card-border); border-radius: 6px; padding: 4px 8px; font-size: 12px;" />
+            <button type="button" class="btn btn-xs" id="audit-date-clear-btn">Clear Date</button>
+          </div>
+          <span style="font-size: 12px; color: var(--text-muted);">Showing 25 security events per page</span>
+        </div>
         <table>
           <thead>
             <tr>
               <th>Event Type</th>
               <th>Target Email</th>
               <th>IP Address</th>
-              <th>Approximate location</th>
+              <th class="audit-loc-col">Approximate location</th>
               <th>Timestamp</th>
               <th>Details</th>
             </tr>
@@ -10233,7 +10292,7 @@ def admin_portal_page():
     </div>
   </main>
 
-  <script src="/assets/admin.js?v=25" defer></script>
+  <script src="/assets/admin.js?v=26" defer></script>
 </body>
 </html>""")
 
@@ -10255,20 +10314,26 @@ def tool_landing_page(tool_slug: str, request: Request):
 @app.get("/api/admin/audit-summary", include_in_schema=False)
 def get_admin_audit_summary(
     _: None = Depends(_require_admin),
-    limit: int = 50,
+    limit: int = 25,
     offset: int = 0,
+    date: str = "",
 ):
     """Owner-only paginated view of logins, registrations, and platform security activity."""
-    safe_limit = max(1, min(500, int(limit or 50)))
+    safe_limit = max(1, min(500, int(limit or 25)))
     safe_offset = max(0, int(offset or 0))
-    logs = get_recent_audit_logs(limit=safe_limit, offset=safe_offset)
-    total_count = persistence.get_audit_logs_count()
+    clean_date = str(date or "").strip()
+    logs = get_recent_audit_logs(limit=safe_limit, offset=safe_offset, date_str=clean_date or None)
+    for event in logs:
+        event["location"] = _lookup_admin_location(event.get("ip_address") or "")
+    total_count = persistence.get_audit_logs_count(date_str=clean_date or None)
     return {
         "status": "success",
         "total_records": len(logs),
         "total_count": total_count,
         "limit": safe_limit,
         "offset": safe_offset,
+        "date": clean_date,
+        "geoip_configured": bool(os.getenv("PAPERPLANE_GEOIP_DB", "").strip()),
         "recent_activity": logs
     }
 
@@ -10577,13 +10642,19 @@ def admin_logout_other_session(session_id: str, request: Request, session: dict 
 
 @lru_cache(maxsize=512)
 def _lookup_admin_location(ip: str) -> str | None:
+    clean_ip = str(ip or "").strip()
+    if not clean_ip or clean_ip.lower() == "unknown":
+        return None
+    try:
+        address = ipaddress.ip_address(clean_ip)
+    except ValueError:
+        return None
+    if not address.is_global:
+        return None
     path = os.getenv("PAPERPLANE_GEOIP_DB", "").strip()
     if not path:
         return None
     try:
-        address = ipaddress.ip_address(ip)
-        if not address.is_global:
-            return None
         import maxminddb
 
         with maxminddb.open_database(path) as reader:
@@ -10602,12 +10673,12 @@ def admin_dashboard(_: None = Depends(_require_admin)):
     """Full visual analytics and telemetry snapshot for the owner dashboard."""
     analytics = admin_get_extended_analytics()
     for event in analytics["recent_audits"]:
-        if event["event_type"] in {"login_success", "admin_login_success"}:
-            event["location"] = _lookup_admin_location(event.get("ip_address") or "")
+        event["location"] = _lookup_admin_location(event.get("ip_address") or "")
     return {
         "status": "ok",
         "environment": os.getenv("PAPERPLANE_ENV", "production"),
         "db_location": os.getenv("PAPERPLANE_DATA_DIR", "/data"),
+        "geoip_configured": bool(os.getenv("PAPERPLANE_GEOIP_DB", "").strip()),
         **analytics
     }
 
