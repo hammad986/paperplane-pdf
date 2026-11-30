@@ -965,23 +965,33 @@ def inspect_pdf_security(source: Path, password: str = "") -> dict[str, Any]:
     try:
         is_encrypted = doc.is_encrypted
         if is_encrypted and password:
-            doc.authenticate(password)
+            auth_level = doc.authenticate(password)
+            locked = auth_level == 0
+        else:
+            locked = bool(doc.needs_pass)
+        # Capture permissions before any subsequent doc.needs_pass access, which resets MuPDF owner perms.
+        perms = doc.permissions
 
         # Single pass over pages to count form widgets and collect signature fields.
-        signature_fields, form_count = _collect_signature_widgets(doc)
+        signature_fields, form_count = ([], 0) if locked else _collect_signature_widgets(doc)
 
-        # Check attachments
-        emb_count = doc.embfile_count() if hasattr(doc, "embfile_count") else 0
-        emb_names = doc.embfile_names() if hasattr(doc, "embfile_names") else []
+        # Check attachments (safe against locked encrypted PDFs)
+        try:
+            emb_count = 0 if locked else (doc.embfile_count() if hasattr(doc, "embfile_count") else 0)
+            emb_names = [] if locked else (doc.embfile_names() if hasattr(doc, "embfile_names") else [])
+        except Exception:
+            emb_count, emb_names = 0, []
 
         # Verify discovered signature widgets without re-opening the PDF on disk.
         signatures_report, _sig_issues = (
             _verify_signature_widgets(doc, source, signature_fields)
-            if signature_fields else ([], [])
+            if (signature_fields and not locked) else ([], [])
         )
         sig_obj_count = 0
-        if not signature_fields:
-            for xref in range(1, doc.xref_length()):
+        if not signature_fields and not locked:
+            # Bound xref scan so multi-thousand-object LaTeX/scanned PDFs inspect in <150ms.
+            max_xref_scan = min(doc.xref_length(), 2000)
+            for xref in range(1, max_xref_scan):
                 try:
                     if doc.xref_is_stream(xref):
                         continue
@@ -997,19 +1007,29 @@ def inspect_pdf_security(source: Path, password: str = "") -> dict[str, Any]:
             "signature_count": detected_sig_count,
         }
 
-        # Check JavaScript / active content
+        # Check JavaScript / active content cleanly via Catalog without expensive full-file scans
         js_detected = False
-        cat_xref = doc.pdf_catalog()
-        cat_str = doc.xref_object(cat_xref)
-        if "/JavaScript" in cat_str or "/JS" in cat_str or "/AA" in cat_str:
-            js_detected = True
+        try:
+            cat_xref = doc.pdf_catalog()
+            cat_str = doc.xref_object(cat_xref)
+            if "/JavaScript" in cat_str or "/JS" in cat_str or "/AA" in cat_str or "/OpenAction" in cat_str:
+                js_detected = True
+            else:
+                names_kind, names_val = doc.xref_get_key(cat_xref, "Names")
+                if names_kind == "xref":
+                    ref_m = re.match(r"\s*(\d+)\s+\d+\s+R", names_val or "")
+                    if ref_m:
+                        names_obj = doc.xref_object(int(ref_m.group(1)))
+                        if "/JavaScript" in names_obj or "/JS" in names_obj:
+                            js_detected = True
+        except Exception:
+            pass
 
         # Check metadata
         meta = doc.metadata or {}
         has_metadata = any(bool(v) for k, v in meta.items() if k not in ("format", "encryption"))
 
-        # Permissions report
-        perms = doc.permissions
+        # Permissions report (captured right after authenticate)
         permissions_report = {
             "print": bool(perms & fitz.PDF_PERM_PRINT),
             "can_print": bool(perms & fitz.PDF_PERM_PRINT),

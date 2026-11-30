@@ -934,13 +934,48 @@ def _runtime_ai_config() -> dict[str, str]:
                     "provider": "unavailable",
                     "api_key": "",
                     "configuration_error": "The Bluesminds endpoint failed security validation.",
+                    "fallback": config.get("fallback") or {},
                 }
             config = {
                 "provider": "bluesminds",
                 "model": BLUESMINDS_MODEL,
                 "base_url": safe_base_url,
                 "api_key": fallback_key,
+                "fallback": config.get("fallback") or {},
             }
+    if not config.get("configuration_error"):
+        try:
+            import persistence
+            if not config.get("api_key"):
+                candidate = persistence.env_ai_fallback_config("", "")
+                if candidate and (candidate.get("provider") != "bluesminds" or bool(_current_bluesminds_api_key())):
+                    promoted_provider = candidate["provider"]
+                    promoted_model = (
+                        persistence.default_model_for_provider(promoted_provider)
+                        if promoted_provider == "nvidia"
+                        else candidate.get("model", "")
+                    )
+                    promoted_url = persistence._validate_ai_base_url(
+                        promoted_provider, candidate.get("base_url", "")
+                    )
+                    config = {
+                        "provider": promoted_provider,
+                        "model": promoted_model,
+                        "base_url": promoted_url,
+                        "api_key": candidate.get("api_key", ""),
+                        "fallback": config.get("fallback") or {},
+                    }
+            if not config.get("model") and config.get("provider"):
+                config["model"] = persistence.default_model_for_provider(config["provider"])
+            if not config.get("fallback"):
+                env_fallback = persistence.env_ai_fallback_config(
+                    config.get("provider", ""),
+                    config.get("model", ""),
+                )
+                if env_fallback:
+                    config["fallback"] = env_fallback
+        except Exception:
+            pass
     return config
 
 
@@ -2040,8 +2075,8 @@ def summarize_pdf(
             if is_safety_classifier_output(summary):
                 raise RuntimeError("Provider returned safety-classifier JSON instead of an executive brief.")
         except Exception as error:
-            logger.warning("Executive Brief provider failed for pages 1-%d; using local extractive fallback (%s)",
-                           page_texts[-1][0], type(error).__name__)
+            logger.warning("Executive Brief provider failed for pages 1-%d; using local extractive fallback (%s: %s)",
+                           page_texts[-1][0], type(error).__name__, _safe_provider_failure_label(error))
             summary = _offline_rag_fallback(system_prompt, f"DOCUMENT CONTENT:\n\n{full_text}")
     else:
         # Long documents are summarized in bounded, page-labelled sections so
@@ -2076,8 +2111,8 @@ def summarize_pdf(
                 if is_safety_classifier_output(note):
                     raise RuntimeError("Provider returned safety-classifier JSON instead of section notes.")
             except Exception as error:
-                logger.warning("Executive Brief provider failed for pages %d-%d; using local extractive fallback (%s)",
-                               first_page, last_page, type(error).__name__)
+                logger.warning("Executive Brief provider failed for pages %d-%d; using local extractive fallback (%s: %s)",
+                               first_page, last_page, type(error).__name__, _safe_provider_failure_label(error))
                 local_note = _offline_rag_fallback(system_prompt, f"DOCUMENT CONTENT:\n\n{chunk_text}")
                 note = f"Local extractive notes from [Pages {first_page}-{last_page}]:\n{local_note}"
             if not note:
@@ -2120,7 +2155,8 @@ def summarize_pdf(
             if not summary.strip() or "Executive Summary (Offline Analysis)" in summary:
                 raise RuntimeError("Synthesis did not produce a provider summary")
         except Exception as error:
-            logger.warning("Executive Brief synthesis failed; using local extractive fallback (%s)", type(error).__name__)
+            logger.warning("Executive Brief synthesis failed; using local extractive fallback (%s: %s)",
+                           type(error).__name__, _safe_provider_failure_label(error))
             # Keep a single document-level heading and strip repeated chunk-level
             # fallback preambles so multi-section briefs never repeat boilerplate.
             section_notes = []
@@ -2888,10 +2924,21 @@ def _translate_text_batch(
             failure_class = "network timeout or connection error"
         else:
             failure_class = type(error).__name__
+        logger.warning(
+            "Translation batch failed (blocks=%d, lang=%s): %s",
+            len(blocks),
+            target_language,
+            failure_class,
+        )
         raise RuntimeError(f"Translation provider failed ({failure_class}).") from error
 
     translations = _parse_translation_batch(response, [block_id for block_id, _ in blocks])
     if not translations:
+        logger.warning(
+            "Translation batch returned invalid JSON structure (blocks=%d, lang=%s)",
+            len(blocks),
+            target_language,
+        )
         raise RuntimeError("Translation provider returned an invalid structured response.")
     return translations
 
@@ -3355,8 +3402,11 @@ def translate_pdf_layout(
                     "No text was translated; no translated PDF was produced."
                 )
             raise RuntimeError("No text was translated. The translation service did not produce a translated PDF; please retry later.")
+        _report_ai_progress(progress_callback, 92, "Finalizing translated PDF layout and saving pages…")
         rendered_pdf = output_path.with_name(f"{output_path.stem}_rendered.pdf")
         out_doc.save(str(rendered_pdf), garbage=4, deflate=True)
+
+    _report_ai_progress(progress_callback, 96, "Embedding searchable Unicode text layer…")
 
     # Use a TrueType Unicode cmap for text extraction/search/accessibility. The
     # visible translation above remains correctly shaped by MuPDF's HTML engine.

@@ -121,7 +121,11 @@ def test_id2_ai_timeout_30s_and_capabilities_non_sticky(monkeypatch):
     monkeypatch.setattr(ai_engine, "_current_bluesminds_api_key", lambda: "nvapi-unit-test-key")
     resp = client.get("/api/ai/capabilities")
     assert resp.status_code == 200
-    assert resp.json() == {"executive_brief_available": True, "reason": None}
+    cap = resp.json()
+    assert cap["executive_brief_available"] is True
+    assert cap["reason"] is None
+    assert cap.get("provider")
+    assert cap.get("model")
 
 
 def test_id512_strip_generic_ai_closer():
@@ -213,8 +217,8 @@ def test_v33_frontend_contracts_and_cache_versions():
     assert "translation-retry-btn" in app_js
     assert "service-status-live-detail" in app_js
     assert ".studio-canvas-area { padding-bottom: calc(196px" in styles
-    assert "const CACHE_NAME = 'paperplane-shell-v260';" in sw_js
+    assert "const CACHE_NAME = 'paperplane-shell-v261';" in sw_js
     assert "'/assets/pdf_runtime.js?v=32'" in sw_js
-    assert 'href="/assets/styles.css?v=106"' in index_html
+    assert 'href="/assets/styles.css?v=107"' in index_html
     assert 'src="/assets/pdf_runtime.js?v=32"' in index_html
-    assert 'src="/assets/app.js?v=257"' in index_html
+    assert 'src="/assets/app.js?v=258"' in index_html

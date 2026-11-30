@@ -299,6 +299,10 @@ function studioUnsavedSessionKey() {
   return `paperplane-studio-unsaved:${localWorkScope()}`;
 }
 
+function studioEditsSessionKey() {
+  return `paperplane-studio-edits:${localWorkScope()}`;
+}
+
 function localWorkSessionKey(key) {
   return `${key}:${localWorkScope()}`;
 }
@@ -321,7 +325,17 @@ window.getPaperplaneExpectedUserId = () => String(state.user?.user_id || '').tri
 function isQuotaStorageError(error) {
   const name = String(error?.name || '');
   const message = String(error?.message || '');
-  return name === 'QuotaExceededError' || name === 'InvalidStateError' || /quota|closing|closed/i.test(message);
+  return (
+    name === 'QuotaExceededError'
+    || name === 'InvalidStateError'
+    || name === 'AbortError'
+    || name === 'TransactionInactiveError'
+    || name === 'DataCloneError'
+    || name === 'SecurityError'
+    || name === 'NotAllowedError'
+    || name === 'UnknownError'
+    || /quota|closing|closed|backing store|serialized|internal error|storage/i.test(message)
+  );
 }
 
 async function writeLocalWorkOnce(scopedKey, normalizedValue) {
@@ -351,14 +365,16 @@ async function writeLocalWork(key, value) {
         bytes: buf,
         name: normalizedValue.name || normalizedValue.blob.name || 'document.pdf',
         type: normalizedValue.type || normalizedValue.blob.type || 'application/pdf',
-        lastModified: normalizedValue.lastModified || Date.now(),
+        lastModified: Number.isFinite(Number(normalizedValue.lastModified)) ? Number(normalizedValue.lastModified) : Date.now(),
       };
     } catch { /* fall back to original record */ }
   }
   try {
     return await writeLocalWorkOnce(scopedKey, normalizedValue);
   } catch (err) {
-    if (err?.name === 'InvalidStateError' || /closing|closed/i.test(String(err?.message || ''))) {
+    const errName = String(err?.name || '');
+    const errMsg = String(err?.message || '');
+    if (['InvalidStateError', 'AbortError', 'TransactionInactiveError', 'UnknownError'].includes(errName) || /closing|closed|inactive/i.test(errMsg)) {
       localWorkDbPromise = null;
       return writeLocalWorkOnce(scopedKey, normalizedValue);
     }
@@ -402,20 +418,51 @@ async function clearLocalWorkStore() {
 }
 
 function localPdfRecord(file) {
+  const lm = Number(file?.lastModified);
   return {
     blob: file,
     name: file.name || 'document.pdf',
     type: file.type || 'application/pdf',
-    lastModified: file.lastModified || Date.now()
+    lastModified: Number.isFinite(lm) ? lm : Date.now()
   };
 }
 
 function studioSourceIdentity(file) {
+  const lm = Number(file?.lastModified);
   return {
     name: String(file?.name || 'document.pdf'),
     size: Number(file?.size) || 0,
-    lastModified: Number(file?.lastModified) || 0,
+    lastModified: Number.isFinite(lm) ? lm : 0,
   };
+}
+
+function buildSerializedStudioEditsRecord() {
+  const editor = window.PaperplaneEditor;
+  const source = editor?.editorState?.sourceFile;
+  if (!source || !(source instanceof Blob)) return null;
+  const objects = editor.editorState.serialize().map(object => {
+    const clean = { ...object };
+    delete clean._imgEl;
+    return clean;
+  });
+  return {
+    version: 1,
+    source: studioSourceIdentity(source),
+    objects,
+    updatedAt: Date.now(),
+  };
+}
+
+function mirrorStudioEditsRecordToSession(record) {
+  try {
+    const key = studioEditsSessionKey();
+    if (!record) {
+      sessionStorage.removeItem(key);
+      return;
+    }
+    const serialized = JSON.stringify(record);
+    if (serialized.length <= 262144) sessionStorage.setItem(key, serialized);
+  } catch { /* sessionStorage may be disabled or full */ }
 }
 
 function studioEditRecordMatchesFile(record, file) {
@@ -428,32 +475,22 @@ function studioEditRecordMatchesFile(record, file) {
 
 let studioEditPersistTimer = null;
 let studioEditFlushInFlight = null;
-async function flushStudioEditsToLocal({ suppressWarning = false } = {}) {
+async function flushStudioEditsToLocal({ suppressWarning = false, record: providedRecord = null } = {}) {
   clearTimeout(studioEditPersistTimer);
   studioEditPersistTimer = null;
-  const editor = window.PaperplaneEditor;
-  const source = editor?.editorState?.sourceFile;
-  if (!source || !(source instanceof Blob)) return false;
-  const objects = editor.editorState.serialize().map(object => {
-    const clean = { ...object };
-    delete clean._imgEl;
-    return clean;
-  });
-  const writePromise = writeLocalWork('studio-edits', {
-    version: 1,
-    source: studioSourceIdentity(source),
-    objects,
-  });
+  const record = providedRecord || buildSerializedStudioEditsRecord();
+  if (!record) return false;
+  mirrorStudioEditsRecordToSession(record);
+  const writePromise = writeLocalWork('studio-edits', record);
   studioEditFlushInFlight = writePromise;
   try {
     await writePromise;
     return true;
   } catch (error) {
-    if (!suppressWarning && error?.name !== 'AbortError') {
+    if (!suppressWarning && !isQuotaStorageError(error)) {
       console.warn('Paperplane could not save Studio annotations locally:', error);
-      if (error?.name === 'QuotaExceededError') {
-        showToast('Browser storage quota is full for offline backups. Export the PDF before closing this tab.', 'warning', 7000);
-      }
+    } else if (error?.name === 'QuotaExceededError' && !suppressWarning) {
+      showToast('Browser storage quota is full for offline backups. Export the PDF before closing this tab.', 'warning', 7000);
     }
     return false;
   } finally {
@@ -463,21 +500,24 @@ async function flushStudioEditsToLocal({ suppressWarning = false } = {}) {
 
 window.persistPaperplaneStudioEdits = ({ immediate = false, suppressWarning = false } = {}) => {
   clearTimeout(studioEditPersistTimer);
+  const record = buildSerializedStudioEditsRecord();
+  if (record) mirrorStudioEditsRecordToSession(record);
   if (immediate) {
-    void flushStudioEditsToLocal({ suppressWarning });
-    return;
+    return flushStudioEditsToLocal({ suppressWarning, record });
   }
   studioEditPersistTimer = setTimeout(() => {
     void flushStudioEditsToLocal({ suppressWarning });
-  }, 180);
+  }, 120);
+  return Promise.resolve(false);
 };
 
 function fileFromLocalRecord(record) {
   const payload = record?.bytes || record?.blob;
   if (!payload) return null;
+  const lm = Number(record?.lastModified);
   return new File([payload], record.name || 'document.pdf', {
     type: record.type || 'application/pdf',
-    lastModified: record.lastModified || Date.now()
+    lastModified: Number.isFinite(lm) ? lm : 0
   });
 }
 
@@ -655,9 +695,16 @@ async function restoreStudioWorkspace() {
       const requestedPage = Math.max(1, Number(saved.position?.page) || 1);
       const loaded = await loadDocumentIntoStudio(file, { initialPage: requestedPage, persist: false, restoreEpoch });
       if (loaded) {
+        let sessionEdits = null;
+        try { sessionEdits = JSON.parse(sessionStorage.getItem(studioEditsSessionKey()) || 'null'); } catch { /* ignore */ }
+        const matchedIdb = studioEditRecordMatchesFile(saved.edits, file) ? saved.edits : null;
+        const matchedSession = studioEditRecordMatchesFile(sessionEdits, file) ? sessionEdits : null;
+        const preferredEdits = matchedIdb && matchedSession
+          ? (Number(matchedSession.updatedAt || 0) > Number(matchedIdb.updatedAt || 0) ? matchedSession : matchedIdb)
+          : (matchedIdb || matchedSession);
         let restoredEdits = 0;
-        if (studioEditRecordMatchesFile(saved.edits, file)) {
-          restoredEdits = window.PaperplaneEditor?.restoreSerialized(saved.edits.objects) || 0;
+        if (preferredEdits) {
+          restoredEdits = window.PaperplaneEditor?.restoreSerialized(preferredEdits.objects) || 0;
         }
         const editNotice = restoredEdits
           ? ` and ${restoredEdits} unsaved Studio edit${restoredEdits === 1 ? '' : 's'}; export to bake them into the PDF`
@@ -680,6 +727,7 @@ async function clearStudioWorkspace() {
   await clearLocalWorkStore();
   try { sessionStorage.removeItem(studioPositionSessionKey()); } catch { /* storage may be disabled */ }
   try { sessionStorage.removeItem(studioUnsavedSessionKey()); } catch { /* storage may be disabled */ }
+  try { sessionStorage.removeItem(studioEditsSessionKey()); } catch { /* storage may be disabled */ }
   try { sessionStorage.removeItem(localWorkSessionKey('paperplane-last-local-document')); } catch { /* storage may be disabled */ }
   state.files = [];
   state.aiConversation = [];
@@ -736,6 +784,7 @@ async function clearStudioPdf({ silent = false } = {}) {
   }
   try { sessionStorage.removeItem(studioPositionSessionKey()); } catch { /* storage may be disabled */ }
   try { sessionStorage.removeItem(studioUnsavedSessionKey()); } catch { /* storage may be disabled */ }
+  try { sessionStorage.removeItem(studioEditsSessionKey()); } catch { /* storage may be disabled */ }
   await unloadStudioPdf();
   clearLocalWorkMarkerIfEmpty();
   return true;
@@ -1331,26 +1380,34 @@ function withExpectedUserHeaders(url, existingHeaders = {}) {
 }
 
 const QUOTA_SYNC_STORAGE_KEY = 'paperplane_quota_sync';
+const quotaSyncChannel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(QUOTA_SYNC_STORAGE_KEY) : null;
 
 function broadcastQuotaOperationsToday(usageToday, { emitStorage = true } = {}) {
   const parsedOps = Number(usageToday);
   if (!Number.isFinite(parsedOps) || parsedOps < 0) return;
   if (isPaidTierData(state.user) || isPaidTierData(state.billing)) return;
+  state.dailyUsage = parsedOps;
   if (state.billing && typeof state.billing === 'object') {
     state.billing.usage_today = parsedOps;
     if (typeof updateBillingUI === 'function') updateBillingUI(state.billing);
   }
   window.dispatchEvent(new CustomEvent('paperplane:operations-today', { detail: { usageToday: parsedOps } }));
   if (emitStorage) {
+    const payload = {
+      usage_today: parsedOps,
+      scope: typeof localWorkScope === 'function' ? localWorkScope() : 'guest',
+      ts: Date.now(),
+    };
     try {
-      localStorage.setItem(QUOTA_SYNC_STORAGE_KEY, JSON.stringify({
-        usage_today: parsedOps,
-        scope: typeof localWorkScope === 'function' ? localWorkScope() : 'guest',
-        ts: Date.now(),
-      }));
+      localStorage.setItem(QUOTA_SYNC_STORAGE_KEY, JSON.stringify(payload));
     } catch { /* localStorage may be unavailable */ }
+    try {
+      quotaSyncChannel?.postMessage(payload);
+    } catch { /* BroadcastChannel may be unavailable */ }
   }
 }
+window.withExpectedUserHeaders = withExpectedUserHeaders;
+window.applyPaperplaneOperationsTodayHeader = count => broadcastQuotaOperationsToday(count);
 
 async function safeFetch(url, options = {}) {
   options.credentials = options.credentials || 'same-origin';
@@ -1939,6 +1996,13 @@ function switchWorkspaceView(view, extra = 'privacy', updateHistory = true, pres
   if (view === 'studio' && !state.studio.pdfDoc && !skipStudioRestore) {
     if (!document.body.classList.contains('auth-pending')) restoreStudioWorkspace();
     else showStudioLoading('Checking for saved PDF...');
+  } else if (view === 'studio' && state.studio.pdfDoc) {
+    if (window.PaperplaneSecurityForms) window.PaperplaneSecurityForms.currentFile = state.studio.srcFile;
+    if (window.PaperplaneOptimization) window.PaperplaneOptimization.currentFile = state.studio.srcFile;
+    requestAnimationFrame(() => {
+      window.PaperplaneEditor?.canvas?.syncSize?.();
+      window.PaperplaneEditor?.canvas?.redraw?.();
+    });
   }
   if (!document.body.classList.contains('auth-pending')) {
     if (view === 'ai' && !aiWorkspaceRestored) restoreAiWorkspace();
@@ -2185,7 +2249,7 @@ function resetJobWorkflow() {
   if (selectedTranslationLanguage && $('#target_language')) $('#target_language').value = selectedTranslationLanguage;
   updateButton();
   if ($('#progress-card')) $('#progress-card').hidden = true;
-  clearResultAndStudio();
+  clearResultPanel();
   clearLocalWorkMarkerIfEmpty();
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
@@ -2869,7 +2933,12 @@ function updateBillingUI(data) {
   document.querySelectorAll('.adsense-banner-container, #ad-banner-upgrade-link, [data-house-ad]').forEach(node => {
     node.hidden = isPaid;
   });
-  const usage = data ? (data.usage_today || 0) : 0;
+  const fallbackUsage = Number.isFinite(Number(state.billing?.usage_today))
+    ? Number(state.billing.usage_today)
+    : Number.isFinite(Number(state.dailyUsage))
+      ? Number(state.dailyUsage)
+      : 0;
+  const usage = data && Number.isFinite(Number(data.usage_today)) ? Number(data.usage_today) : fallbackUsage;
   const limit = data?.daily_limit ?? state.planLimits.free_operations_per_day;
   const freeFileMb = state.planLimits.free_max_file_size_mb;
   const proFileMb = state.planLimits.pro_max_file_size_mb;
@@ -3046,13 +3115,13 @@ const paperplaneNativeFetch = window.fetch.bind(window);
 window.fetch = async (...args) => {
   const response = await paperplaneNativeFetch(...args);
   const count = response.headers.get('X-Paperplane-Operations-Today');
-  if (count !== null) applyQuotaCount(count);
+  if (count !== null && count !== '') broadcastQuotaOperationsToday(count);
   return response;
 };
 
 async function refreshQuotaUsage() {
   try {
-    const response = await paperplaneNativeFetch('/api/auth/me', { credentials: 'same-origin' });
+    const response = await paperplaneNativeFetch('/api/auth/me', { credentials: 'same-origin', cache: 'no-store' });
     if (response.status === 401) {
       await checkAuthStatus();
       return;
@@ -3071,7 +3140,18 @@ async function refreshQuotaUsage() {
           const billingData = await billing.json();
           data = data ? { ...data, ...billingData } : billingData;
         }
-      } catch { /* retain current profile response */ }
+      } catch { /* fallback below */ }
+      if (!Number.isFinite(Number(data?.usage_today))) {
+        try {
+          const quotaResp = await paperplaneNativeFetch('/api/quota/check', {
+            credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(2500)
+          });
+          if (quotaResp.ok) {
+            const quotaData = await quotaResp.json();
+            data = data ? { ...data, ...quotaData } : quotaData;
+          }
+        } catch { /* retain current profile response */ }
+      }
     }
     await setAuthenticatedWorkspaceUser(data);
     updateBillingUI(data);
@@ -3246,6 +3326,16 @@ async function checkAuthStatus({ explicitAuthTransition = false, fromOtherTab = 
         const billingData = await billingResult.value.json();
         data = data ? { ...data, ...billingData } : billingData;
       } catch { hadError = true; }
+    } else if ((!data || !data.authenticated) && !Number.isFinite(Number(data?.usage_today))) {
+      try {
+        const quotaResp = await paperplaneNativeFetch('/api/quota/check', {
+          credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(2500)
+        });
+        if (quotaResp.ok) {
+          const quotaData = await quotaResp.json();
+          data = data ? { ...data, ...quotaData } : quotaData;
+        }
+      } catch { /* preserve last known count in updateBillingUI */ }
     }
     if (requestVersion !== authRequestVersion) return;
     await setAuthenticatedWorkspaceUser(data, { explicitAuthTransition, fromOtherTab });
@@ -3758,6 +3848,18 @@ async function loadDocumentIntoStudio(file, { initialPage = 1, persist = true, r
   const container = $('#studio-thumbnails-container');
   if (container) container.innerHTML = '<div style="color: #94a3b8; font-size: 12px; text-align: center; padding: 20px;"><div class="studio-spinner" style="margin: 0 auto 10px; width: 20px; height: 20px; border-width: 2px;"></div>Rendering previews…</div>';
 
+  // Immediately clear prior rendered document visuals and queues so stale pages can never masquerade as a new load (ID 517).
+  if (state.studio.pageObserver) state.studio.pageObserver.disconnect();
+  state.studio.pageRenderTasks.forEach(task => { try { task.cancel(); } catch { /* task may already be complete */ } });
+  state.studio.pageRenderTasks.clear();
+  state.studio.pageRenderQueues.clear();
+  state.studio.renderedPages.clear();
+  state.studio.totalCount = 0;
+  $('#studio-page-stack')?.replaceChildren();
+  if ($('#studio-page-count')) $('#studio-page-count').textContent = '0';
+  if ($('#page-total-indicator')) $('#page-total-indicator').textContent = '0';
+  if (window.PaperplaneSecurityForms) window.PaperplaneSecurityForms.activeFormFields = [];
+
   try {
     await window.PaperplanePdfRuntime.ensurePdfJs();
     try {
@@ -3865,6 +3967,7 @@ async function loadDocumentIntoStudio(file, { initialPage = 1, persist = true, r
     }
     updateStudioAiHandoffButton();
     if (persist) {
+      mirrorStudioEditsRecordToSession(null);
       try { sessionStorage.setItem(studioUnsavedSessionKey(), '1'); } catch { /* storage may be disabled */ }
       try {
         await Promise.all([
@@ -3885,7 +3988,7 @@ async function loadDocumentIntoStudio(file, { initialPage = 1, persist = true, r
       } catch (error) {
         try { sessionStorage.removeItem(studioUnsavedSessionKey()); } catch { /* ignore */ }
         console.warn('Paperplane could not save the Studio PDF locally:', error);
-        if (error?.name !== 'QuotaExceededError') {
+        if (!isQuotaStorageError(error)) {
           showToast('This browser could not save the PDF locally. Export your document before closing this tab.', 'warning', 7000);
         }
       }
@@ -4657,7 +4760,14 @@ if (studioUploadBtn && studioFileInput) {
     try {
       if (!await confirmReplacingStudioDocument()) return;
       const loaded = await loadDocumentIntoStudio(file);
-      if (loaded) showToast(`Loaded ${file.name} into Studio!`);
+      const renderedOk = Boolean(
+        loaded
+        && state.studio.pdfDoc
+        && state.studio.srcFile?.name === file.name
+        && Number($('#studio-page-count')?.textContent) === state.studio.totalCount
+        && state.studio.totalCount > 0
+      );
+      if (renderedOk) showToast(`Loaded ${file.name} into Studio!`);
       else showToast('Could not load this PDF in Studio. Check that the file is a valid, readable PDF.', 'error', 5500);
     } finally {
       e.target.value = '';
@@ -6309,15 +6419,51 @@ function checkAccessRequirement(operation, files = []) {
   return true;
 }
 
+function willOperationRunLocally(operation = state.operation) {
+  if (!operation || state.serverFallbackForCurrentRun) return false;
+  if (CLIENT_SIDE_IMAGE_OPERATIONS.has(operation)) return true;
+  if (!CLIENT_SIDE_SUPPORTED_OPERATIONS.has(operation)) return false;
+  if (operation === 'pdf_to_word') {
+    let localWordOptIn = false;
+    try { localWordOptIn = sessionStorage.getItem(LOCAL_WORD_OPTIN_KEY) === '1'; } catch { /* ignore */ }
+    return Boolean(localWordOptIn && state.clientSideMode);
+  }
+  return Boolean(preferLocalProcessing && state.clientSideMode);
+}
+
+function getExhaustedQuotaMessage() {
+  const limit = Number(state.billing?.daily_limit ?? state.dailyLimit ?? state.planLimits.free_operations_per_day ?? 10);
+  if (state.user?.authenticated) {
+    return `Daily limit reached (${limit}/${limit} operations on Free Tier). Paid plans have no daily operation cap; upload and batch limits still apply.`;
+  }
+  return `Daily guest limit reached (${limit}/${limit} operations). Create a free account or choose a paid plan with no daily operation cap; upload and batch limits still apply.`;
+}
+
+function showQuotaExhaustedGate(message) {
+  const msg = message || getExhaustedQuotaMessage();
+  openUpgradeModal(msg);
+  showResult(msg, true);
+  showToast(msg, 'warning', 4500);
+}
+
+function isKnownQuotaExhaustedForServerTool(operation = state.operation) {
+  if (!operation || willOperationRunLocally(operation)) return false;
+  if (isPaidTierData(state.user) || isPaidTierData(state.billing)) return false;
+  const limit = Number(state.billing?.daily_limit ?? state.dailyLimit ?? state.planLimits.free_operations_per_day);
+  const usage = Number(state.billing?.usage_today ?? state.dailyUsage);
+  return Number.isFinite(usage) && Number.isFinite(limit) && limit >= 0 && usage >= limit;
+}
+
 async function checkServerQuotaForUpload(operation) {
-  if (!operation || state.clientSideMode) return true;
+  if (!operation || willOperationRunLocally(operation)) return true;
   if (isPaidTierData(state.user) || isPaidTierData(state.billing)) return true;
   const quota = await checkDailyQuotaBeforeUpload();
   if (quota && quota.allowed === false) {
-    const msg = quota.message || 'Daily operation limit reached on Free Tier.';
-    openUpgradeModal(msg);
-    showResult(msg, true);
-    showToast(msg, 'warning', 4500);
+    showQuotaExhaustedGate(quota.message);
+    return false;
+  }
+  if (isKnownQuotaExhaustedForServerTool(operation)) {
+    showQuotaExhaustedGate();
     return false;
   }
   return true;
@@ -6341,18 +6487,27 @@ async function waitForInitialAuth() {
   return true;
 }
 
-$('#browse').onclick = async event => {
-  event.stopPropagation();
-  // Open the native picker immediately. Waiting for a slow first-auth request
-  // before invoking file selection leaves the browser in a fragile delayed
-  // picker state; authorization is rechecked when the selected files arrive.
+function guardPrePickerToolAccess() {
   if (HEAVY_TOOLS.has(state.operation) && !state.user) {
     if (!document.body.classList.contains('auth-pending')) {
       showToast('This advanced AI / conversion tool requires a free account. Please sign in or register.', 'info');
       openAuthModal('', 'login');
-      return;
+      return false;
     }
   }
+  if (isKnownQuotaExhaustedForServerTool(state.operation)) {
+    showQuotaExhaustedGate();
+    return false;
+  }
+  return true;
+}
+
+$('#browse').onclick = async event => {
+  event.stopPropagation();
+  // Open the native picker immediately when permitted. Checking cached exhausted
+  // quota synchronously preserves transient user activation for the file picker,
+  // while authoritative quota & auth checks run again as soon as files arrive.
+  if (!guardPrePickerToolAccess()) return;
   $('#file-input').click();
 };
 
@@ -6360,13 +6515,7 @@ const dropzoneEl = $('#dropzone');
 if (dropzoneEl) {
   dropzoneEl.onclick = async (e) => {
     if (e.target.closest('#browse') || e.target.closest('#cloud-drop-btn') || e.target.closest('#scan-camera-btn') || e.target.closest('.cloud-import-btn')) return;
-    if (HEAVY_TOOLS.has(state.operation) && !state.user) {
-      if (!document.body.classList.contains('auth-pending')) {
-        showToast('This advanced AI / conversion tool requires a free account. Please sign in or register.', 'info');
-        openAuthModal('', 'login');
-        return;
-      }
-    }
+    if (!guardPrePickerToolAccess()) return;
     $('#file-input').click();
   };
 }
@@ -6420,11 +6569,13 @@ window.addEventListener('beforeinstallprompt', event => {
   event.preventDefault();
   deferredInstallPrompt = event;
   if (installAppButton) installAppButton.hidden = false;
+  window.syncPaperplaneTopbarHeight?.();
 });
 window.addEventListener('appinstalled', () => {
   deferredInstallPrompt = null;
   if (installAppButton) installAppButton.hidden = true;
   if (installAppStatus) installAppStatus.textContent = 'Paperplane was installed.';
+  window.syncPaperplaneTopbarHeight?.();
 });
 installAppButton?.addEventListener('click', async () => {
   const promptEvent = deferredInstallPrompt;
@@ -6869,6 +7020,7 @@ $('#job-form').onsubmit = async e => {
       await checkAuthStatus();
     } catch (error) {
       if (!isCurrentWorkflow()) return;
+      void syncCrossTabQuota({ force: true });
       const message = controller.signal.aborted
         ? deskAiRequestTimedOut
           ? 'The AI provider did not return a result before the time limit. No output was created; retry later.'
@@ -6970,7 +7122,7 @@ $('#job-form').onsubmit = async e => {
   }
 };
 
-async function waitForJob(url, signal, onProgress = null) {
+async function waitForJob(url, signal, onProgress = null, { notFoundMessage = null } = {}) {
   let transientFailures = 0;
   while (!signal?.aborted) {
     let job;
@@ -6979,7 +7131,10 @@ async function waitForJob(url, signal, onProgress = null) {
       transientFailures = 0;
     } catch (error) {
       if (Number(error?.status) === 404) {
-        const expiredErr = new Error('This job expired or was cleared during a server restart. Your file is still loaded — click Retry to run it again.');
+        const expiredErr = new Error(
+          notFoundMessage
+          || 'This job expired or was cleared during a server restart. Your file is still loaded — click Retry to run it again.'
+        );
         expiredErr.status = 404;
         expiredErr.retryable = true;
         throw expiredErr;
@@ -7040,7 +7195,9 @@ async function submitAsyncAiJob(operation, rawFile, options, signal, onProgress 
     }),
   );
   onProgress?.({ status: 'queued', progress: 15, progress_message: 'Queued for AI processing…' });
-  const job = await waitForJob(submitted.status_url, signal, onProgress);
+  const job = await waitForJob(submitted.status_url, signal, onProgress, {
+    notFoundMessage: operation === 'translate' ? 'Translation failed — please retry' : null,
+  });
   if (!job.download_url && submitted.download_url) job.download_url = submitted.download_url;
   return job;
 }
@@ -7313,12 +7470,11 @@ function showDownloadResult(job, downloadUrl, { silent = false, blob = null } = 
 
   result.hidden = false;
   // Keep the primary download action in view after processing on both mobile
-  // and desktop. On desktop the result card can otherwise begin at the very
-  // bottom edge of the viewport, leaving the download action below the fold.
+  // and desktop; scroll-margin-bottom clears fixed mobile bars cleanly.
   const mobileResultViewport = window.matchMedia('(max-width: 900px)').matches;
   requestAnimationFrame(() => result.scrollIntoView({ block: mobileResultViewport ? 'end' : 'center', behavior: 'smooth' }));
   if (!silent) {
-    checkAuthStatus();
+    if (!job?.local_processing) checkAuthStatus();
     showToast('Processing complete! Document ready for download.');
   }
 }
@@ -7513,11 +7669,13 @@ function renderTranslationResult(blob, name, targetLanguage, translatedPercent, 
   releaseTranslationResultObjectUrl();
   const url = URL.createObjectURL(blob);
   currentTranslationResultObjectUrl = url;
-  const isPartial = mode === 'partial';
+  const coverageOk = (translatedPercent === null || Number(translatedPercent) >= 95)
+    && (blockPercent === null || Number(blockPercent) >= 95);
+  const isPartial = mode === 'partial' || !coverageOk;
   const warningCountValue = Math.max(0, Number.parseInt(String(warningCount), 10) || 0);
   const warningLabel = warningCountValue === 1 ? 'warning' : 'warnings';
   const warningCountSummary = formatTranslationWarningCount(warningCountValue);
-  const resultTitle = isPartial ? 'Partial translation ready' : 'Translation complete';
+  const resultTitle = isPartial ? 'Partial translation ready' : 'Translation ready';
   const coverageSummary = translatedPercent === null ? 'some source text was preserved' : `${translatedPercent}% character coverage, ${blockPercent ?? 'unknown'}% text block coverage`;
   const resultSummary = `${targetLanguage} · ${coverageSummary} · ${warningCountSummary}`;
   const resultMessage = isPartial
@@ -7773,7 +7931,12 @@ async function runDeskAiWorkflow(options, signal, isCurrent = () => true) {
     });
     if (!isCurrent()) return;
     showSummaryDeskResult(data.summary, data.citations, data.summary_mode);
-    showToast('Executive briefing rendered on-screen.', 'success');
+    const summaryMode = getSummaryModeLabel(data.summary, data.summary_mode);
+    if (summaryMode.label === 'Offline Analysis') {
+      showToast('Showing offline extractive highlights because live AI synthesis did not finish in time.', 'warning', 6000);
+    } else {
+      showToast('Executive briefing rendered on-screen.', 'success');
+    }
     return;
   }
   if (operation === 'ai_extract') {
@@ -9222,10 +9385,15 @@ function samePdfFile(first, second) {
 }
 
 function persistAiPdfLocally(file, warningMessage = 'This browser could not save the PDF locally. Download any results you want to keep.') {
-  return writeLocalWork('ai-pdf', localPdfRecord(file)).catch(error => {
+  if (!file || !('indexedDB' in window)) return Promise.resolve(false);
+  return writeLocalWork('ai-pdf', localPdfRecord(file)).catch(async error => {
     if (isQuotaStorageError(error)) {
       console.info('Skipped oversized/closed AI PDF local cache:', error?.name || error?.message);
       return false;
+    }
+    const existing = await readLocalWork('ai-pdf').catch(() => null);
+    if (existing && existing.name === file.name) {
+      return true;
     }
     console.warn('Paperplane could not save the AI PDF locally:', error);
     showToast(warningMessage, 'warning', 7000);
@@ -9263,8 +9431,10 @@ async function openAiDocumentInStudio() {
     return;
   }
 
-  const isSameDocument = samePdfFile(file, state.studio.srcFile);
-  const targetPage = Math.max(1, Number(state.aiContextPage) || 1);
+  const studioHasDoc = Boolean(state.studio.pdfDoc && state.studio.srcFile);
+  const isSameDocument = samePdfFile(file, state.studio.srcFile)
+    || (studioHasDoc && state.studio.srcFile?.name === file.name && (state.studio.srcFile?.size !== file.size || state.studio.totalCount > 0));
+  let targetPage = Math.max(1, Number(state.aiContextPage) || 1);
 
   if (!isSameDocument) {
     if (!await confirmReplacingStudioDocument()) return;
@@ -9273,6 +9443,7 @@ async function openAiDocumentInStudio() {
   }
 
   switchWorkspaceView('studio');
+  targetPage = Math.min(targetPage, Math.max(1, Number(state.studio.totalCount) || targetPage));
   await jumpToStudioPage(targetPage);
 }
 
@@ -9665,6 +9836,8 @@ $('#chat-form').onsubmit = async e => {
     if (!streamFailed && stageNode.textContent === 'Complete') {
       addAiConversationTurn(question, answerText, responseCitations);
       await refreshQuotaUsage();
+    } else if (streamFailed) {
+      void syncCrossTabQuota({ force: true });
     }
     msgs.scrollTop = msgs.scrollHeight;
   }
@@ -9724,9 +9897,14 @@ async function generateExecutiveBrief() {
     summaryBox.innerHTML = `${offlineBanner}${renderMarkdown(currentSummaryText)}${summaryCitationHtml(res.citations)}`;
     if (actionsBar) actionsBar.hidden = false;
     await checkAuthStatus();
-    showToast('Executive brief generated successfully!', 'success');
+    if (summaryMode.label === 'Offline Analysis') {
+      showToast('Showing offline extractive highlights because live AI synthesis did not finish in time. Click Generate Executive Brief to retry.', 'warning', 6000);
+    } else {
+      showToast('Executive brief generated successfully!', 'success');
+    }
   } catch (err) {
     if (controller.signal.aborted && state.files[0] !== requestFile) return;
+    void syncCrossTabQuota({ force: true });
     const errMsg = controller.signal.aborted
       ? summaryRequestTimedOut
         ? 'The AI provider timed out. No executive brief was created; retry later.'
@@ -10286,6 +10464,7 @@ if ($('#command-modal')) {
 
 let authMode = 'login';
 function openAuthModal(msgOrMode = '', requestedMode = null) {
+  pendingAuth = null;
   let msg = '';
   if (msgOrMode === 'login' || msgOrMode === 'register') {
     authMode = msgOrMode;
@@ -10805,6 +10984,7 @@ if (signoutBtn) {
     if (!clearedStudio) await unloadStudioPdf();
     clearAuthShellEmail();
     state.billing = null;
+    state.dailyUsage = 0;
     try { localStorage.removeItem('paperplane_token'); } catch { /* Storage may be disabled. */ }
     $('#settings-change-password-form')?.reset();
     if ($('#settings-password-msg')) $('#settings-password-msg').hidden = true;
@@ -10917,6 +11097,8 @@ if (authOtpForm) {
 
       if (res.status === 'success' || res.user_id) {
         if (otpTimerInterval) clearInterval(otpTimerInterval);
+        pendingAuth = null;
+        if ($('#auth-otp-code')) $('#auth-otp-code').value = '';
         $('#auth-modal').hidden = true;
         await checkAuthStatus({ explicitAuthTransition: true });
         broadcastAuthChange();
@@ -11659,7 +11841,8 @@ async function init() {
       if (restoreAttempted && parsedPreviousDoc && (!parsedPreviousDoc.area || parsedPreviousDoc.area === state.activeView)) {
         try { sessionStorage.removeItem(localWorkSessionKey('paperplane-last-local-document')); } catch { /* Storage may be disabled. */ }
       }
-      if (restoreAttempted && parsedPreviousDoc && previousView === state.activeView && parsedPreviousDoc.area === state.activeView && !restoredWork) {
+      const hasAiBanner = Boolean(state.activeView === 'ai' && $('#ai-restored-banner') && !$('#ai-restored-banner').hidden);
+      if (restoreAttempted && parsedPreviousDoc && previousView === state.activeView && parsedPreviousDoc.area === state.activeView && !restoredWork && !hasAiBanner) {
         const safeName = String(parsedPreviousDoc.name || 'document.pdf').replace(/[<>]/g, '').slice(0, 120);
         showToast(`${safeName} was temporary and could not be restored. Select it again to continue.`, 'info', 7000);
       }
@@ -12284,11 +12467,19 @@ window.formatStudioErrorMessage = function formatStudioErrorMessage(payload, fal
       document.documentElement.style.setProperty('--topbar-height', `${height}px`);
     }
   };
-  if (typeof ResizeObserver === 'function') {
-    const topbar = document.querySelector('.topbar');
-    if (topbar) {
-      new ResizeObserver(update).observe(topbar);
-    }
+  window.syncPaperplaneTopbarHeight = update;
+  const topbar = document.querySelector('.topbar');
+  if (typeof ResizeObserver === 'function' && topbar) {
+    new ResizeObserver(update).observe(topbar);
+  }
+  if (typeof MutationObserver === 'function' && topbar) {
+    new MutationObserver(() => requestAnimationFrame(update)).observe(topbar, {
+      attributes: true,
+      attributeFilter: ['hidden', 'class'],
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
   }
   window.addEventListener('resize', update, { passive: true });
   update();
@@ -12332,15 +12523,24 @@ async function syncCrossTabQuota({ force = false } = {}) {
   } catch { /* non-fatal cross-tab refresh */ }
 }
 
+function applyCrossTabQuotaPayload(payload) {
+  const scopeNow = typeof localWorkScope === 'function' ? localWorkScope() : 'guest';
+  if (payload?.scope && payload.scope !== scopeNow) return;
+  if (Number.isFinite(Number(payload?.usage_today))) {
+    broadcastQuotaOperationsToday(payload.usage_today, { emitStorage: false });
+  }
+}
+
+if (quotaSyncChannel) {
+  quotaSyncChannel.onmessage = (event) => {
+    if (event?.data) applyCrossTabQuotaPayload(event.data);
+  };
+}
+
 window.addEventListener('storage', (event) => {
   if (event.key !== QUOTA_SYNC_STORAGE_KEY || !event.newValue) return;
   try {
-    const payload = JSON.parse(event.newValue);
-    const scopeNow = typeof localWorkScope === 'function' ? localWorkScope() : 'guest';
-    if (payload?.scope && payload.scope !== scopeNow) return;
-    if (Number.isFinite(Number(payload?.usage_today))) {
-      broadcastQuotaOperationsToday(payload.usage_today, { emitStorage: false });
-    }
+    applyCrossTabQuotaPayload(JSON.parse(event.newValue));
   } catch { /* ignore malformed storage payload */ }
 });
 

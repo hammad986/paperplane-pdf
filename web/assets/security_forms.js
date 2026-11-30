@@ -73,13 +73,19 @@
       ? window.setTimeout(() => controller.abort(new DOMException(`${action} timed out`, 'TimeoutError')), timeoutMs)
       : null;
     try {
-      return await fetch(url, {
+      const doFetch = () => fetch(url, {
         method: 'POST',
         credentials: 'same-origin',
         headers,
         body: formData,
         signal: controller?.signal,
       });
+      let response = await doFetch();
+      if ([502, 503, 504].includes(Number(response.status)) && !controller?.signal?.aborted) {
+        await new Promise(resolve => window.setTimeout(resolve, 450));
+        response = await doFetch();
+      }
+      return response;
     } catch (err) {
       if (err?.name === 'AbortError' || err?.name === 'TimeoutError') {
         throw new Error(`${action} timed out after ${Math.round(timeoutMs / 1000)}s. Please try again.`, { cause: err });
@@ -352,23 +358,72 @@
       }
     }
 
-    async _reloadStudioPdf(file) {
+    _snapshotUnsavedEdits() {
+      const editor = window.PaperplaneEditor;
+      if (!editor?.editorState || typeof editor.editorState.serialize !== 'function') return [];
+      try {
+        return editor.editorState.serialize().map(item => {
+          const copy = { ...item };
+          delete copy._imgEl;
+          return copy;
+        });
+      } catch {
+        return [];
+      }
+    }
+
+    _restoreUnsavedEdits(snapshot) {
+      if (!Array.isArray(snapshot) || !snapshot.length) return 0;
+      const editor = window.PaperplaneEditor;
+      if (!editor?.restoreSerialized) return 0;
+      const count = editor.restoreSerialized(snapshot) || 0;
+      window.persistPaperplaneStudioEdits?.({ immediate: true });
+      return count;
+    }
+
+    async _reloadStudioPdf(file, { preserveAnnotations = true, initialPage = null } = {}) {
+      const unsavedSnapshot = preserveAnnotations ? this._snapshotUnsavedEdits() : [];
+      const targetPage = Math.max(1, Number(initialPage || window.state?.studio?.currentPage) || 1);
       if (window.loadDocumentIntoStudio) {
-        await window.loadDocumentIntoStudio(file, {
+        const loaded = await window.loadDocumentIntoStudio(file, {
+          initialPage: targetPage,
           pdfPassword: window.getPaperplaneStudioPassword?.() || undefined,
         });
+        if (!loaded) throw new Error('Updated PDF could not be rendered in Studio.');
       }
+      this.currentFile = file;
+      const preservedCount = preserveAnnotations ? this._restoreUnsavedEdits(unsavedSnapshot) : 0;
+      return preservedCount;
     }
 
     async applyFormFlatten() {
       const target = this._getActiveFile();
-      if (!target) return;
+      if (!target) {
+        window.showToast?.('Please open a PDF document in Studio first.', 'warning');
+        return;
+      }
+      if (this.isProcessing) return;
       const flattenBtn = document.getElementById('btn-apply-form-flatten');
       const prevText = flattenBtn?.textContent || 'Flatten Forms (Bake)';
+      this.isProcessing = true;
       if (flattenBtn) {
         flattenBtn.disabled = true;
         flattenBtn.textContent = 'Flattening…';
       }
+
+      let modalFeedback = document.getElementById('forms-flatten-feedback');
+      if (!modalFeedback) {
+        const pane = document.getElementById('forms-pane-inspect');
+        if (pane) {
+          modalFeedback = document.createElement('div');
+          modalFeedback.id = 'forms-flatten-feedback';
+          modalFeedback.setAttribute('role', 'status');
+          modalFeedback.style.cssText = 'margin: 0 0 10px 0; padding: 8px 10px; border-radius: 6px; font-size: 12px;';
+          modalFeedback.hidden = true;
+          pane.insertBefore(modalFeedback, document.getElementById('forms-fields-list'));
+        }
+      }
+      if (modalFeedback) { modalFeedback.hidden = true; modalFeedback.replaceChildren(); }
 
       try {
         window.showToast?.('Flattening form fields...', 'info');
@@ -394,12 +449,31 @@
         const blob = await resp.blob();
         const flatName = target.name.replace(/\.pdf$/i, '_flattened.pdf');
         const newFile = new File([blob], target.name, { type: 'application/pdf' });
-        await this._reloadStudioPdf(newFile);
+        await this._reloadStudioPdf(newFile, { preserveAnnotations: true });
         this.currentFile = newFile;
         await this.refreshFormsAnalysis();
+        const countBadge = document.getElementById('forms-field-count-badge');
+        if (countBadge && this.activeFormFields.length === 0) {
+          countBadge.textContent = '0 fields detected';
+          countBadge.className = 'badge badge-unavail';
+        }
+        const dlUrl = URL.createObjectURL(blob);
+        if (modalFeedback) {
+          modalFeedback.style.background = 'rgba(16, 185, 129, 0.14)';
+          modalFeedback.style.border = '1px solid rgba(16, 185, 129, 0.35)';
+          modalFeedback.style.color = '#d1fae5';
+          const msg = document.createElement('span');
+          msg.textContent = `Document flattened (${formatBytes(blob.size)}) — 0 interactive form fields remaining. `;
+          const dlLink = document.createElement('a');
+          dlLink.href = dlUrl;
+          dlLink.download = flatName;
+          dlLink.textContent = 'Download flattened PDF';
+          dlLink.style.cssText = 'color: #34d399; font-weight: 700; text-decoration: underline;';
+          modalFeedback.replaceChildren(msg, dlLink);
+          modalFeedback.hidden = false;
+        }
         const feedback = document.getElementById('studio-download-feedback');
         if (feedback) {
-          const dlUrl = URL.createObjectURL(blob);
           feedback.replaceChildren();
           const msgSpan = document.createElement('span');
           msgSpan.textContent = `Flattened PDF (${formatBytes(blob.size)}) is open in Studio. `;
@@ -412,8 +486,16 @@
         }
         window.showToast?.('Document flattened! Form fields are now immutable vector content.', 'success');
       } catch (err) {
+        if (modalFeedback) {
+          modalFeedback.style.background = 'rgba(239, 68, 68, 0.14)';
+          modalFeedback.style.border = '1px solid rgba(239, 68, 68, 0.35)';
+          modalFeedback.style.color = '#fecaca';
+          modalFeedback.textContent = `Flatten failed: ${err.message}`;
+          modalFeedback.hidden = false;
+        }
         window.showToast?.(`Error: ${err.message}`, 'error');
       } finally {
+        this.isProcessing = false;
         if (flattenBtn) {
           flattenBtn.disabled = false;
           flattenBtn.textContent = prevText;
@@ -652,7 +734,7 @@
         const signedName = target.name.replace(/\.pdf$/i, '_digitally_signed.pdf');
         const newFile = new File([blob], signedName, { type: 'application/pdf' });
 
-        if (window.loadDocumentIntoStudio) await window.loadDocumentIntoStudio(newFile);
+        await this._reloadStudioPdf(newFile, { preserveAnnotations: true });
         this.currentFile = newFile;
 
         this._switchSignTab('verify');
@@ -930,7 +1012,7 @@
         const blob = await resp.blob();
         const unlName = target.name.replace(/\.pdf$/i, '_unlocked.pdf');
         const newFile = new File([blob], unlName, { type: 'application/pdf' });
-        if (window.loadDocumentIntoStudio) await window.loadDocumentIntoStudio(newFile);
+        await this._reloadStudioPdf(newFile, { preserveAnnotations: true });
         this.currentFile = newFile;
         this.protectedHandoffFile = null;
         document.getElementById('security-modal').hidden = true;
@@ -1132,11 +1214,7 @@
         const blob = await resp.blob();
         const redName = target.name.replace(/\.pdf$/i, '_redacted.pdf');
         const newFile = new File([blob], target.name, { type: 'application/pdf' });
-        if (window.loadDocumentIntoStudio) {
-          await window.loadDocumentIntoStudio(newFile, {
-            pdfPassword: window.getPaperplaneStudioPassword?.() || undefined,
-          });
-        }
+        await this._reloadStudioPdf(newFile, { preserveAnnotations: true });
         this.currentFile = newFile;
         const feedback = document.getElementById('studio-download-feedback');
         if (feedback) {

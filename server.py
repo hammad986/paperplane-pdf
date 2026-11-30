@@ -221,6 +221,11 @@ ADMIN_OWNER_EMAILS = frozenset({
     PRIMARY_ADMIN_EMAIL,
     "mdhammad29006@gmail.com",
 })
+logger.info(
+    "Admin auth config loaded from env (owner_emails=%d, alert_email_configured=%s)",
+    len(ADMIN_OWNER_EMAILS),
+    bool(ADMIN_ALERT_EMAIL),
+)
 
 
 def _require_admin(
@@ -574,7 +579,7 @@ async def attach_session_isolation_headers_and_cookies(request: Request, call_ne
     response = await call_next(request)
     path = request.url.path
     if (
-        path in {"/api/auth/me", "/api/billing/status", "/api/billing/orders", "/api/support/tickets"}
+        path in {"/api/auth/me", "/api/billing/status", "/api/billing/orders", "/api/quota/check", "/api/support/tickets"}
         or path.startswith("/api/billing/verify-order/")
     ):
         response.headers["Cache-Control"] = "private, no-store"
@@ -5616,28 +5621,38 @@ def _studio_download_headers(upload_or_name: UploadFile | str | None, suffix: st
 
 @app.get("/api/ai/capabilities", tags=["AI Intelligence"])
 def ai_capabilities(probe: bool = False):
-    """Expose only whether executive summarization can run honestly without leaking configuration details."""
+    """Expose AI readiness plus non-secret active provider/model labels without leaking credentials."""
+    runtime_cfg = ai_engine._runtime_ai_config()
+    active_provider = str(runtime_cfg.get("provider") or "").strip() or None
+    active_model = str(runtime_cfg.get("model") or "").strip() or None
+    fallback_cfg = runtime_cfg.get("fallback") if isinstance(runtime_cfg.get("fallback"), dict) else {}
+    fallback_provider = str(fallback_cfg.get("provider") or "").strip() or None
+    fallback_model = str(fallback_cfg.get("model") or "").strip() or None
+
     if ai_engine.AI_KILL_SWITCH:
         return {
             "executive_brief_available": False,
             "reason": "ai_service_disabled",
         }
-    available = bool(ai_engine._current_bluesminds_api_key())
+    available = bool(ai_engine._current_bluesminds_api_key()) or bool(runtime_cfg.get("api_key"))
     if not available:
         return {
             "executive_brief_available": False,
             "reason": "ai_service_not_configured",
         }
-    runtime_cfg = ai_engine._runtime_ai_config()
     if runtime_cfg.get("configuration_error"):
         return {
             "executive_brief_available": False,
             "reason": "ai_service_misconfigured",
+            "provider": active_provider,
+            "model": active_model,
         }
-    if ai_engine.is_non_general_chat_model(runtime_cfg.get("model")):
+    if ai_engine.is_non_general_chat_model(active_model):
         return {
             "executive_brief_available": False,
             "reason": "ai_service_unsuitable_target",
+            "provider": active_provider,
+            "model": active_model,
         }
     if probe:
         health = ai_engine.test_bluesminds_connectivity()
@@ -5645,11 +5660,19 @@ def ai_capabilities(probe: bool = False):
             return {
                 "executive_brief_available": False,
                 "reason": "ai_upstream_unreachable",
+                "provider": active_provider,
+                "model": active_model,
             }
-    return {
+    payload = {
         "executive_brief_available": True,
         "reason": None,
+        "provider": active_provider,
+        "model": active_model,
     }
+    if fallback_provider and fallback_model:
+        payload["fallback_provider"] = fallback_provider
+        payload["fallback_model"] = fallback_model
+    return payload
 
 
 @app.get("/api/ai/test-connection", tags=["AI Intelligence"])
@@ -6383,13 +6406,14 @@ async def studio_documents_merge(
         if not final_sources:
             final_sources = path_list
 
-        out_path = temp_dir / "merged.pdf"
+        out_name = _studio_output_name(files[0] if files else "document.pdf", "merged")
+        out_path = temp_dir / out_name
         converters.merge_pdf_documents(final_sources, out_path)
 
         return StreamingResponse(
             io.BytesIO(out_path.read_bytes()),
             media_type="application/pdf",
-            headers={"Content-Disposition": 'attachment; filename="merged.pdf"'}
+            headers=_studio_download_headers(files[0] if files else "document.pdf", "merged")
         )
     except HTTPException:
         raise
@@ -7485,7 +7509,10 @@ async def studio_security_inspect(
         return report
     except HTTPException:
         raise
+    except (fitz.FileDataError, fitz.EmptyFileError, ValueError) as err:
+        raise HTTPException(422, f"Security inspection could not read this PDF: {err}") from err
     except Exception as err:
+        logger.warning("Studio security inspect failed (%s): %s", type(err).__name__, err)
         raise HTTPException(500, f"Security inspection failed: {err}") from err
     finally:
         _cleanup_upload_path(temp_dir, is_directory=True)
@@ -9221,6 +9248,7 @@ LEGACY_SLUG_REDIRECTS = {
     "merge-photos": "merge-photos-online",
     "page-organizer": "organize-pdf",
     "add-text": "edit-pdf",
+    "add-text-stamps": "edit-pdf",
     "exam-resizer": "ssc-photo-resizer",
 }
 
@@ -11104,9 +11132,22 @@ async def custom_404_handler(request: Request, exc: HTTPException):
     is_api_or_static = request.url.path.startswith(("/api/", "/assets/", "/static/", "/spec/"))
     wants_json = "application/json" in accept and "text/html" not in accept
     if not is_api_or_static and not wants_json and request.method in {"GET", "HEAD"}:
+        signed_in_user = None
+        try:
+            uid = _resolve_optional_user_id(request)
+            if uid:
+                signed_in_user = get_user(uid)
+        except Exception:
+            signed_in_user = None
+        if signed_in_user and signed_in_user.get("email"):
+            safe_email = html_escape(str(signed_in_user["email"]), quote=True)
+            auth_nav_html = f'<a href="/settings" class="nav-cta" title="Signed in as {safe_email}">Account · {safe_email}</a>'
+        else:
+            auth_nav_html = '<a href="/login" class="nav-cta">Sign In</a>'
         return HTMLResponse(
             status_code=404,
-            content="""<!doctype html>
+            headers={"Cache-Control": "private, no-store"},
+            content=f"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="UTF-8"/>
@@ -11114,24 +11155,24 @@ async def custom_404_handler(request: Request, exc: HTTPException):
   <title>404 Page Not Found — Paperplane PDF</title>
   <script src="/assets/theme-init.js?v=13"></script>
   <style>
-    * { box-sizing: border-box; }
-    :root { --bg: #0f1618; --panel: #141e21; --border: #28393d; --text: #f0f5f4; --muted: #94a3b8; --nav-text: #d8e2df; }
-    html[data-paperplane-theme="light"] { --bg: #f8faf9; --panel: #ffffff; --border: #d9e2ec; --text: #142023; --muted: #4b5563; --nav-text: #142023; }
-    body { display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, sans-serif; margin: 0; text-align: center; }
-    .site-nav { width: 100%; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px 20px; padding: 12px clamp(16px, 4vw, 32px); border-bottom: 1px solid var(--border); background: var(--panel); }
-    .site-brand { display: inline-flex; align-items: center; gap: 10px; color: var(--text); font-size: 16px; font-weight: 800; letter-spacing: -.03em; text-decoration: none; }
-    .site-brand-mark { width: 28px; height: 28px; border-radius: 8px; background: #ff4b26; color: #fff; display: grid; place-items: center; }
-    .site-nav-links { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px 14px; }
-    .site-nav-links a { min-height: 36px; display: inline-flex; align-items: center; padding: 0 10px; border-radius: 999px; color: var(--nav-text); font-size: 13px; font-weight: 600; text-decoration: none; }
-    .site-nav-links a:hover, .site-nav-links a:focus-visible { background: rgba(255, 75, 38, 0.12); color: #ff4b26; }
-    .site-nav-links a.nav-cta { background: #ff4b26; color: #ffffff; padding: 0 14px; }
-    main { flex: 1; display: grid; place-items: center; padding: 20px 12px; }
-    .box { width: min(100%, 480px); padding: 40px 24px; background: var(--panel); border: 1px solid var(--border); border-radius: 16px; box-shadow: 0 20px 48px rgba(0,0,0,0.2); margin: 0; }
-    h1 { font-size: 72px; margin: 0; color: #ff4b26; font-weight: 800; line-height: 1; }
-    h2 { font-size: 22px; margin: 16px 0 12px; }
-    p { color: var(--muted); font-size: 14px; line-height: 1.6; margin-bottom: 24px; }
-    .btn { display: inline-flex; align-items: center; gap: 8px; background: #ff4b26; color: #fff; padding: 12px 24px; border-radius: 8px; text-decoration: none; font-weight: 700; font-size: 14px; transition: background 0.15s; }
-    .btn:hover { background: #e03e1b; }
+    * {{ box-sizing: border-box; }}
+    :root {{ --bg: #0f1618; --panel: #141e21; --border: #28393d; --text: #f0f5f4; --muted: #94a3b8; --nav-text: #d8e2df; }}
+    html[data-paperplane-theme="light"] {{ --bg: #f8faf9; --panel: #ffffff; --border: #d9e2ec; --text: #142023; --muted: #4b5563; --nav-text: #142023; }}
+    body {{ display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, sans-serif; margin: 0; text-align: center; }}
+    .site-nav {{ width: 100%; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px 20px; padding: 12px clamp(16px, 4vw, 32px); border-bottom: 1px solid var(--border); background: var(--panel); }}
+    .site-brand {{ display: inline-flex; align-items: center; gap: 10px; color: var(--text); font-size: 16px; font-weight: 800; letter-spacing: -.03em; text-decoration: none; }}
+    .site-brand-mark {{ width: 28px; height: 28px; border-radius: 8px; background: #ff4b26; color: #fff; display: grid; place-items: center; }}
+    .site-nav-links {{ display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px 14px; }}
+    .site-nav-links a {{ min-height: 36px; display: inline-flex; align-items: center; padding: 0 10px; border-radius: 999px; color: var(--nav-text); font-size: 13px; font-weight: 600; text-decoration: none; }}
+    .site-nav-links a:hover, .site-nav-links a:focus-visible {{ background: rgba(255, 75, 38, 0.12); color: #ff4b26; }}
+    .site-nav-links a.nav-cta {{ background: #ff4b26; color: #ffffff; padding: 0 14px; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; line-height: 36px; }}
+    main {{ flex: 1; display: grid; place-items: center; padding: 20px 12px; }}
+    .box {{ width: min(100%, 480px); padding: 40px 24px; background: var(--panel); border: 1px solid var(--border); border-radius: 16px; box-shadow: 0 20px 48px rgba(0,0,0,0.2); margin: 0; }}
+    h1 {{ font-size: 72px; margin: 0; color: #ff4b26; font-weight: 800; line-height: 1; }}
+    h2 {{ font-size: 22px; margin: 16px 0 12px; }}
+    p {{ color: var(--muted); font-size: 14px; line-height: 1.6; margin-bottom: 24px; }}
+    .btn {{ display: inline-flex; align-items: center; gap: 8px; background: #ff4b26; color: #fff; padding: 12px 24px; border-radius: 8px; text-decoration: none; font-weight: 700; font-size: 14px; transition: background 0.15s; }}
+    .btn:hover {{ background: #e03e1b; }}
   </style>
 </head>
 <body>
@@ -11145,7 +11186,7 @@ async def custom_404_handler(request: Request, exc: HTTPException):
       <a href="/studio">Studio</a>
       <a href="/ai-intelligence">AI Docs</a>
       <a href="/pricing">Pricing</a>
-      <a href="/login" class="nav-cta">Sign In</a>
+      {auth_nav_html}
     </nav>
   </header>
   <main>

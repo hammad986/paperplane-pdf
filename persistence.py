@@ -2736,6 +2736,49 @@ AI_PROVIDER_DEFAULTS = {
     "deepseek": "https://api.deepseek.com/v1",
     "nvidia": NVIDIA_BASE_URL or "https://integrate.api.nvidia.com/v1",
 }
+AI_PROVIDER_DEFAULT_MODELS = {
+    "bluesminds": BLUESMINDS_MODEL or "openai/gpt-oss-20b",
+    "nvidia": NVIDIA_PRIMARY_MODEL or "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "gemini": GEMINI_MODEL or "gemini-1.5-flash",
+    "openai_compatible": os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini",
+    "openrouter": os.getenv("OPENROUTER_MODEL", "openai/gpt-4o-mini").strip() or "openai/gpt-4o-mini",
+    "deepseek": os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat",
+    "anthropic": os.getenv("ANTHROPIC_MODEL", "claude-3-5-sonnet-latest").strip() or "claude-3-5-sonnet-latest",
+}
+
+
+def default_model_for_provider(provider: str) -> str:
+    clean = str(provider or "").strip().lower()
+    return AI_PROVIDER_DEFAULT_MODELS.get(clean, BLUESMINDS_MODEL or "openai/gpt-oss-20b")
+
+
+def env_ai_fallback_config(primary_provider: str = "", primary_model: str = "") -> dict[str, str]:
+    """Build an environment-configured fallback target when no explicit DB fallback is set."""
+    clean_primary = str(primary_provider or "").strip().lower()
+    clean_model = str(primary_model or "").strip()
+    if clean_primary == "nvidia":
+        nvidia_key = _environment_ai_key("nvidia")
+        if nvidia_key and NVIDIA_FALLBACK_MODEL and NVIDIA_FALLBACK_MODEL != clean_model:
+            return {
+                "provider": "nvidia",
+                "model": NVIDIA_FALLBACK_MODEL,
+                "base_url": AI_PROVIDER_DEFAULTS["nvidia"],
+                "api_key": nvidia_key,
+            }
+    for candidate in ("nvidia", "bluesminds", "gemini", "openai_compatible"):
+        if candidate == clean_primary:
+            continue
+        candidate_key = _environment_ai_key(candidate)
+        if candidate_key:
+            model = NVIDIA_FALLBACK_MODEL if candidate == "nvidia" else default_model_for_provider(candidate)
+            if model:
+                return {
+                    "provider": candidate,
+                    "model": model,
+                    "base_url": AI_PROVIDER_DEFAULTS[candidate],
+                    "api_key": candidate_key,
+                }
+    return {}
 AI_PROVIDER_HOSTS = {
     "bluesminds": {"api.bluesminds.com"},
     "openrouter": {"openrouter.ai", "www.openrouter.ai"},
@@ -2911,9 +2954,11 @@ def admin_get_ai_config() -> dict:
         saved_key, needs_encryption = "", True
         fallback, fallback_needs_encryption = {}, True
     provider = settings.get("AI_PROVIDER") or _default_ai_provider()
-    model = settings.get("AI_MODEL") or (GEMINI_MODEL if provider == "gemini" else BLUESMINDS_MODEL if provider == "bluesminds" else "")
+    model = settings.get("AI_MODEL") or default_model_for_provider(provider)
     base_url = settings.get("AI_BASE_URL") or AI_PROVIDER_DEFAULTS.get(provider, AI_PROVIDER_DEFAULTS["bluesminds"])
     raw_key = saved_key or _environment_ai_key(provider)
+    if not fallback:
+        fallback = env_ai_fallback_config(provider, model)
     masked_key = f"{raw_key[:4]}••••••••{raw_key[-4:]}" if len(raw_key) > 8 else ("••••••••" if raw_key else "")
     return {
         "provider": provider,

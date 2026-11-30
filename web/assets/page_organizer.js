@@ -690,8 +690,9 @@
         // Preview Wrapper (Canvas Placeholder)
         const previewWrap = document.createElement('div');
         previewWrap.className = 'thumb-preview-wrap';
+        previewWrap.draggable = false;
         previewWrap.innerHTML = `
-          <div class="thumb-skeleton">
+          <div class="thumb-skeleton" draggable="false">
             <div class="thumb-spinner"></div>
             <span>Page ${pageNum}</span>
           </div>
@@ -986,7 +987,10 @@
       card.addEventListener('dragend', () => {
         card.classList.remove('dragging');
         this._hideDropIndicator();
-        this.draggedPage = null;
+        const clearedPage = pageNum;
+        window.setTimeout(() => {
+          if (this.draggedPage === clearedPage) this.draggedPage = null;
+        }, 0);
       });
 
       card.addEventListener('dragenter', (e) => {
@@ -1011,10 +1015,9 @@
         this._executeDropReorder(targetPage, isAfter);
       });
 
-      // Pointer-captured drag handle works with touch and pen input even where
-      // native HTML drag-and-drop is unavailable. Preventing mousedown stops
-      // ancestor card[draggable="true"] from hijacking mouse drags and firing
-      // pointercancel in Chromium.
+      // Pointer-driven drag-and-drop works reliably across the entire card AND
+      // the grip handle on desktop mouse, touch, pen, and headless Chromium,
+      // while native dragstart/drop remains active for synthetic DragEvents.
       const dragHandle = card.querySelector('.thumb-grip');
       if (dragHandle) {
         dragHandle.draggable = false;
@@ -1026,98 +1029,115 @@
           e.preventDefault();
           e.stopPropagation();
         });
-        dragHandle.addEventListener('pointerdown', e => {
-          if (e.button !== undefined && e.button !== 0) return;
+      }
+      card.addEventListener('mousedown', e => {
+        if (e.button !== 0 || e.target?.closest?.('.thumb-grip, .thumb-mini-btn, .thumb-checkbox-label, input, select')) return;
+        e.preventDefault();
+      });
+      card.addEventListener('pointerdown', e => {
+        if (e.button !== undefined && e.button !== 0) return;
+        if (e.target?.closest?.('.thumb-mini-btn, .thumb-checkbox-label, input, select')) return;
+        const viaGrip = Boolean(e.target?.closest?.('.thumb-grip'));
+        if (viaGrip) {
           e.preventDefault();
           e.stopPropagation();
-          card.draggable = false;
-          if (!this.state.isSelected(pageNum)) {
-            this.state.select(pageNum, false, false);
-            this._updateCardStates();
-            this._updateBatchToolbar();
+        }
+        card.draggable = false;
+        this.draggedPage = pageNum;
+        const cleanupWindowListeners = () => {
+          window.removeEventListener('pointermove', onWindowPointerMove);
+          window.removeEventListener('pointerup', onWindowPointerUp);
+          window.removeEventListener('pointercancel', onWindowPointerCancel);
+        };
+        const onWindowPointerMove = moveEvent => {
+          const drag = this.pointerDrag;
+          if (!drag || moveEvent.pointerId !== drag.pointerId) return;
+          if (!drag.moved && Math.hypot(moveEvent.clientX - drag.startX, moveEvent.clientY - drag.startY) >= 5) {
+            drag.moved = true;
+            if (!this.state.isSelected(pageNum)) {
+              this.state.select(pageNum, false, false);
+              this._updateCardStates();
+              this._updateBatchToolbar();
+            }
+            card.classList.add('dragging');
+            try { card.setPointerCapture(drag.pointerId); } catch { /* capture may be unavailable */ }
           }
-          this.draggedPage = pageNum;
-          const cleanupWindowListeners = () => {
-            window.removeEventListener('pointermove', onWindowPointerMove);
-            window.removeEventListener('pointerup', onWindowPointerUp);
-            window.removeEventListener('pointercancel', onWindowPointerCancel);
-          };
-          const onWindowPointerMove = moveEvent => {
-            const drag = this.pointerDrag;
-            if (!drag || moveEvent.pointerId !== drag.pointerId) return;
-            if (!drag.moved && Math.hypot(moveEvent.clientX - drag.startX, moveEvent.clientY - drag.startY) >= 5) drag.moved = true;
-            if (!drag.moved) return;
-            moveEvent.preventDefault();
-            const scrollContainer = document.getElementById('studio-thumbnails-container') || document.getElementById('organizer-grid')?.parentElement;
-            if (scrollContainer && scrollContainer.scrollHeight > scrollContainer.clientHeight) {
-              const sRect = scrollContainer.getBoundingClientRect();
-              if (moveEvent.clientY < sRect.top + 48) {
-                scrollContainer.scrollTop = Math.max(0, scrollContainer.scrollTop - 28);
-              } else if (moveEvent.clientY > sRect.bottom - 48) {
-                scrollContainer.scrollTop = Math.min(scrollContainer.scrollHeight, scrollContainer.scrollTop + 28);
+          if (!drag.moved) return;
+          moveEvent.preventDefault();
+          const scrollContainer = document.getElementById('studio-thumbnails-container') || document.getElementById('organizer-grid')?.parentElement;
+          if (scrollContainer && scrollContainer.scrollHeight > scrollContainer.clientHeight) {
+            const sRect = scrollContainer.getBoundingClientRect();
+            if (moveEvent.clientY < sRect.top + 48) {
+              scrollContainer.scrollTop = Math.max(0, scrollContainer.scrollTop - 28);
+            } else if (moveEvent.clientY > sRect.bottom - 48) {
+              scrollContainer.scrollTop = Math.min(scrollContainer.scrollHeight, scrollContainer.scrollTop + 28);
+            }
+          }
+          const hit = this._resolveClosestCardAtPoint?.(moveEvent.clientX, moveEvent.clientY);
+          const rawEl = document.elementFromPoint(moveEvent.clientX, moveEvent.clientY);
+          const targetCard = hit?.card || rawEl?.closest?.('.organizer-thumb-card');
+          if (!targetCard) return;
+          drag.targetPage = parseInt(targetCard.dataset.page, 10);
+          drag.isAfter = this._computeDropIsAfter(targetCard, moveEvent.clientX, moveEvent.clientY);
+          this._updateDropIndicator(targetCard, moveEvent);
+        };
+        const finishPointerDrag = (endEvent, cancelled = false) => {
+          const drag = this.pointerDrag;
+          if (!drag || endEvent.pointerId !== drag.pointerId) return;
+          cleanupWindowListeners();
+          this.pointerDrag = null;
+          if (drag.sourceCard) {
+            drag.sourceCard.draggable = true;
+            drag.sourceCard.classList.remove('dragging');
+          }
+          this._hideDropIndicator();
+          if (!drag.moved && Math.hypot(endEvent.clientX - drag.startX, endEvent.clientY - drag.startY) >= 5) {
+            drag.moved = true;
+          }
+          if (!cancelled && drag.moved) {
+            const hit = this._resolveClosestCardAtPoint?.(endEvent.clientX, endEvent.clientY);
+            const finalCard = hit?.card;
+            if (finalCard) {
+              const parsedPage = parseInt(finalCard.dataset.page, 10);
+              if (parsedPage) {
+                drag.targetPage = parsedPage;
+                drag.isAfter = this._computeDropIsAfter(finalCard, endEvent.clientX, endEvent.clientY);
               }
             }
-            const hit = this._resolveClosestCardAtPoint?.(moveEvent.clientX, moveEvent.clientY);
-            const targetCard = hit?.card || document.elementFromPoint(moveEvent.clientX, moveEvent.clientY)?.closest('.organizer-thumb-card');
-            if (!targetCard) return;
-            drag.targetPage = parseInt(targetCard.dataset.page, 10);
-            drag.isAfter = this._computeDropIsAfter(targetCard, moveEvent.clientX, moveEvent.clientY);
-            this._updateDropIndicator(targetCard, moveEvent);
-          };
-          const finishPointerDrag = (endEvent, cancelled = false) => {
-            const drag = this.pointerDrag;
-            if (!drag || endEvent.pointerId !== drag.pointerId) return;
-            cleanupWindowListeners();
-            this.pointerDrag = null;
-            if (drag.sourceCard) {
-              drag.sourceCard.draggable = true;
-              drag.sourceCard.classList.remove('dragging');
+            if (drag.targetPage && drag.targetPage !== drag.sourcePage) {
+              this.draggedPage = drag.sourcePage;
+              this._executeDropReorder(drag.targetPage, drag.isAfter);
             }
-            this._hideDropIndicator();
-            if (!drag.moved && Math.hypot(endEvent.clientX - drag.startX, endEvent.clientY - drag.startY) >= 5) {
-              drag.moved = true;
+          } else if (!cancelled && Math.hypot(endEvent.clientX - drag.startX, endEvent.clientY - drag.startY) >= 4) {
+            const hit = this._resolveClosestCardAtPoint?.(endEvent.clientX, endEvent.clientY);
+            const parsedPage = hit?.card ? parseInt(hit.card.dataset.page, 10) : 0;
+            if (parsedPage && parsedPage !== drag.sourcePage) {
+              this.draggedPage = drag.sourcePage;
+              this._executeDropReorder(parsedPage, this._computeDropIsAfter(hit.card, endEvent.clientX, endEvent.clientY));
             }
-            if (!cancelled && drag.moved) {
-              const hit = this._resolveClosestCardAtPoint?.(endEvent.clientX, endEvent.clientY);
-              const finalCard = hit?.card;
-              if (finalCard) {
-                const parsedPage = parseInt(finalCard.dataset.page, 10);
-                if (parsedPage) {
-                  drag.targetPage = parsedPage;
-                  drag.isAfter = this._computeDropIsAfter(finalCard, endEvent.clientX, endEvent.clientY);
-                }
-              }
-              if (drag.targetPage && drag.targetPage !== drag.sourcePage) {
-                this.draggedPage = drag.sourcePage;
-                this._executeDropReorder(drag.targetPage, drag.isAfter);
-              }
-            }
-            this.draggedPage = null;
-            if (drag.handle?.hasPointerCapture?.(endEvent.pointerId)) {
-              try { drag.handle.releasePointerCapture(endEvent.pointerId); } catch { /* capture may already be released */ }
-            }
-          };
-          const onWindowPointerUp = endEvent => finishPointerDrag(endEvent, false);
-          const onWindowPointerCancel = endEvent => finishPointerDrag(endEvent, true);
-          this.pointerDrag = {
-            pointerId: e.pointerId,
-            sourcePage: pageNum,
-            targetPage: pageNum,
-            isAfter: false,
-            startX: e.clientX,
-            startY: e.clientY,
-            moved: false,
-            handle: dragHandle,
-            sourceCard: card,
-            cleanup: cleanupWindowListeners,
-          };
-          card.classList.add('dragging');
-          window.addEventListener('pointermove', onWindowPointerMove, { passive: false });
-          window.addEventListener('pointerup', onWindowPointerUp);
-          window.addEventListener('pointercancel', onWindowPointerCancel);
-          try { dragHandle.setPointerCapture(e.pointerId); } catch { /* capture may be unavailable in older browsers */ }
-        });
-      }
+          }
+          this.draggedPage = null;
+          if (card.hasPointerCapture?.(endEvent.pointerId)) {
+            try { card.releasePointerCapture(endEvent.pointerId); } catch { /* capture may already be released */ }
+          }
+        };
+        const onWindowPointerUp = endEvent => finishPointerDrag(endEvent, false);
+        const onWindowPointerCancel = endEvent => finishPointerDrag(endEvent, true);
+        this.pointerDrag = {
+          pointerId: e.pointerId,
+          sourcePage: pageNum,
+          targetPage: pageNum,
+          isAfter: false,
+          startX: e.clientX,
+          startY: e.clientY,
+          moved: false,
+          sourceCard: card,
+          cleanup: cleanupWindowListeners,
+        };
+        window.addEventListener('pointermove', onWindowPointerMove, { passive: false });
+        window.addEventListener('pointerup', onWindowPointerUp);
+        window.addEventListener('pointercancel', onWindowPointerCancel);
+      });
     }
 
     _computeDropIsAfter(targetCard, clientX, clientY) {
@@ -1468,11 +1488,17 @@
       if (studioPw && !form.has('password')) form.append('password', studioPw);
 
       try {
+        const headers = window.withExpectedUserHeaders ? window.withExpectedUserHeaders(endpoint, {}) : {};
         const resp = await fetch(endpoint, {
           method: 'POST',
           credentials: 'same-origin',
+          headers,
           body: form
         });
+        const opsHeader = resp.headers.get('X-Paperplane-Operations-Today');
+        if (opsHeader !== null && opsHeader !== '') {
+          window.applyPaperplaneOperationsTodayHeader?.(opsHeader);
+        }
         if (!resp.ok) {
           const message = await window.readStudioResponseError(resp, 'Page operation failed');
           if (message) window.showToast(message, 'error');
@@ -1546,17 +1572,6 @@
         return;
       }
       const snapshot = this._snapshotUnsavedAnnotations();
-      const hasUnsaved = Boolean(
-        snapshot.length > 0
-        && (window.PaperplaneEditor?.hasUnsaved?.() || window.PaperplaneEditor?.editorState?.dirty)
-      );
-      if (hasUnsaved && typeof window.confirmAction === 'function') {
-        const proceed = await window.confirmAction(
-          'You have unsaved annotations on this PDF. Your edits will stay on their moved pages in this browser session, or cancel and click Save / Export PDF first to bake them into the file.',
-          { confirmLabel: 'Reorder Pages' }
-        );
-        if (!proceed) return;
-      }
 
       this._mutatingPages = true;
       try {
@@ -1575,6 +1590,7 @@
           const nextActive = pageMap.get(primaryOld) || pageMap.get(Number(previousPage)) || 1;
           await this._reloadPdfAfterMutation(newFile, nextActive);
           const restored = this._restoreAnnotationsWithPageMap(snapshot, pageMap);
+          await window.persistPaperplaneStudioEdits?.({ immediate: true });
           const restoredSelected = selectedOldPages.map(p => pageMap.get(Number(p))).filter(Boolean);
           const selectTargets = restoredSelected.length ? restoredSelected : [nextActive];
           if (this.state && selectTargets.length) {
@@ -1672,6 +1688,7 @@
         await this._reloadPdfAfterMutation(newFile, this.state.activePage);
         const identityMap = new Map(snapshot.map(s => [Number(s.page || 1), Number(s.page || 1)]));
         const restored = this._restoreAnnotationsWithPageMap(snapshot, identityMap);
+        await window.persistPaperplaneStudioEdits?.({ immediate: true });
         if (previousFile && window.showStudioUndoMutation) {
           window.showStudioUndoMutation(previousFile, previousPage, `Rotated ${pages.length} page(s)`, newFile, snapshot);
         }

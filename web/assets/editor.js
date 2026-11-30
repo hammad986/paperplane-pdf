@@ -703,6 +703,9 @@ class EditCanvasManager {
   _setupCanvas() {
     const editCanvas = this._ensureEditCanvas();
     if (!editCanvas || !this._pdfCanvas) return;
+    if (this._pdfCanvas.clientWidth <= 0 || this._pdfCanvas.clientHeight <= 0) {
+      return;
+    }
     editCanvas.width = this._pdfCanvas.width;
     editCanvas.height = this._pdfCanvas.height;
     // Track the underlying PDF canvas CSS box responsively so DPR caps, mobile
@@ -1873,7 +1876,7 @@ class PaperplaneEditorController {
     this._unsaved = this.editorState.dirty;
     this._updateUnsavedIndicator();
     this._updateHistoryButtons();
-    if (this._unsaved) window.persistPaperplaneStudioEdits?.();
+    if (this._unsaved) window.persistPaperplaneStudioEdits?.({ immediate: true });
   }
 
   _updateUnsavedIndicator() {

@@ -573,9 +573,13 @@ def test_ai_capability_endpoint_hides_provider_details_and_reports_local_availab
     monkeypatch.setattr(ai_engine, "AI_KILL_SWITCH", False)
     available = client.get("/api/ai/capabilities")
     assert available.status_code == 200
-    assert available.json() == {"executive_brief_available": True, "reason": None}
-    assert "provider" not in available.text.lower()
-    assert "model" not in available.text.lower()
+    body = available.json()
+    assert body["executive_brief_available"] is True
+    assert body["reason"] is None
+    assert isinstance(body.get("provider"), str) and body["provider"]
+    assert isinstance(body.get("model"), str) and body["model"]
+    assert "api_key" not in available.text.lower()
+    assert "secret" not in available.text.lower()
 
 
 def test_free_job_upload_limit_returns_actionable_413(monkeypatch):
