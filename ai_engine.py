@@ -2120,9 +2120,26 @@ def summarize_pdf(
             if is_safety_classifier_output(summary):
                 raise RuntimeError("Provider returned safety-classifier JSON instead of an executive brief.")
         except Exception as error:
-            logger.warning("Executive Brief provider failed for pages 1-%d; using local extractive fallback (%s: %s)",
-                           page_texts[-1][0], type(error).__name__, _safe_provider_failure_label(error))
-            summary = _offline_rag_fallback(system_prompt, f"DOCUMENT CONTENT:\n\n{full_text}")
+            err_lower = str(error).lower()
+            if ("429" in err_lower or "rate limit" in err_lower) and (deadline - time.monotonic()) > 25.0:
+                time.sleep(min(16.0, max(5.0, (deadline - time.monotonic()) * 0.08)))
+                try:
+                    summary = _call_llm_single_with_fast_retry(
+                        system_prompt,
+                        f"DOCUMENT CONTENT:\n\n{full_text}",
+                        timeout_seconds=_bounded_document_timeout(deadline, SUMMARY_CALL_TIMEOUT_SECONDS),
+                        temperature=0.0,
+                        deadline=deadline,
+                    )
+                    if is_safety_classifier_output(summary):
+                        raise RuntimeError("Provider returned safety-classifier JSON instead of an executive brief.")
+                    error = None
+                except Exception as retry_err:
+                    error = retry_err
+            if error is not None:
+                logger.warning("Executive Brief provider failed for pages 1-%d; using local extractive fallback (%s: %s)",
+                               page_texts[-1][0], type(error).__name__, _safe_provider_failure_label(error))
+                summary = _offline_rag_fallback(system_prompt, f"DOCUMENT CONTENT:\n\n{full_text}")
     else:
         # Long documents are summarized in bounded, page-labelled sections so
         # one provider request does not have to fit the whole source at once.
@@ -2134,13 +2151,32 @@ def summarize_pdf(
             chunks_spec.append((chunk_index, chunk[0][0], chunk[-1][0], chunk_text))
 
         ordered_notes: list[str | None] = [None] * len(chunks_spec)
+        rate_limited_indices: set[int] = set()
+        rate_limit_lock = threading.Lock()
+        brief_cooldown_until = 0.0
+        brief_rate_limited = threading.Event()
         provider_missing = (call_llm is _ORIGINAL_CALL_LLM) and (AI_KILL_SWITCH or not _current_bluesminds_api_key())
 
-        def summarize_chunk(item: tuple[int, int, int, str]) -> tuple[int, str]:
+        def _wait_for_brief_window() -> None:
+            if not brief_rate_limited.is_set():
+                return
+            with rate_limit_lock:
+                wait_s = max(0.0, brief_cooldown_until - time.monotonic())
+            if wait_s > 0.0 and (deadline - time.monotonic()) > wait_s + 12.0:
+                time.sleep(wait_s)
+
+        def _note_brief_429() -> None:
+            nonlocal brief_cooldown_until
+            brief_rate_limited.set()
+            with rate_limit_lock:
+                brief_cooldown_until = max(brief_cooldown_until, time.monotonic() + 16.0)
+
+        def summarize_chunk(item: tuple[int, int, int, str]) -> tuple[int, str, bool]:
             idx, first_page, last_page, chunk_text = item
             if provider_missing:
                 local_note = _offline_rag_fallback(system_prompt, f"DOCUMENT CONTENT:\n\n{chunk_text}")
-                return idx, f"Local extractive notes from [Pages {first_page}-{last_page}]:\n{local_note}"
+                return idx, f"Local extractive notes from [Pages {first_page}-{last_page}]:\n{local_note}", False
+            _wait_for_brief_window()
             chunk_prompt = (
                 f"DOCUMENT SECTION, pages {first_page}-{last_page}:\n\n{chunk_text}\n\n"
                 "Return concise key facts, decisions, dates, amounts, and themes from this section. "
@@ -2161,33 +2197,54 @@ def summarize_pdf(
                 if is_safety_classifier_output(note):
                     raise RuntimeError("Provider returned safety-classifier JSON instead of section notes.")
             except Exception as error:
+                err_lower = str(error).lower()
+                hit_429 = ("429" in err_lower or "rate limit" in err_lower)
+                if hit_429:
+                    _note_brief_429()
                 logger.warning("Executive Brief provider failed for pages %d-%d; using local extractive fallback (%s: %s)",
                                first_page, last_page, type(error).__name__, _safe_provider_failure_label(error))
                 local_note = _offline_rag_fallback(system_prompt, f"DOCUMENT CONTENT:\n\n{chunk_text}")
                 note = f"Local extractive notes from [Pages {first_page}-{last_page}]:\n{local_note}"
+                return idx, note, hit_429
             if not note:
                 local_note = _offline_rag_fallback(system_prompt, f"DOCUMENT CONTENT:\n\n{chunk_text}")
                 note = f"Local extractive notes from [Pages {first_page}-{last_page}]:\n{local_note}"
-            return idx, note
+            return idx, note, False
 
         if provider_missing:
             for item in chunks_spec:
-                idx, note = summarize_chunk(item)
+                idx, note, _ = summarize_chunk(item)
                 ordered_notes[idx] = note
             _report_ai_progress(progress_callback, 80, "Extracting local document highlights across all pages…")
         else:
             completed_chunks = 0
-            with ThreadPoolExecutor(max_workers=min(3, len(chunks_spec)), thread_name_prefix="brief-chunk") as pool:
+            with ThreadPoolExecutor(max_workers=min(2, len(chunks_spec)), thread_name_prefix="brief-chunk") as pool:
                 future_chunks = {pool.submit(summarize_chunk, item): item[0] for item in chunks_spec}
                 for future in as_completed(future_chunks):
-                    idx, note = future.result()
+                    idx, note, hit_429 = future.result()
                     ordered_notes[idx] = note
+                    if hit_429:
+                        rate_limited_indices.add(idx)
                     completed_chunks += 1
                     _report_ai_progress(
                         progress_callback,
                         15 + int(65 * completed_chunks / max(1, len(chunks_spec))),
                         f"Analyzed section {completed_chunks} of {len(chunks_spec)}…",
                     )
+            for _recovery_round in range(2):
+                if not rate_limited_indices or (deadline - time.monotonic()) <= 25.0:
+                    break
+                _report_ai_progress(progress_callback, 82, "Waiting briefly for AI rate limit reset on remaining sections…")
+                for pending_idx in sorted(list(rate_limited_indices)):
+                    if (deadline - time.monotonic()) <= 22.0:
+                        break
+                    _wait_for_brief_window()
+                    idx, note, hit_429 = summarize_chunk(chunks_spec[pending_idx])
+                    ordered_notes[idx] = note
+                    if not hit_429:
+                        rate_limited_indices.discard(idx)
+                        if rate_limited_indices and (deadline - time.monotonic()) > 20.0:
+                            time.sleep(3.0)
 
         chunk_notes = [note for note in ordered_notes if note is not None]
         final_prompt = (
@@ -2199,14 +2256,30 @@ def summarize_pdf(
         try:
             if any("Executive Summary (Offline Analysis)" in note or "Local extractive notes from " in note for note in chunk_notes):
                 raise RuntimeError("One or more sections used local extraction")
+            _wait_for_brief_window()
             timeout = _bounded_document_timeout(deadline, SUMMARY_CALL_TIMEOUT_SECONDS)
-            summary = _call_llm_single_with_fast_retry(
-                system_prompt,
-                final_prompt,
-                timeout_seconds=timeout,
-                temperature=0.0,
-                deadline=deadline,
-            )
+            try:
+                summary = _call_llm_single_with_fast_retry(
+                    system_prompt,
+                    final_prompt,
+                    timeout_seconds=timeout,
+                    temperature=0.0,
+                    deadline=deadline,
+                )
+            except Exception as syn_err:
+                syn_lower = str(syn_err).lower()
+                if ("429" in syn_lower or "rate limit" in syn_lower) and (deadline - time.monotonic()) > 25.0:
+                    _note_brief_429()
+                    _wait_for_brief_window()
+                    summary = _call_llm_single_with_fast_retry(
+                        system_prompt,
+                        final_prompt,
+                        timeout_seconds=_bounded_document_timeout(deadline, SUMMARY_CALL_TIMEOUT_SECONDS),
+                        temperature=0.0,
+                        deadline=deadline,
+                    )
+                else:
+                    raise
             if not summary.strip() or "Executive Summary (Offline Analysis)" in summary:
                 raise RuntimeError("Synthesis did not produce a provider summary")
         except Exception as error:
@@ -3217,29 +3290,56 @@ def translate_pdf_layout(
                 cursor = position + len(chunk)
             block_segments.append(ids)
         if TRANSLATION_BATCH_SIZE == 16 and len(segments) > 48:
-            batches = _build_translation_batches(segments, max_segments=10, max_characters=4800)
+            batches = _build_translation_batches(segments, max_segments=32, max_characters=7000)
         elif TRANSLATION_BATCH_SIZE == 16 and len(segments) > 12:
-            batches = _build_translation_batches(segments, max_segments=10, max_characters=6000)
+            batches = _build_translation_batches(segments, max_segments=16, max_characters=7000)
         else:
             batches = _build_translation_batches(segments)
         translated_segments: dict[int, str] = {}
         batch_failures: list[tuple[int, list[int], str]] = []
         rate_limit_triggered = threading.Event()
+        pacing_lock = threading.Lock()
+        pacing_state = {"cooldown_until": 0.0, "next_at": 0.0}
         completed_batches = 0
         _report_ai_progress(progress_callback, 15, f"Translating {len(batches)} document batches…")
         max_workers = (
-            max(TRANSLATION_MAX_PARALLEL_BATCHES, 4)
+            max(TRANSLATION_MAX_PARALLEL_BATCHES, 2)
             if len(batches) > 12
             else TRANSLATION_MAX_PARALLEL_BATCHES
         )
+
+        def _wait_translation_slot() -> bool:
+            if (deadline - time.monotonic()) <= 12.0:
+                return False
+            if not rate_limit_triggered.is_set():
+                return True
+            with pacing_lock:
+                now = time.monotonic()
+                slot = max(now, pacing_state["cooldown_until"], pacing_state["next_at"])
+                pacing_state["next_at"] = slot + 4.2
+                delay = max(0.0, slot - now)
+            if delay > 0.0:
+                if (deadline - time.monotonic()) <= delay + 12.0:
+                    return False
+                time.sleep(delay)
+            return True
+
+        def _note_translation_429() -> None:
+            rate_limit_triggered.set()
+            with pacing_lock:
+                now = time.monotonic()
+                pacing_state["cooldown_until"] = max(pacing_state["cooldown_until"], now + 16.0)
+                pacing_state["next_at"] = max(pacing_state["next_at"], pacing_state["cooldown_until"])
+
         with ThreadPoolExecutor(max_workers=max_workers,
                                 thread_name_prefix="translation") as pool:
             def run_batch(index_and_batch: tuple[int, list[tuple[int, str]]]):
                 idx, b = index_and_batch
                 if rate_limit_triggered.is_set():
-                    time.sleep(2.0)
+                    if not _wait_translation_slot():
+                        raise RuntimeError("Translation provider failed (network timeout or connection error).")
                 elif len(batches) > 6 and idx > 1:
-                    time.sleep(0.2)
+                    time.sleep(0.5)
                 return _translate_text_batch(b, target_language, deadline=deadline)
 
             future_batches = {
@@ -3256,7 +3356,7 @@ def translate_pdf_layout(
                 except Exception as error:
                     safe_failure = str(error)[:180]
                     if "429" in safe_failure:
-                        rate_limit_triggered.set()
+                        _note_translation_429()
                     logger.warning(
                         "Translation batch failed language=%s batch=%d block_ids=%s reason=%s",
                         target_language, batch_number, block_ids, safe_failure,
@@ -3285,7 +3385,8 @@ def translate_pdf_layout(
             block_id for batch in batches for block_id, _ in batch if block_id not in translated_segments
         }
         large_recovery_mode = TRANSLATION_BATCH_SIZE == 16 and len(all_missing_ids) > 16
-        repair_group_size = 5 if large_recovery_mode else max(1, min(2, TRANSLATION_BATCH_SIZE // 4))
+        all_failures_429 = bool(batch_failures) and all("429" in reason for _, _, reason in batch_failures)
+        repair_group_size = (12 if all_failures_429 else 5) if large_recovery_mode else max(1, min(2, TRANSLATION_BATCH_SIZE // 4))
         max_repair_requests = (
             max(TRANSLATION_MAX_REPAIR_REQUESTS, min(320, len(all_missing_ids) + 32))
             if large_recovery_mode
@@ -3295,13 +3396,13 @@ def translate_pdf_layout(
         repaired_ids: set[int] = set()
         repair_requests = 0
         rate_limited_cooldown_applied = False
-        if all_rate_limited and len(batches) > 1 and (deadline - time.monotonic()) > 12.0:
-            time.sleep(min(8.0, max(1.5, (deadline - time.monotonic()) * 0.08)))
+        if all_rate_limited and len(batches) > 1 and (deadline - time.monotonic()) > 20.0:
+            time.sleep(min(16.0, max(2.0, (deadline - time.monotonic()) * 0.1)))
             rate_limited_cooldown_applied = True
             all_rate_limited = False
         while repair_requests < max_repair_requests and not all_rate_limited:
             remaining_budget = deadline - time.monotonic()
-            if remaining_budget <= 0:
+            if remaining_budget <= 12.0:
                 break
             if rate_limit_triggered.is_set() and not rate_limited_cooldown_applied:
                 time.sleep(min(4.0, max(0.0, remaining_budget - 5.0)))
@@ -3328,8 +3429,13 @@ def translate_pdf_layout(
             round_repaired = 0
             if rate_limit_triggered.is_set():
                 consecutive_429 = 0
+                budget_exhausted = False
                 for batch_number, batch in repair_batches:
-                    if deadline - time.monotonic() <= 0 or repair_requests >= max_repair_requests:
+                    if (deadline - time.monotonic()) <= 12.0 or repair_requests >= max_repair_requests:
+                        budget_exhausted = True
+                        break
+                    if not _wait_translation_slot():
+                        budget_exhausted = True
                         break
                     requested_ids.update(block_id for block_id, _ in batch)
                     repair_requests += 1
@@ -3342,19 +3448,23 @@ def translate_pdf_layout(
                             "Translation sequential repair failed language=%s batch=%d block_ids=%s reason=%s",
                             target_language, batch_number, [block_id for block_id, _ in batch], reason,
                         )
+                        reason_lower = reason.lower()
+                        if "timed out" in reason_lower or "network timeout" in reason_lower or (deadline - time.monotonic()) <= 12.0:
+                            budget_exhausted = True
+                            break
                         if "429" in reason:
                             consecutive_429 += 1
-                            if not translated_segments and consecutive_429 >= 4:
+                            _note_translation_429()
+                            if consecutive_429 >= 4 and (not translated_segments or (deadline - time.monotonic()) <= 28.0):
                                 break
-                            remaining_now = deadline - time.monotonic()
-                            if remaining_now > 8.0:
-                                time.sleep(min(6.0, max(1.0, remaining_now * 0.08)))
                         continue
                     for block_id, translated_text in repaired.items():
                         if block_id in round_requested_ids and block_id not in translated_segments and translated_text.strip():
                             translated_segments[block_id] = translated_text.strip()
                             repaired_ids.add(block_id)
                             round_repaired += 1
+                if budget_exhausted:
+                    break
             else:
                 requested_ids.update(round_requested_ids)
                 with ThreadPoolExecutor(max_workers=TRANSLATION_MAX_PARALLEL_BATCHES,
@@ -3368,9 +3478,12 @@ def translate_pdf_layout(
                         try:
                             repaired = future.result()
                         except Exception as error:
+                            err_text = str(error)[:180]
+                            if "429" in err_text:
+                                _note_translation_429()
                             logger.warning(
                                 "Translation repair failed language=%s batch=%d block_ids=%s reason=%s",
-                                target_language, batch_number, [block_id for block_id, _ in batch], str(error)[:180],
+                                target_language, batch_number, [block_id for block_id, _ in batch], err_text,
                             )
                             continue
                         for block_id, translated_text in repaired.items():
@@ -3382,7 +3495,7 @@ def translate_pdf_layout(
             # Avoid repeatedly charging for a provider that made no progress; bisect large repair chunks first.
             if round_repaired == 0:
                 if large_recovery_mode and repair_group_size > 1:
-                    repair_group_size = 2 if repair_group_size > 2 else 1
+                    repair_group_size = 5 if repair_group_size > 5 else (2 if repair_group_size > 2 else 1)
                     continue
                 break
 

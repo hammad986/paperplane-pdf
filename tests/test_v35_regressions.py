@@ -235,3 +235,53 @@ def test_v35_frontend_and_asset_sync_contracts():
     assert 'src="/assets/app.js?v=260"' in index_html
     assert 'src="/assets/page_organizer.js?v=30"' in index_html
     assert "const CACHE_NAME = 'paperplane-shell-v263';" in sw_js
+
+
+def test_id2_summarize_pdf_retries_429_sections_and_recovers_live_synthesis(tmp_path, monkeypatch):
+    pdf_30p = _make_pdf(tmp_path / "brief_30p.pdf", pages=30, prefix="RateRecover")
+    monkeypatch.setattr(ai_engine, "AI_KILL_SWITCH", False)
+    monkeypatch.setattr(ai_engine, "_current_bluesminds_api_key", lambda: "configured-test-key")
+    monkeypatch.setattr(ai_engine.time, "sleep", lambda *_a, **_kw: None)
+
+    seen_prompts: dict[str, int] = {}
+
+    def transient_429_on_section2(_system, prompt, timeout_seconds=None, max_attempts=2, **_kwargs):
+        if prompt.startswith("DOCUMENT SECTION, pages 13-24:"):
+            seen_prompts["s2"] = seen_prompts.get("s2", 0) + 1
+            if seen_prompts["s2"] == 1:
+                raise RuntimeError("AI service returned HTTP 429 rate limit")
+        if prompt.startswith("Synthesize these page-grounded"):
+            return "Executive Overview [Page 1] [Page 24] [Page 30]."
+        return "Section summary [Page 1] [Page 24] [Page 30]."
+
+    monkeypatch.setattr(ai_engine, "call_llm", transient_429_on_section2)
+    summary = ai_engine.summarize_pdf(pdf_30p)
+
+    assert "Offline Analysis" not in summary
+    assert "Executive Overview" in summary
+    assert seen_prompts.get("s2") == 2
+
+
+def test_id1_translate_stops_sequential_repair_immediately_on_budget_timeout(tmp_path, monkeypatch):
+    source = tmp_path / "timeout_stop.pdf"
+    output = tmp_path / "timeout_stop_es.pdf"
+    _make_pdf(source, pages=2, prefix="BudgetStop")
+
+    monkeypatch.setattr(ai_engine, "AI_KILL_SWITCH", False)
+    monkeypatch.setattr(ai_engine, "_current_bluesminds_api_key", lambda: "configured-test-key")
+    monkeypatch.setattr(ai_engine, "TRANSLATION_BATCH_SIZE", 4)
+    monkeypatch.setattr(ai_engine.time, "sleep", lambda *_a, **_kw: None)
+
+    repair_calls = {"count": 0}
+
+    def initial_429_then_timeout(batch, *_args, **_kwargs):
+        if len(batch) >= 2:
+            raise RuntimeError("Translation provider failed (upstream HTTP 429).")
+        repair_calls["count"] += 1
+        raise RuntimeError("Translation provider failed (network timeout or connection error).")
+
+    monkeypatch.setattr(ai_engine, "_translate_text_batch", initial_429_then_timeout)
+    with pytest.raises(RuntimeError):
+        ai_engine.translate_pdf_layout(source, output, target_lang="es", report={})
+
+    assert repair_calls["count"] <= 2
