@@ -3109,6 +3109,9 @@ def _parse_translation_batch(response: str, expected_ids: list[int]) -> dict[int
     return _extract_from_payload(flat_salvaged) if flat_salvaged else {}
 
 
+_TRANSLATION_SINGLE_ATTEMPT = threading.local()
+
+
 def _translate_text_batch(
     blocks: list[tuple[int, str]],
     target_language: str,
@@ -3128,11 +3131,12 @@ def _translate_text_batch(
         timeout = TRANSLATION_CALL_TIMEOUT_SECONDS
         if deadline is not None:
             timeout = _bounded_document_timeout(deadline, min(timeout, 45.0))
+        allow_retry = (float(timeout) >= 18.0) and not getattr(_TRANSLATION_SINGLE_ATTEMPT, "active", False)
         response = call_llm(
             system_prompt,
             json.dumps(payload, ensure_ascii=False),
             timeout_seconds=timeout,
-            max_attempts=(2 if float(timeout) >= 18.0 else 1),
+            max_attempts=(2 if allow_retry else 1),
         )
         if is_safety_classifier_output(response):
             raise RuntimeError("Translation provider returned safety-classifier JSON instead of translations.")
@@ -3290,7 +3294,7 @@ def translate_pdf_layout(
                 cursor = position + len(chunk)
             block_segments.append(ids)
         if TRANSLATION_BATCH_SIZE == 16 and len(segments) > 48:
-            batches = _build_translation_batches(segments, max_segments=32, max_characters=7000)
+            batches = _build_translation_batches(segments, max_segments=45, max_characters=7500)
         elif TRANSLATION_BATCH_SIZE == 16 and len(segments) > 12:
             batches = _build_translation_batches(segments, max_segments=16, max_characters=7000)
         else:
@@ -3299,7 +3303,7 @@ def translate_pdf_layout(
         batch_failures: list[tuple[int, list[int], str]] = []
         rate_limit_triggered = threading.Event()
         pacing_lock = threading.Lock()
-        pacing_state = {"cooldown_until": 0.0, "next_at": 0.0}
+        pacing_state = {"cooldown_until": 0.0, "next_at": 0.0, "interval": 5.8}
         completed_batches = 0
         _report_ai_progress(progress_callback, 15, f"Translating {len(batches)} document batches…")
         max_workers = (
@@ -3316,7 +3320,7 @@ def translate_pdf_layout(
             with pacing_lock:
                 now = time.monotonic()
                 slot = max(now, pacing_state["cooldown_until"], pacing_state["next_at"])
-                pacing_state["next_at"] = slot + 4.2
+                pacing_state["next_at"] = slot + pacing_state["interval"]
                 delay = max(0.0, slot - now)
             if delay > 0.0:
                 if (deadline - time.monotonic()) <= delay + 12.0:
@@ -3328,6 +3332,7 @@ def translate_pdf_layout(
             rate_limit_triggered.set()
             with pacing_lock:
                 now = time.monotonic()
+                pacing_state["interval"] = min(8.0, max(5.8, pacing_state["interval"] + 0.4))
                 pacing_state["cooldown_until"] = max(pacing_state["cooldown_until"], now + 16.0)
                 pacing_state["next_at"] = max(pacing_state["next_at"], pacing_state["cooldown_until"])
 
@@ -3338,9 +3343,13 @@ def translate_pdf_layout(
                 if rate_limit_triggered.is_set():
                     if not _wait_translation_slot():
                         raise RuntimeError("Translation provider failed (network timeout or connection error).")
-                elif len(batches) > 6 and idx > 1:
-                    time.sleep(0.5)
-                return _translate_text_batch(b, target_language, deadline=deadline)
+                elif len(batches) > 12 and idx > 1:
+                    time.sleep(0.8)
+                _TRANSLATION_SINGLE_ATTEMPT.active = rate_limit_triggered.is_set()
+                try:
+                    return _translate_text_batch(b, target_language, deadline=deadline)
+                finally:
+                    _TRANSLATION_SINGLE_ATTEMPT.active = False
 
             future_batches = {
                 pool.submit(run_batch, (index, batch)): (index, batch)
@@ -3386,7 +3395,7 @@ def translate_pdf_layout(
         }
         large_recovery_mode = TRANSLATION_BATCH_SIZE == 16 and len(all_missing_ids) > 16
         all_failures_429 = bool(batch_failures) and all("429" in reason for _, _, reason in batch_failures)
-        repair_group_size = (12 if all_failures_429 else 5) if large_recovery_mode else max(1, min(2, TRANSLATION_BATCH_SIZE // 4))
+        repair_group_size = (18 if all_failures_429 else 5) if large_recovery_mode else max(1, min(2, TRANSLATION_BATCH_SIZE // 4))
         max_repair_requests = (
             max(TRANSLATION_MAX_REPAIR_REQUESTS, min(320, len(all_missing_ids) + 32))
             if large_recovery_mode
@@ -3440,7 +3449,11 @@ def translate_pdf_layout(
                     requested_ids.update(block_id for block_id, _ in batch)
                     repair_requests += 1
                     try:
-                        repaired = _translate_text_batch(batch, target_language, deadline=deadline)
+                        _TRANSLATION_SINGLE_ATTEMPT.active = True
+                        try:
+                            repaired = _translate_text_batch(batch, target_language, deadline=deadline)
+                        finally:
+                            _TRANSLATION_SINGLE_ATTEMPT.active = False
                         consecutive_429 = 0
                     except Exception as error:
                         reason = str(error)[:180]
@@ -3580,10 +3593,12 @@ def translate_pdf_layout(
         # ToUnicode map for its generated PDF text. Rasterize only translated
         # text boxes, then add an invisible standards-based Unicode text layer
         # below with ReportLab's embedded TrueType font.
+        overlay_scale = 3 if len(placed) > 200 else 4
+        overlay_matrix = fitz.Matrix(overlay_scale, overlay_scale)
         for number, bounds, _, overlay_number, rotation in placed:
             page = out_doc[number]
             text_page = overlays[overlay_number]
-            rendered = text_page.get_pixmap(matrix=fitz.Matrix(4, 4), alpha=True)
+            rendered = text_page.get_pixmap(matrix=overlay_matrix, alpha=True)
             page.insert_image(bounds, stream=rendered.tobytes("png"), overlay=True, rotate=rotation)
             report_data["blocks_translated"] += 1
 
@@ -3688,68 +3703,50 @@ def translate_pdf_layout(
                     "No text was translated; no translated PDF was produced."
                 )
             raise RuntimeError("No text was translated. The translation service did not produce a translated PDF; please retry later.")
-        _report_ai_progress(progress_callback, 92, "Finalizing translated PDF layout and saving pages…")
-        rendered_pdf = output_path.with_name(f"{output_path.stem}_rendered.pdf")
-        out_doc.save(str(rendered_pdf), garbage=4, deflate=True)
+        _report_ai_progress(progress_callback, 96, "Embedding searchable Unicode text layer…")
 
-    _report_ai_progress(progress_callback, 96, "Embedding searchable Unicode text layer…")
+        # Use a TrueType Unicode cmap for text extraction/search/accessibility via
+        # native MuPDF TextWriter so large multi-page PDFs embed in-memory without
+        # triggering full-document Python AST re-serialization overhead.
+        repo_font = Path(__file__).resolve().parent / "deploy" / "fonts" / "FreeSans.ttf"
+        font_candidates = [
+            repo_font,
+            Path("/usr/share/fonts/truetype/freefont/FreeSans.ttf"),
+            Path("/usr/share/fonts/truetype/freefont/FreeSerif.ttf"),
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+            Path(r"C:\Windows\Fonts\Nirmala.ttc"),
+        ]
+        font_path = next((path for path in font_candidates if path.is_file()), None)
+        if font_path is None:
+            raise RuntimeError("Hindi translation requires an embeddable Unicode font for its searchable text layer.")
+        unicode_font = fitz.Font(fontfile=str(font_path))
+        by_page: dict[int, list[tuple[fitz.Rect, str]]] = {}
+        for number, bounds, translation, _, _ in placed:
+            by_page.setdefault(number, []).append((bounds, translation))
+        for page_number, page_entries in by_page.items():
+            page = out_doc[page_number]
+            page_height = float(page.rect.height)
+            tw = fitz.TextWriter(page.rect)
+            for bounds, translation in page_entries:
+                max_width = max(20.0, float(bounds.width) - 2.0)
+                x = max(0.0, float(bounds.x0) + 1.0)
+                y = min(max(9.0, float(bounds.y0) + 9.0), max(9.0, page_height - 2.0))
+                for paragraph in translation.splitlines() or [translation]:
+                    line = ""
+                    for word in paragraph.split():
+                        candidate = f"{line} {word}".strip()
+                        if line and unicode_font.text_length(candidate, fontsize=8) > max_width:
+                            tw.append((x, y), line, font=unicode_font, fontsize=8)
+                            y = min(y + 9.0, max(9.0, page_height - 2.0))
+                            line = word
+                        else:
+                            line = candidate
+                    if line:
+                        tw.append((x, y), line, font=unicode_font, fontsize=8)
+                        y = min(y + 9.0, max(9.0, page_height - 2.0))
+            tw.write_text(page, render_mode=3, overlay=False)
 
-    # Use a TrueType Unicode cmap for text extraction/search/accessibility. The
-    # visible translation above remains correctly shaped by MuPDF's HTML engine.
-    repo_font = Path(__file__).resolve().parent / "deploy" / "fonts" / "FreeSans.ttf"
-    font_candidates = [
-        (Path(r"C:\Windows\Fonts\Nirmala.ttc"), 0),
-        (repo_font, 0),
-        (Path("/usr/share/fonts/truetype/freefont/FreeSans.ttf"), 0),
-        (Path("/usr/share/fonts/truetype/freefont/FreeSerif.ttf"), 0),
-        (Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"), 0),
-    ]
-    font_path, font_index = next(((path, index) for path, index in font_candidates if path.is_file()), (None, 0))
-    if font_path is None:
-        rendered_pdf.unlink(missing_ok=True)
-        raise RuntimeError("Hindi translation requires an embeddable Unicode font for its searchable text layer.")
-    font_name = "PaperplaneTranslationUnicode"
-    if font_name not in pdfmetrics.getRegisteredFontNames():
-        pdfmetrics.registerFont(TTFont(font_name, str(font_path), subfontIndex=font_index))
-    base = PdfReader(str(rendered_pdf))
-    hidden_stream = io.BytesIO()
-    hidden = reportlab_canvas.Canvas(hidden_stream, pagesize=(float(base.pages[0].mediabox.width), float(base.pages[0].mediabox.height)))
-    by_page: dict[int, list[tuple[fitz.Rect, str]]] = {}
-    for number, bounds, translation, _, _ in placed:
-        by_page.setdefault(number, []).append((bounds, translation))
-    for page_number, base_page in enumerate(base.pages):
-        width, height = float(base_page.mediabox.width), float(base_page.mediabox.height)
-        hidden.setPageSize((width, height))
-        for bounds, translation in by_page.get(page_number, []):
-            text_object = hidden.beginText()
-            text_object.setTextOrigin(max(0, bounds.x0 + 1), max(1, height - bounds.y0 - 10))
-            text_object.setFont(font_name, 8)
-            text_object.setTextRenderMode(3)
-            max_width = max(20, bounds.width - 2)
-            for paragraph in translation.splitlines() or [translation]:
-                line = ""
-                for word in paragraph.split():
-                    candidate = f"{line} {word}".strip()
-                    if line and pdfmetrics.stringWidth(candidate, font_name, 8) > max_width:
-                        text_object.textLine(line)
-                        line = word
-                    else:
-                        line = candidate
-                if line:
-                    text_object.textLine(line)
-            hidden.drawText(text_object)
-        hidden.showPage()
-    hidden.save()
-    hidden_stream.seek(0)
-    hidden_reader = PdfReader(hidden_stream)
-    writer = PdfWriter()
-    try:
-        for index, base_page in enumerate(base.pages):
-            writer.add_page(base_page)
-            writer.pages[-1].merge_page(hidden_reader.pages[index])
-        with output_path.open("wb") as output_file:
-            writer.write(output_file)
-    finally:
-        rendered_pdf.unlink(missing_ok=True)
+        _report_ai_progress(progress_callback, 98, "Saving translated PDF…")
+        out_doc.save(str(output_path), garbage=3, deflate=True)
     _report_ai_progress(progress_callback, 100, "Translated PDF ready.")
     return output_path
