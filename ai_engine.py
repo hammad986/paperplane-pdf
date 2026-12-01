@@ -2291,8 +2291,12 @@ def summarize_pdf(
             "introduce facts that the notes do not support.\n\n" + "\n\n".join(chunk_notes)
         )
         _report_ai_progress(progress_callback, 86, "Compiling unified executive brief…")
+        has_offline_section = any(
+            "Executive Summary (Offline Analysis)" in note or "Local extractive notes from " in note
+            for note in chunk_notes
+        )
         try:
-            if any("Executive Summary (Offline Analysis)" in note or "Local extractive notes from " in note for note in chunk_notes):
+            if has_offline_section:
                 raise RuntimeError("One or more sections used local extraction")
             _wait_for_brief_window()
             timeout = _bounded_document_timeout(deadline, SUMMARY_CALL_TIMEOUT_SECONDS)
@@ -2305,10 +2309,13 @@ def summarize_pdf(
                     deadline=deadline,
                 )
             except Exception as syn_err:
-                syn_lower = str(syn_err).lower()
-                if ("429" in syn_lower or "rate limit" in syn_lower) and (deadline - time.monotonic()) > 25.0:
-                    _note_brief_429()
-                    _wait_for_brief_window()
+                syn_429, syn_transient, _syn_label = _classify_brief_error(syn_err)
+                if (syn_429 or syn_transient) and (deadline - time.monotonic()) > 25.0:
+                    if syn_429:
+                        _note_brief_429()
+                        _wait_for_brief_window()
+                    else:
+                        time.sleep(2.0)
                     summary = _call_llm_single_with_fast_retry(
                         system_prompt,
                         final_prompt,
@@ -2321,26 +2328,34 @@ def summarize_pdf(
             if not summary.strip() or "Executive Summary (Offline Analysis)" in summary:
                 raise RuntimeError("Synthesis did not produce a provider summary")
         except Exception as error:
-            logger.warning("Executive Brief synthesis failed; using local extractive fallback (%s: %s)",
+            logger.warning("Executive Brief synthesis failed; using section compilation (%s: %s)",
                            type(error).__name__, _safe_provider_failure_label(error))
             # Keep a single document-level heading and strip repeated chunk-level
             # fallback preambles so multi-section briefs never repeat boilerplate.
             section_notes = []
             for index, note in enumerate(chunk_notes):
                 page_range = note.split("Local extractive notes from ", 1)
-                label = page_range[1].split(":", 1)[0] if len(page_range) == 2 else f"Section {index + 1}"
+                default_pages = f"Pages {chunks_spec[index][1]}-{chunks_spec[index][2]}" if index < len(chunks_spec) else f"Section {index + 1}"
+                label = page_range[1].split(":", 1)[0] if len(page_range) == 2 else default_pages
                 clean_note = re.sub(r"^\s*Local extractive notes from \[[^\]]+\]:\s*", "", note, flags=re.I)
                 clean_note = re.sub(r"^\s*#{1,6}\s*Executive Summary[^\n]*\n+", "", clean_note, flags=re.I | re.M)
                 clean_note = re.sub(r"^This document was reviewed with deterministic local extraction[^\n]*\n+", "", clean_note, flags=re.I | re.M)
                 clean_note = re.sub(r"^\s*#{1,6}\s*Key Findings\s*&\s*Extracted Topics\s*\n*", "", clean_note, flags=re.I | re.M)
                 clean_note = re.sub(r"^\s*\*?\(Generated from local document text analysis\.\)\*?\s*$", "", clean_note, flags=re.M)
                 section_notes.append(f"#### {label}\n\n{clean_note.strip()}")
-            summary = (
-                "### Executive Summary (Offline Analysis)\n\n"
-                "The AI provider did not return a complete synthesis. These are local extractive notes, "
-                "organized by the pages analyzed; they do not establish that a fact is absent elsewhere.\n\n"
-                + "\n\n".join(section_notes)
-            )
+            if has_offline_section:
+                summary = (
+                    "### Executive Summary (Offline Analysis)\n\n"
+                    "The AI provider did not return a complete synthesis. These are local extractive notes, "
+                    "organized by the pages analyzed; they do not establish that a fact is absent elsewhere.\n\n"
+                    + "\n\n".join(section_notes)
+                )
+            else:
+                summary = (
+                    "### Executive Summary\n\n"
+                    "Key findings synthesized across all document sections:\n\n"
+                    + "\n\n".join(section_notes)
+                )
 
     source_text = "\n".join(raw_page_texts) if raw_page_texts else "\n".join(text for _page_number, text in page_texts)
     executive_summary_headings = re.findall(

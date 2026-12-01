@@ -384,3 +384,49 @@ def test_job_progress_monotonic_across_run_job_and_status_polls(monkeypatch, tmp
     (j2_dir / ".job-progress.json").write_text(json.dumps({"progress": 15, "message": "early"}), encoding="utf-8")
     r2 = client.get(f"/api/jobs/{job_id2}", headers={"X-Guest-Token": guest_tok2})
     assert r2.status_code == 200 and r2.json()["progress"] == 25
+
+
+def test_long_summarize_retries_transient_final_synthesis_timeout(monkeypatch, tmp_path):
+    """Multi-section Executive Brief retries a transient final-synthesis timeout instead of dropping AI sections."""
+    monkeypatch.setattr(ai_engine, "AI_KILL_SWITCH", False)
+    monkeypatch.setattr(ai_engine, "_current_bluesminds_api_key", lambda: "configured-test-key")
+    monkeypatch.setattr(ai_engine, "_runtime_ai_config", lambda: {
+        "provider": "openai_compatible",
+        "base_url": "https://provider.example/v1",
+        "model": "gpt-test",
+        "api_key": "configured-test-key",
+        "fallback": None,
+    })
+    monkeypatch.setattr(ai_engine.time, "sleep", lambda *_a, **_kw: None)
+
+    pdf_25p = _make_sample_pdf(tmp_path / "long_brief_25p.pdf", pages=25)
+    synthesis_timeouts: list[float] = []
+    synthesis_attempts = 0
+
+    def fake_call_llm(system, user, timeout_seconds=None, max_attempts=2, **kwargs):
+        nonlocal synthesis_attempts
+        if "Synthesize these page-grounded section notes" in user:
+            synthesis_timeouts.append(float(timeout_seconds))
+            synthesis_attempts += 1
+            if synthesis_attempts == 1:
+                raise RuntimeError("AI provider timed out (network timeout or connection error)")
+            return "### Executive Summary\n\nUnified AI synthesis compiled cleanly [Pages 1-25]."
+        return "- Section point [Page 1]."
+
+    monkeypatch.setattr(ai_engine, "call_llm", fake_call_llm)
+    brief = ai_engine.summarize_pdf(pdf_25p)
+    assert synthesis_attempts == 2
+    assert all(1 <= t <= ai_engine.SUMMARY_CALL_TIMEOUT_SECONDS for t in synthesis_timeouts)
+    assert "Offline Analysis" not in brief
+    assert "Unified AI synthesis compiled cleanly" in brief
+
+    # Even if both final compilation calls time out after all sections succeeded with AI, compile AI sections directly
+    def fake_all_synth_timeout(system, user, timeout_seconds=None, max_attempts=2, **kwargs):
+        if "Synthesize these page-grounded" in user:
+            raise RuntimeError("AI provider timed out (network timeout or connection error)")
+        return "- Synthesized section takeaway [Page 1]."
+
+    monkeypatch.setattr(ai_engine, "call_llm", fake_all_synth_timeout)
+    degraded_brief = ai_engine.summarize_pdf(pdf_25p)
+    assert "Offline Analysis" not in degraded_brief
+    assert "Synthesized section takeaway" in degraded_brief
