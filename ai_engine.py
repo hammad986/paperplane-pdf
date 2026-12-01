@@ -3375,16 +3375,16 @@ def translate_pdf_layout(
                 cursor = position + len(chunk)
             block_segments.append(ids)
         if TRANSLATION_BATCH_SIZE == 16 and len(segments) > 48:
-            batches = _build_translation_batches(segments, max_segments=12, max_characters=4800)
+            batches = _build_translation_batches(segments, max_segments=45, max_characters=7500)
         elif TRANSLATION_BATCH_SIZE == 16 and len(segments) > 12:
-            batches = _build_translation_batches(segments, max_segments=10, max_characters=4800)
+            batches = _build_translation_batches(segments, max_segments=16, max_characters=7000)
         else:
             batches = _build_translation_batches(segments)
         translated_segments: dict[int, str] = {}
         batch_failures: list[tuple[int, list[int], str]] = []
         rate_limit_triggered = threading.Event()
         pacing_lock = threading.Lock()
-        pacing_state = {"cooldown_until": 0.0, "next_at": 0.0, "interval": 5.5}
+        pacing_state = {"cooldown_until": 0.0, "next_at": 0.0, "interval": 5.8}
         completed_batches = 0
         max_reported_pct = 15
 
@@ -3395,11 +3395,10 @@ def translate_pdf_layout(
             _report_ai_progress(progress_callback, clamped, msg)
 
         _emit_monotonic_progress(15, f"Translating {len(batches)} document batches…")
-        max_workers = max(
-            1,
-            min(4, len(batches))
-            if TRANSLATION_BATCH_SIZE == 16
-            else min(TRANSLATION_MAX_PARALLEL_BATCHES, len(batches)),
+        max_workers = (
+            max(TRANSLATION_MAX_PARALLEL_BATCHES, 2)
+            if len(batches) > 12
+            else (min(4, len(batches)) if TRANSLATION_BATCH_SIZE == 16 else min(TRANSLATION_MAX_PARALLEL_BATCHES, len(batches)))
         )
 
         def _wait_translation_slot() -> bool:
@@ -3422,8 +3421,8 @@ def translate_pdf_layout(
             rate_limit_triggered.set()
             with pacing_lock:
                 now = time.monotonic()
-                pacing_state["interval"] = min(6.5, max(3.5, pacing_state["interval"] + 0.4))
-                pacing_state["cooldown_until"] = max(pacing_state["cooldown_until"], now + 8.0)
+                pacing_state["interval"] = min(8.0, max(5.8, pacing_state["interval"] + 0.4))
+                pacing_state["cooldown_until"] = max(pacing_state["cooldown_until"], now + 16.0)
                 pacing_state["next_at"] = max(pacing_state["next_at"], pacing_state["cooldown_until"])
 
         with ThreadPoolExecutor(max_workers=max_workers,
@@ -3433,8 +3432,8 @@ def translate_pdf_layout(
                 if rate_limit_triggered.is_set():
                     if not _wait_translation_slot():
                         raise RuntimeError("Translation provider failed (network timeout or connection error).")
-                elif len(batches) > 12 and 1 < idx <= max_workers:
-                    time.sleep(0.08 * (idx - 1))
+                elif len(batches) > 12 and idx > 1:
+                    time.sleep(0.8)
                 _TRANSLATION_SINGLE_ATTEMPT.active = rate_limit_triggered.is_set()
                 try:
                     return _translate_text_batch(b, target_language, deadline=deadline)
@@ -3478,7 +3477,7 @@ def translate_pdf_layout(
         }
         large_recovery_mode = TRANSLATION_BATCH_SIZE == 16 and len(all_missing_ids) > 16
         all_failures_429 = bool(batch_failures) and all("429" in reason for _, _, reason in batch_failures)
-        repair_group_size = (12 if all_failures_429 else 8) if large_recovery_mode else max(1, min(2, TRANSLATION_BATCH_SIZE // 4))
+        repair_group_size = (18 if all_failures_429 else 8) if large_recovery_mode else max(1, min(2, TRANSLATION_BATCH_SIZE // 4))
         max_repair_requests = (
             max(TRANSLATION_MAX_REPAIR_REQUESTS, min(400, len(all_missing_ids) + 48))
             if large_recovery_mode
@@ -3488,8 +3487,8 @@ def translate_pdf_layout(
         repaired_ids: set[int] = set()
         repair_requests = 0
         rate_limited_cooldown_applied = False
-        if all_rate_limited and len(batches) > 1 and (deadline - time.monotonic()) > 16.0:
-            time.sleep(min(8.0, max(2.0, (deadline - time.monotonic()) * 0.06)))
+        if all_rate_limited and len(batches) > 1 and (deadline - time.monotonic()) > 20.0:
+            time.sleep(min(16.0, max(2.0, (deadline - time.monotonic()) * 0.1)))
             rate_limited_cooldown_applied = True
             all_rate_limited = False
         while repair_requests < max_repair_requests and not all_rate_limited:
@@ -3568,9 +3567,9 @@ def translate_pdf_layout(
                 requested_ids.update(round_requested_ids)
                 repair_workers = max(
                     1,
-                    min(4, len(repair_batches))
-                    if TRANSLATION_BATCH_SIZE == 16
-                    else min(TRANSLATION_MAX_PARALLEL_BATCHES, len(repair_batches)),
+                    min(2, len(repair_batches))
+                    if len(batches) > 12
+                    else (min(4, len(repair_batches)) if TRANSLATION_BATCH_SIZE == 16 else min(TRANSLATION_MAX_PARALLEL_BATCHES, len(repair_batches))),
                 )
                 with ThreadPoolExecutor(max_workers=repair_workers,
                                         thread_name_prefix="translation-repair") as pool:
