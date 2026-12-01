@@ -101,7 +101,7 @@ def test_mobile_workspace_navigation_uses_short_visible_labels_with_full_accessi
     assert '<span>AI</span>' in nav
     assert '<span>Apps</span>' in nav
     assert '<span>AI Intelligence</span>' not in nav
-    assert "paperplane-shell-v262" in service_worker
+    assert "paperplane-shell-v263" in service_worker
 
 
 def test_mobile_workspace_pill_uses_compact_labels_and_full_accessible_names():
@@ -135,8 +135,8 @@ def test_ai_document_bar_discloses_distinct_studio_copy_page_count():
     index_html = (root / "web" / "index.html").read_text(encoding="utf-8")
     service_worker = (root / "web" / "assets" / "service-worker.js").read_text(encoding="utf-8")
     assert "AI copy: ${pdf.numPages} pages · Studio copy: ${studioPages} pages" in app_js
-    assert "/assets/app.js?v=259" in index_html
-    assert "'/assets/app.js?v=259'" in service_worker
+    assert "/assets/app.js?v=260" in index_html
+    assert "'/assets/app.js?v=260'" in service_worker
 
 
 def test_studio_footer_visibility_rechecks_after_document_load_establishes_scroll_range():

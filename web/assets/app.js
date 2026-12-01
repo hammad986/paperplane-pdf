@@ -1439,33 +1439,57 @@ async function safeFetch(url, options = {}) {
         const stallTimeoutMs = Number.isFinite(Number(requestOptions.uploadStallTimeoutMs))
           ? Math.max(0, Number(requestOptions.uploadStallTimeoutMs))
           : 15000;
-        let lastLoadedBytes = -1;
+        const maxUploadDurationMs = Number.isFinite(Number(requestOptions.uploadMaxDurationMs))
+          ? Math.max(0, Number(requestOptions.uploadMaxDurationMs))
+          : 0;
+        let lastStallResetBytes = -1;
         let uploadFinished = false;
         let stallTimer = null;
-        const clearStallTimer = () => {
+        let maxUploadTimer = null;
+        const clearUploadTimers = () => {
           if (stallTimer !== null) {
             window.clearTimeout(stallTimer);
             stallTimer = null;
           }
+          if (maxUploadTimer !== null) {
+            window.clearTimeout(maxUploadTimer);
+            maxUploadTimer = null;
+          }
         };
         const cleanup = () => {
-          clearStallTimer();
+          clearUploadTimers();
           requestOptions.signal?.removeEventListener('abort', onSignalAbort);
         };
+        const rejectUploadStall = message => {
+          if (settled || uploadFinished) return;
+          settled = true;
+          cleanup();
+          try { xhr.abort(); } catch { /* ignore */ }
+          const stallErr = new Error(message);
+          stallErr.networkFailure = true;
+          stallErr.uploadStalled = true;
+          stallErr.status = 408;
+          reject(stallErr);
+        };
         const armStallWatchdog = () => {
-          clearStallTimer();
+          if (stallTimer !== null) {
+            window.clearTimeout(stallTimer);
+            stallTimer = null;
+          }
           if (settled || uploadFinished || stallTimeoutMs <= 0) return;
           stallTimer = window.setTimeout(() => {
-            if (settled || uploadFinished) return;
-            settled = true;
-            cleanup();
-            try { xhr.abort(); } catch { /* ignore */ }
-            const stallErr = new Error('Upload stalled before reaching server.');
-            stallErr.networkFailure = true;
-            stallErr.uploadStalled = true;
-            stallErr.status = 408;
-            reject(stallErr);
+            rejectUploadStall('Upload stalled before reaching server.');
           }, stallTimeoutMs);
+        };
+        const armMaxUploadWatchdog = () => {
+          if (maxUploadTimer !== null) {
+            window.clearTimeout(maxUploadTimer);
+            maxUploadTimer = null;
+          }
+          if (settled || uploadFinished || maxUploadDurationMs <= 0) return;
+          maxUploadTimer = window.setTimeout(() => {
+            rejectUploadStall('Upload took too long before reaching server.');
+          }, maxUploadDurationMs);
         };
         const onSignalAbort = () => {
           cleanup();
@@ -1480,8 +1504,13 @@ async function safeFetch(url, options = {}) {
         Object.entries(requestOptions.headers || {}).forEach(([name, value]) => xhr.setRequestHeader(name, value));
         xhr.upload.onprogress = event => {
           if (event.lengthComputable && event.total > 0) {
-            if (event.loaded > lastLoadedBytes) {
-              lastLoadedBytes = event.loaded;
+            const minProgressDelta = Math.min(32768, Math.max(2048, Math.floor(event.total * 0.01)));
+            if (
+              lastStallResetBytes < 0
+              || event.loaded >= event.total
+              || (event.loaded - lastStallResetBytes) >= minProgressDelta
+            ) {
+              lastStallResetBytes = event.loaded;
               armStallWatchdog();
             }
             onUploadProgress(event.loaded, event.total);
@@ -1489,11 +1518,11 @@ async function safeFetch(url, options = {}) {
         };
         xhr.upload.onload = () => {
           uploadFinished = true;
-          clearStallTimer();
+          clearUploadTimers();
         };
         xhr.upload.onloadend = () => {
           uploadFinished = true;
-          clearStallTimer();
+          clearUploadTimers();
         };
         xhr.onload = () => {
           cleanup();
@@ -1529,6 +1558,7 @@ async function safeFetch(url, options = {}) {
           requestOptions.signal.addEventListener('abort', onSignalAbort, { once: true });
         }
         armStallWatchdog();
+        armMaxUploadWatchdog();
         xhr.send(requestOptions.body ?? null);
       });
     } else {
@@ -1633,12 +1663,13 @@ async function submitJobWithUploadProgress(form, operation, options, files, sign
   const idempotencyBytes = new Uint8Array(24);
   window.crypto.getRandomValues(idempotencyBytes);
   const idempotencyKey = Array.from(idempotencyBytes, byte => byte.toString(16).padStart(2, '0')).join('');
-  const retrySubmission = async request => {
+  const retrySubmission = async (request, { retryOnStall = true } = {}) => {
     for (let attempt = 0; ; attempt += 1) {
       try {
         return await request();
       } catch (error) {
-        const transient = error?.networkFailure || [502, 503, 504].includes(Number(error?.status));
+        const transient = (error?.networkFailure && (retryOnStall || !error?.uploadStalled))
+          || [502, 503, 504].includes(Number(error?.status));
         if (!transient || attempt >= 2 || signal?.aborted) throw error;
         const delayMs = attempt === 0 ? 250 : 750;
         updateProgress(2, null, `Temporary connection error. Retrying safely (${attempt + 1}/2)…`);
@@ -1657,13 +1688,16 @@ async function submitJobWithUploadProgress(form, operation, options, files, sign
       }
     }
   };
+  const totalDirectBytes = safeFiles.reduce((sum, file) => sum + Number(file?.size || 0), 0);
+  const directUploadMaxDurationMs = Math.max(25000, Math.min(45000, Math.round((totalDirectBytes / (128 * 1024)) * 1000) + 12000));
   const useChunks = safeFiles.some(file => file.size > 10 * 1024 * 1024);
   if (!useChunks) {
     try {
       return await retrySubmission(() => safeFetch('/api/jobs', {
         method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: form, signal,
+        uploadMaxDurationMs: directUploadMaxDurationMs,
         onUploadProgress: (loaded, total) => onProgress(loaded, total)
-      }));
+      }), { retryOnStall: false });
     } catch (directError) {
       const canFallbackChunked = !signal?.aborted
         && safeFiles.length > 0

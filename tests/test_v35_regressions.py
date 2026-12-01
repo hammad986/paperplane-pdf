@@ -155,8 +155,11 @@ def test_v35_frontend_and_asset_sync_contracts():
     index_html = (ROOT / "web/index.html").read_text(encoding="utf-8")
     sw_js = (ROOT / "web/assets/service-worker.js").read_text(encoding="utf-8")
 
-    # ID 526 XHR upload stall watchdog + chunked fallback + quota dedupe
+    # ID 526 XHR upload stall watchdog + trickle cap + chunked fallback + quota dedupe
     assert "uploadStallTimeoutMs" in app_js
+    assert "uploadMaxDurationMs" in app_js
+    assert "lastStallResetBytes" in app_js
+    assert "retryOnStall: false" in app_js
     assert "canFallbackChunked" in app_js
     assert "_recentQuotaCheck" in app_js
 
@@ -185,6 +188,6 @@ def test_v35_frontend_and_asset_sync_contracts():
 
     # Asset cache sync
     assert 'href="/assets/styles.css?v=108"' in index_html
-    assert 'src="/assets/app.js?v=259"' in index_html
+    assert 'src="/assets/app.js?v=260"' in index_html
     assert 'src="/assets/page_organizer.js?v=30"' in index_html
-    assert "const CACHE_NAME = 'paperplane-shell-v262';" in sw_js
+    assert "const CACHE_NAME = 'paperplane-shell-v263';" in sw_js
