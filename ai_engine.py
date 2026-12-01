@@ -2162,20 +2162,40 @@ def summarize_pdf(
                 return
             with rate_limit_lock:
                 wait_s = max(0.0, brief_cooldown_until - time.monotonic())
-            if wait_s > 0.0 and (deadline - time.monotonic()) > wait_s + 12.0:
-                time.sleep(wait_s)
+            remaining_s = deadline - time.monotonic()
+            capped_wait = min(wait_s, max(0.0, remaining_s - 18.0))
+            if capped_wait > 0.0:
+                time.sleep(capped_wait)
 
-        def _note_brief_429() -> None:
+        def _note_brief_429(attempt_round: int = 0) -> None:
             nonlocal brief_cooldown_until
             brief_rate_limited.set()
+            backoff_s = min(12.0, 6.0 + attempt_round * 3.0)
             with rate_limit_lock:
-                brief_cooldown_until = max(brief_cooldown_until, time.monotonic() + 16.0)
+                brief_cooldown_until = max(brief_cooldown_until, time.monotonic() + backoff_s)
 
-        def summarize_chunk(item: tuple[int, int, int, str]) -> tuple[int, str, bool]:
+        def _classify_brief_error(error: Exception) -> tuple[bool, bool, str]:
+            err_text = str(error)
+            err_lower = err_text.lower()
+            status_match = re.search(r"\bHTTP\s+(\d{3})\b", err_text, re.IGNORECASE)
+            status_code = int(status_match.group(1)) if status_match else 0
+            hit_429 = status_code == 429 or "429" in err_lower or "rate limit" in err_lower
+            hit_transient = hit_429 or status_code in (408, 425, 500, 502, 503, 504) or any(
+                token in err_lower
+                for token in ("timeout", "timed out", "temporarily", "empty", "invalid response", "connection")
+            )
+            label = f"HTTP {status_code}" if status_code else type(error).__name__
+            return hit_429, hit_transient, label
+
+        recoverable_indices: set[int] = set()
+
+        def summarize_chunk(item: tuple[int, int, int, str], attempt_round: int = 0) -> tuple[int, str, bool, bool]:
             idx, first_page, last_page, chunk_text = item
             if provider_missing:
                 local_note = _offline_rag_fallback(system_prompt, f"DOCUMENT CONTENT:\n\n{chunk_text}")
-                return idx, f"Local extractive notes from [Pages {first_page}-{last_page}]:\n{local_note}", False
+                return idx, f"Local extractive notes from [Pages {first_page}-{last_page}]:\n{local_note}", False, False
+            if attempt_round == 0 and chunk_count > 3 and idx > 0 and not brief_rate_limited.is_set():
+                time.sleep(min(0.4, 0.15 * (idx % 3)))
             _wait_for_brief_window()
             chunk_prompt = (
                 f"DOCUMENT SECTION, pages {first_page}-{last_page}:\n\n{chunk_text}\n\n"
@@ -2197,54 +2217,72 @@ def summarize_pdf(
                 if is_safety_classifier_output(note):
                     raise RuntimeError("Provider returned safety-classifier JSON instead of section notes.")
             except Exception as error:
-                err_lower = str(error).lower()
-                hit_429 = ("429" in err_lower or "rate limit" in err_lower)
+                hit_429, hit_transient, status_label = _classify_brief_error(error)
                 if hit_429:
-                    _note_brief_429()
-                logger.warning("Executive Brief provider failed for pages %d-%d; using local extractive fallback (%s: %s)",
-                               first_page, last_page, type(error).__name__, _safe_provider_failure_label(error))
+                    _note_brief_429(attempt_round)
+                logger.warning(
+                    "Executive Brief provider failed idx=%d pages=%d-%d round=%d status=%s err=%s; using local fallback",
+                    idx, first_page, last_page, attempt_round, status_label, _safe_provider_failure_label(error),
+                )
                 local_note = _offline_rag_fallback(system_prompt, f"DOCUMENT CONTENT:\n\n{chunk_text}")
                 note = f"Local extractive notes from [Pages {first_page}-{last_page}]:\n{local_note}"
-                return idx, note, hit_429
+                return idx, note, hit_429, hit_transient
             if not note:
+                logger.warning("Executive Brief provider returned empty note idx=%d pages=%d-%d round=%d",
+                               idx, first_page, last_page, attempt_round)
                 local_note = _offline_rag_fallback(system_prompt, f"DOCUMENT CONTENT:\n\n{chunk_text}")
                 note = f"Local extractive notes from [Pages {first_page}-{last_page}]:\n{local_note}"
-            return idx, note, False
+                return idx, note, False, True
+            return idx, note, False, False
 
         if provider_missing:
             for item in chunks_spec:
-                idx, note, _ = summarize_chunk(item)
+                idx, note, _, _ = summarize_chunk(item)
                 ordered_notes[idx] = note
             _report_ai_progress(progress_callback, 80, "Extracting local document highlights across all pages…")
         else:
             completed_chunks = 0
             with ThreadPoolExecutor(max_workers=min(2, len(chunks_spec)), thread_name_prefix="brief-chunk") as pool:
-                future_chunks = {pool.submit(summarize_chunk, item): item[0] for item in chunks_spec}
+                future_chunks = {pool.submit(summarize_chunk, item, 0): item[0] for item in chunks_spec}
                 for future in as_completed(future_chunks):
-                    idx, note, hit_429 = future.result()
+                    idx, note, hit_429, hit_transient = future.result()
                     ordered_notes[idx] = note
                     if hit_429:
                         rate_limited_indices.add(idx)
+                    if hit_transient:
+                        recoverable_indices.add(idx)
                     completed_chunks += 1
                     _report_ai_progress(
                         progress_callback,
                         15 + int(65 * completed_chunks / max(1, len(chunks_spec))),
                         f"Analyzed section {completed_chunks} of {len(chunks_spec)}…",
                     )
-            for _recovery_round in range(2):
-                if not rate_limited_indices or (deadline - time.monotonic()) <= 25.0:
+            pending_retry = sorted(recoverable_indices)
+            for recovery_round in range(2):
+                if not pending_retry or (deadline - time.monotonic()) <= 20.0:
                     break
-                _report_ai_progress(progress_callback, 82, "Waiting briefly for AI rate limit reset on remaining sections…")
-                for pending_idx in sorted(list(rate_limited_indices)):
-                    if (deadline - time.monotonic()) <= 22.0:
+                next_pending: list[int] = []
+                for pos, pending_idx in enumerate(pending_retry, start=1):
+                    if (deadline - time.monotonic()) <= 18.0:
                         break
+                    _report_ai_progress(
+                        progress_callback,
+                        min(85, 81 + recovery_round * 2 + int(2 * pos / max(1, len(pending_retry)))),
+                        f"Retrying section {pos} of {len(pending_retry)} with AI provider…",
+                    )
                     _wait_for_brief_window()
-                    idx, note, hit_429 = summarize_chunk(chunks_spec[pending_idx])
+                    idx, note, hit_429, hit_transient = summarize_chunk(chunks_spec[pending_idx], recovery_round + 1)
                     ordered_notes[idx] = note
-                    if not hit_429:
+                    if hit_429:
+                        rate_limited_indices.add(idx)
+                        next_pending.append(idx)
+                    else:
                         rate_limited_indices.discard(idx)
-                        if rate_limited_indices and (deadline - time.monotonic()) > 20.0:
-                            time.sleep(3.0)
+                        if hit_transient:
+                            next_pending.append(idx)
+                        elif pending_retry and pos < len(pending_retry) and (deadline - time.monotonic()) > 20.0:
+                            time.sleep(1.5)
+                pending_retry = next_pending
 
         chunk_notes = [note for note in ordered_notes if note is not None]
         final_prompt = (
@@ -2462,7 +2500,7 @@ def _extract_metadata_with_agentrouter(
             system_prompt,
             f"Return an object matching this schema for document type '{doc_type}':\n"
             f"{json.dumps(schema, ensure_ascii=False)}\n\nDOCUMENT TEXT:\n{full_text[:24000]}",
-            timeout_seconds=2.0,
+            timeout_seconds=10.0,
         )
         extracted = _parse_json_object(response)
         if not extracted:
@@ -2617,8 +2655,9 @@ def extract_metadata_entities(pdf_path: Path, doc_type: str = "auto") -> dict:
                 doc_type = "general"
 
     upstream_result = _extract_metadata_with_agentrouter(full_text, doc_type, total_pages)
-    if upstream_result:
-        return upstream_result
+    # Never let an empty/partial upstream payload mask real local structure
+    # (ID 535: 10p general docs must retain title, topics, and source_pages).
+    # Continue to run deterministic extraction and merge any missing fields below.
 
     # Contact extraction
     emails = sorted(list(set(re.findall(r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+', full_text))))
@@ -2875,6 +2914,23 @@ def extract_metadata_entities(pdf_path: Path, doc_type: str = "auto") -> dict:
                     continue
                 if len(phrase.split()) >= 2 and phrase not in topic_candidates:
                     topic_candidates.append(phrase)
+        if not topic_candidates:
+            for normalized_line in topic_lines:
+                clean_line = normalized_line.strip(" :.-–—•")
+                if (
+                    not clean_line
+                    or clean_line == title
+                    or len(clean_line) > 80
+                    or len(clean_line.split()) < 2
+                    or clean_line.casefold() in topic_stop_phrases
+                    or re.match(r"^(?:page|section|chapter|date|contents)\s*(?::|\d|$)", clean_line, re.IGNORECASE)
+                    or re.match(r"^\d+(?:\.\d+)+\b", clean_line)
+                ):
+                    continue
+                if clean_line not in topic_candidates:
+                    topic_candidates.append(clean_line)
+                if len(topic_candidates) >= 8:
+                    break
         topics = topic_candidates[:8]
         structured_entities: list[str] = []
         for match in re.finditer(
@@ -2903,6 +2959,31 @@ def extract_metadata_entities(pdf_path: Path, doc_type: str = "auto") -> dict:
     extracted["source_pages"] = sorted(list(source_pages)) if source_pages else [1]
     extracted["warnings"] = warnings
     extracted["csv_export"] = _generate_clean_csv(extracted)
+    if upstream_result:
+        merged = dict(upstream_result)
+        local_contact = extracted.get("contact") or {}
+        up_contact = merged.get("contact") if isinstance(merged.get("contact"), dict) else {}
+        merged["contact"] = {
+            "emails": up_contact.get("emails") or local_contact.get("emails") or [],
+            "phones": up_contact.get("phones") or local_contact.get("phones") or [],
+        }
+        merged["source_pages"] = merged.get("source_pages") or extracted["source_pages"]
+        merged["warnings"] = merged.get("warnings") or extracted["warnings"]
+        for section_key in ("invoice_data", "resume_data", "general_data"):
+            local_sec = extracted.get(section_key)
+            up_sec = merged.get(section_key) if isinstance(merged.get(section_key), dict) else {}
+            if isinstance(local_sec, dict):
+                filled_sec = dict(up_sec)
+                for field_key, local_val in local_sec.items():
+                    up_val = filled_sec.get(field_key)
+                    is_empty_up = up_val is None or up_val == "" or up_val == []
+                    if field_key == "title" and isinstance(up_val, str) and up_val.strip().lower() in {"", "untitled", "untitled document"}:
+                        is_empty_up = True
+                    if is_empty_up:
+                        filled_sec[field_key] = local_val
+                merged[section_key] = filled_sec
+        merged["csv_export"] = _generate_clean_csv(merged)
+        return merged
     return extracted
 
 
@@ -3294,22 +3375,31 @@ def translate_pdf_layout(
                 cursor = position + len(chunk)
             block_segments.append(ids)
         if TRANSLATION_BATCH_SIZE == 16 and len(segments) > 48:
-            batches = _build_translation_batches(segments, max_segments=45, max_characters=7500)
+            batches = _build_translation_batches(segments, max_segments=12, max_characters=4800)
         elif TRANSLATION_BATCH_SIZE == 16 and len(segments) > 12:
-            batches = _build_translation_batches(segments, max_segments=16, max_characters=7000)
+            batches = _build_translation_batches(segments, max_segments=10, max_characters=4800)
         else:
             batches = _build_translation_batches(segments)
         translated_segments: dict[int, str] = {}
         batch_failures: list[tuple[int, list[int], str]] = []
         rate_limit_triggered = threading.Event()
         pacing_lock = threading.Lock()
-        pacing_state = {"cooldown_until": 0.0, "next_at": 0.0, "interval": 5.8}
+        pacing_state = {"cooldown_until": 0.0, "next_at": 0.0, "interval": 5.5}
         completed_batches = 0
-        _report_ai_progress(progress_callback, 15, f"Translating {len(batches)} document batches…")
-        max_workers = (
-            max(TRANSLATION_MAX_PARALLEL_BATCHES, 2)
-            if len(batches) > 12
-            else TRANSLATION_MAX_PARALLEL_BATCHES
+        max_reported_pct = 15
+
+        def _emit_monotonic_progress(pct: int, msg: str) -> None:
+            nonlocal max_reported_pct
+            clamped = max(max_reported_pct, min(99, int(pct)))
+            max_reported_pct = clamped
+            _report_ai_progress(progress_callback, clamped, msg)
+
+        _emit_monotonic_progress(15, f"Translating {len(batches)} document batches…")
+        max_workers = max(
+            1,
+            min(4, len(batches))
+            if TRANSLATION_BATCH_SIZE == 16
+            else min(TRANSLATION_MAX_PARALLEL_BATCHES, len(batches)),
         )
 
         def _wait_translation_slot() -> bool:
@@ -3332,8 +3422,8 @@ def translate_pdf_layout(
             rate_limit_triggered.set()
             with pacing_lock:
                 now = time.monotonic()
-                pacing_state["interval"] = min(8.0, max(5.8, pacing_state["interval"] + 0.4))
-                pacing_state["cooldown_until"] = max(pacing_state["cooldown_until"], now + 16.0)
+                pacing_state["interval"] = min(6.5, max(3.5, pacing_state["interval"] + 0.4))
+                pacing_state["cooldown_until"] = max(pacing_state["cooldown_until"], now + 8.0)
                 pacing_state["next_at"] = max(pacing_state["next_at"], pacing_state["cooldown_until"])
 
         with ThreadPoolExecutor(max_workers=max_workers,
@@ -3343,8 +3433,8 @@ def translate_pdf_layout(
                 if rate_limit_triggered.is_set():
                     if not _wait_translation_slot():
                         raise RuntimeError("Translation provider failed (network timeout or connection error).")
-                elif len(batches) > 12 and idx > 1:
-                    time.sleep(0.8)
+                elif len(batches) > 12 and 1 < idx <= max_workers:
+                    time.sleep(0.08 * (idx - 1))
                 _TRANSLATION_SINGLE_ATTEMPT.active = rate_limit_triggered.is_set()
                 try:
                     return _translate_text_batch(b, target_language, deadline=deadline)
@@ -3372,20 +3462,13 @@ def translate_pdf_layout(
                     )
                     batch_failures.append((batch_number, block_ids, safe_failure))
                 completed_batches += 1
+                pct_done = 15 + int(65 * len(translated_segments) / max(1, len(segments)))
                 if batch_translations:
-                    _report_ai_progress(
-                        progress_callback,
-                        15 + int(65 * len(translated_segments) / max(1, len(segments))),
-                        f"Translated batch {completed_batches} of {len(batches)}…",
-                    )
+                    _emit_monotonic_progress(pct_done, f"Translated batch {completed_batches} of {len(batches)}…")
                 else:
-                    _report_ai_progress(
-                        progress_callback,
-                        15 + int(65 * len(translated_segments) / max(1, len(segments))),
-                        f"Batch {completed_batches} of {len(batches)} queued for recovery…",
-                    )
-        # Retry missing segments in smaller groups; if an initial parallel burst tripped
-        # upstream 429 on multi-batch documents, cool down and probe sequentially first.
+                    _emit_monotonic_progress(pct_done, f"Batch {completed_batches} of {len(batches)} queued for recovery…")
+        # Retry missing segments in smaller groups; preserve already-translated
+        # segments and emit per-batch progress updates during recovery (ID 1).
         all_rate_limited = bool(batch_failures) and not translated_segments and (
             rate_limit_triggered.is_set()
             or all("429" in reason for _, _, reason in batch_failures)
@@ -3395,9 +3478,9 @@ def translate_pdf_layout(
         }
         large_recovery_mode = TRANSLATION_BATCH_SIZE == 16 and len(all_missing_ids) > 16
         all_failures_429 = bool(batch_failures) and all("429" in reason for _, _, reason in batch_failures)
-        repair_group_size = (18 if all_failures_429 else 5) if large_recovery_mode else max(1, min(2, TRANSLATION_BATCH_SIZE // 4))
+        repair_group_size = (12 if all_failures_429 else 8) if large_recovery_mode else max(1, min(2, TRANSLATION_BATCH_SIZE // 4))
         max_repair_requests = (
-            max(TRANSLATION_MAX_REPAIR_REQUESTS, min(320, len(all_missing_ids) + 32))
+            max(TRANSLATION_MAX_REPAIR_REQUESTS, min(400, len(all_missing_ids) + 48))
             if large_recovery_mode
             else TRANSLATION_MAX_REPAIR_REQUESTS
         )
@@ -3405,8 +3488,8 @@ def translate_pdf_layout(
         repaired_ids: set[int] = set()
         repair_requests = 0
         rate_limited_cooldown_applied = False
-        if all_rate_limited and len(batches) > 1 and (deadline - time.monotonic()) > 20.0:
-            time.sleep(min(16.0, max(2.0, (deadline - time.monotonic()) * 0.1)))
+        if all_rate_limited and len(batches) > 1 and (deadline - time.monotonic()) > 16.0:
+            time.sleep(min(8.0, max(2.0, (deadline - time.monotonic()) * 0.06)))
             rate_limited_cooldown_applied = True
             all_rate_limited = False
         while repair_requests < max_repair_requests and not all_rate_limited:
@@ -3416,12 +3499,6 @@ def translate_pdf_layout(
             if rate_limit_triggered.is_set() and not rate_limited_cooldown_applied:
                 time.sleep(min(4.0, max(0.0, remaining_budget - 5.0)))
                 rate_limited_cooldown_applied = True
-            repair_pct = min(89, 80 + int(9 * len(repaired_ids) / max(1, len(all_missing_ids))))
-            _report_ai_progress(
-                progress_callback,
-                repair_pct,
-                f"Recovering skipped text blocks ({len(repaired_ids)}/{len(all_missing_ids)})…",
-            )
             repair_batches: list[tuple[int, list[tuple[int, str]]]] = []
             for batch_number, batch in enumerate(batches, start=1):
                 missing = [(block_id, text) for block_id, text in batch if block_id not in translated_segments]
@@ -3434,6 +3511,11 @@ def translate_pdf_layout(
             if not repair_batches:
                 break
 
+            repair_pct = min(89, 80 + int(9 * len(repaired_ids) / max(1, len(all_missing_ids))))
+            _emit_monotonic_progress(
+                repair_pct,
+                f"Recovering skipped text blocks ({len(repaired_ids)}/{len(all_missing_ids)})…",
+            )
             round_requested_ids = {block_id for _, batch in repair_batches for block_id, _ in batch}
             round_repaired = 0
             if rate_limit_triggered.is_set():
@@ -3476,11 +3558,21 @@ def translate_pdf_layout(
                             translated_segments[block_id] = translated_text.strip()
                             repaired_ids.add(block_id)
                             round_repaired += 1
+                    _emit_monotonic_progress(
+                        min(89, 80 + int(9 * len(repaired_ids) / max(1, len(all_missing_ids)))),
+                        f"Recovering skipped text blocks ({len(repaired_ids)}/{len(all_missing_ids)})…",
+                    )
                 if budget_exhausted:
                     break
             else:
                 requested_ids.update(round_requested_ids)
-                with ThreadPoolExecutor(max_workers=TRANSLATION_MAX_PARALLEL_BATCHES,
+                repair_workers = max(
+                    1,
+                    min(4, len(repair_batches))
+                    if TRANSLATION_BATCH_SIZE == 16
+                    else min(TRANSLATION_MAX_PARALLEL_BATCHES, len(repair_batches)),
+                )
+                with ThreadPoolExecutor(max_workers=repair_workers,
                                         thread_name_prefix="translation-repair") as pool:
                     repair_futures = {
                         pool.submit(_translate_text_batch, batch, target_language, deadline=deadline): (batch_number, batch)
@@ -3504,11 +3596,15 @@ def translate_pdf_layout(
                                 translated_segments[block_id] = translated_text.strip()
                                 repaired_ids.add(block_id)
                                 round_repaired += 1
+                        _emit_monotonic_progress(
+                            min(89, 80 + int(9 * len(repaired_ids) / max(1, len(all_missing_ids)))),
+                            f"Recovering skipped text blocks ({len(repaired_ids)}/{len(all_missing_ids)})…",
+                        )
                 repair_requests += len(repair_batches)
             # Avoid repeatedly charging for a provider that made no progress; bisect large repair chunks first.
             if round_repaired == 0:
                 if large_recovery_mode and repair_group_size > 1:
-                    repair_group_size = 5 if repair_group_size > 5 else (2 if repair_group_size > 2 else 1)
+                    repair_group_size = 4 if repair_group_size > 4 else (2 if repair_group_size > 2 else 1)
                     continue
                 break
 

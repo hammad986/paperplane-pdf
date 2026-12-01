@@ -1815,7 +1815,12 @@ class PaperplaneEditorController {
       if (this.canvas) this.canvas.redraw();
       this._markUnsaved();
       this._updateHistoryButtons();
+      return true;
     }
+    if (window.triggerPaperplaneStudioPageUndo?.()) {
+      return true;
+    }
+    return false;
   }
 
   redo() {
@@ -1828,16 +1833,36 @@ class PaperplaneEditorController {
 
   clearPage(page) {
     const p = page || (this.canvas ? this.canvas._currentPage : 1);
-    this.history.record('Clear page', () => this.editorState.clearPage(p));
-    if (this.canvas) this.canvas.redraw();
-    this._markUnsaved();
+    const hadAnyOnPage = (this.editorState.getObjects(p) || []).length > 0;
+    if (hadAnyOnPage) {
+      this.history.record('Clear page', () => this.editorState.clearPage(p));
+      if (this.canvas) {
+        this.canvas._selectedId = null;
+        this.canvas.redraw();
+      }
+    }
+    const remainingTotal = this.editorState.getAllObjects().length;
+    if (remainingTotal === 0) {
+      this.editorState.markClean();
+      this._unsaved = false;
+      this._updateUnsavedIndicator();
+      void window.clearPaperplaneStudioUnsavedState?.();
+    } else if (hadAnyOnPage) {
+      this._markUnsaved();
+    }
     this._updateHistoryButtons();
   }
 
   clearAll() {
     this.history.record('Clear all edits', () => this.editorState.clearAll());
-    if (this.canvas) this.canvas.redraw();
-    this._markUnsaved();
+    if (this.canvas) {
+      this.canvas._selectedId = null;
+      this.canvas.redraw();
+    }
+    this.editorState.markClean();
+    this._unsaved = false;
+    this._updateUnsavedIndicator();
+    void window.clearPaperplaneStudioUnsavedState?.();
     this._updateHistoryButtons();
   }
 
@@ -1962,7 +1987,8 @@ class PaperplaneEditorController {
       const a = document.createElement('a');
       a.href = url;
       const rawName = String(this.editorState.sourceName || 'document.pdf').replace(/^.*[\\/]/, '');
-      const baseStem = rawName.replace(/\.pdf$/i, '') || 'document';
+      const cleanName = rawName.replace(/^(?:\d{1,4}[-_])?(?:[0-9a-fA-F]{16,32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})[_-]+/, '');
+      const baseStem = (cleanName || rawName).replace(/\.pdf$/i, '').replace(/^[._-]+|[._-]+$/g, '') || 'document';
       const outputFilename = `${baseStem}_edited.pdf`;
       a.download = outputFilename;
       document.body.appendChild(a);
@@ -1973,6 +1999,7 @@ class PaperplaneEditorController {
       this.editorState.markClean();
       this._unsaved = false;
       this._updateUnsavedIndicator();
+      await window.clearPaperplaneStudioUnsavedState?.();
       window.showToast(`Edited PDF exported successfully: ${outputFilename}`, 'success');
       return blob;
     } catch (err) {

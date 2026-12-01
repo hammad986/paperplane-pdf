@@ -696,7 +696,7 @@
       if (applyVisualBtn) applyVisualBtn.style.display = (tabId === 'visual') ? 'inline-flex' : 'none';
 
       if (tabId === 'verify') {
-        this.verifyDocumentSignatures();
+        void this.verifyDocumentSignatures(arguments[1] || null);
       }
     }
 
@@ -737,15 +737,16 @@
         await this._reloadStudioPdf(newFile, { preserveAnnotations: true });
         this.currentFile = newFile;
 
-        this._switchSignTab('verify');
+        this._switchSignTab('verify', newFile);
+        await this.verifyDocumentSignatures(newFile);
         window.showToast?.('Cryptographic detached PKCS#7 signature successfully applied!', 'success');
       } catch (err) {
         window.showToast?.(`Digital signature error: ${err.message}`, 'error');
       }
     }
 
-    async verifyDocumentSignatures() {
-      const target = this._getActiveFile();
+    async verifyDocumentSignatures(explicitFile = null) {
+      const target = explicitFile || this._getActiveFile();
       const container = document.getElementById('verify-report-container');
       if (!target || !(target instanceof Blob || target instanceof File) || target.size === 0) {
         if (container) {
@@ -801,17 +802,17 @@
         report.signatures.forEach((sig, i) => {
           const cert = sig.certificate || {};
           html += `
-            <div style="padding: 10px; background: rgba(30, 41, 59, 0.5); border: 1px solid var(--studio-border); border-radius: 6px; margin-bottom: 8px; font-size: 12px;">
-              <div style="display: flex; justify-content: space-between; margin-bottom: 4px;">
+            <div style="padding: 10px 12px; background: var(--bg-panel-alt); border: 1px solid var(--border-light); border-radius: 8px; margin-bottom: 8px; font-size: 12px;">
+              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; color: var(--text-main);">
                 <strong>Signature #${escapeHtml(sig.index || (i + 1))}</strong>
                 <span class="badge ${sig.status === 'VALID' ? 'badge-full' : 'badge-unavail'}">${escapeHtml(sig.status)}</span>
               </div>
-              <div style="color: #cbd5e1; font-size: 11.5px; line-height: 1.5;">
-                <div>Subject: <strong>${escapeHtml(cert.subject || 'Unknown')}</strong></div>
-                <div>Issuer: ${escapeHtml(cert.issuer || 'Self-Signed')}</div>
-                <div>ByteRange: [${(sig.byte_range || []).map(escapeHtml).join(', ')}]</div>
-                ${cert.self_signed ? '<div style="color: #fbbf24; font-weight: 600; margin-top: 4px;">Self-signed certificate; signer identity is not independently verified.</div>' : ''}
-                ${sig.tamper_detected ? '<div style="color: #ef4444; font-weight: bold; margin-top: 4px;">Digest mismatch: document bytes altered after signing!</div>' : '<div style="color: #10b981; margin-top: 4px;">Document byte stream integrity intact.</div>'}
+              <div style="color: var(--text-main); font-size: 11.5px; line-height: 1.55;">
+                <div><span style="color: var(--text-muted);">Subject:</span> <strong>${escapeHtml(cert.subject || 'Unknown')}</strong></div>
+                <div><span style="color: var(--text-muted);">Issuer:</span> ${escapeHtml(cert.issuer || 'Self-Signed')}</div>
+                <div><span style="color: var(--text-muted);">ByteRange:</span> [${(sig.byte_range || []).map(escapeHtml).join(', ')}]</div>
+                ${cert.self_signed ? '<div style="color: #b45309; font-weight: 600; margin-top: 4px;">Self-signed certificate; signer identity is not independently verified.</div>' : ''}
+                ${sig.tamper_detected ? '<div style="color: #dc2626; font-weight: bold; margin-top: 4px;">Digest mismatch: document bytes altered after signing!</div>' : '<div style="color: #059669; font-weight: 600; margin-top: 4px;">Document byte stream integrity intact.</div>'}
               </div>
             </div>
           `;
@@ -1100,13 +1101,13 @@
             return copy;
           })
         : [];
-      if (opts.remove_annotations && unsavedSnapshot.length > 0) {
-        const msg = `You have ${unsavedSnapshot.length} unsaved Studio annotation(s). Sanitizing with "Purge Annotations" enabled will remove them. Continue?`;
-        const confirmed = window.confirmAction
-          ? await window.confirmAction(msg, { confirmLabel: 'Sanitize and purge', danger: true })
-          : window.confirm(msg);
-        if (!confirmed) return;
-      }
+      const confirmMsg = (opts.remove_annotations && unsavedSnapshot.length > 0)
+        ? `Sanitize "${target.name}"? This permanently strips selected metadata, JavaScript, attachments, and ${unsavedSnapshot.length} unsaved Studio annotation(s). Continue?`
+        : `Sanitize "${target.name}"? Selected hidden elements (metadata, attachments, annotations, JavaScript) will be permanently stripped from the Studio document.`;
+      const confirmed = window.confirmAction
+        ? await window.confirmAction(confirmMsg, { confirmLabel: 'Sanitize PDF', danger: Boolean(opts.remove_annotations && unsavedSnapshot.length > 0) })
+        : window.confirm(confirmMsg);
+      if (!confirmed) return;
 
       try {
         window.showToast?.('Sanitizing document...', 'info');
@@ -1173,7 +1174,8 @@
           reportBox.hidden = false;
           download.scrollIntoView({ block: 'nearest' });
         }
-        window.showToast?.('Sanitized PDF is ready. Click Download sanitized PDF in the Audit tab.', 'success');
+        downloadBlob(blob, sanitizedName);
+        window.showToast?.('Sanitized PDF downloaded and active in Studio.', 'success');
       } catch (err) {
         if (reportBox) {
           reportBox.replaceChildren();

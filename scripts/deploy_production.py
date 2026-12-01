@@ -307,6 +307,49 @@ def local_conversion_smoke() -> str:
     return f"DOCX -> PDF conversion produced an intact {pages}-page PDF ({size} bytes)"
 
 
+def validate_git_cleanliness(dry_run: bool) -> str:
+    """Block live production deploy when uncommitted changes or unpushed HEAD exist (ID 525)."""
+    try:
+        dirty = subprocess.check_output(
+            ["git", "status", "--porcelain"],
+            cwd=str(ROOT),
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        head_sha = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(ROOT),
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        unpushed = ""
+        try:
+            unpushed = subprocess.check_output(
+                ["git", "rev-list", "--count", "@{u}..HEAD"],
+                cwd=str(ROOT),
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+        except Exception:
+            unpushed = "0"
+    except Exception as exc:
+        if dry_run:
+            return f"Git cleanliness check skipped in dry-run ({type(exc).__name__})"
+        raise DeploymentError(f"Could not verify git release cleanliness: {exc}") from exc
+
+    problems: list[str] = []
+    if dirty:
+        problems.append("uncommitted workspace changes present")
+    if unpushed and unpushed.isdigit() and int(unpushed) > 0:
+        problems.append(f"{unpushed} local commit(s) not pushed to upstream")
+    if problems:
+        summary = "; ".join(problems)
+        if dry_run:
+            return f"Git dry-run notice ({head_sha}): {summary} (live deploy will refuse dirty/unpushed tree)"
+        raise DeploymentError(f"Refusing live deploy from non-clean git state ({head_sha}): {summary}")
+    return f"Git release tree is clean and synchronized at {head_sha}"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true", help="Validate configuration and print all deployment actions without running Docker.")
@@ -316,6 +359,7 @@ def main() -> int:
     env = effective_env()
     report: dict[str, Any] = {"dry_run": args.dry_run, "checks": [], "status": "failed"}
     try:
+        report["checks"].append(validate_git_cleanliness(args.dry_run))
         report["checks"].extend(validate_configuration(env, args.dry_run))
         report["checks"].extend(check_ports())
 

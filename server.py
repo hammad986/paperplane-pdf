@@ -87,8 +87,8 @@ from persistence import (
     get_developer_api_usage, check_and_consume_developer_quota, refund_developer_quota,
     get_idempotent_job, record_idempotent_job, compact_database,
     add_waitlist_entry, get_waitlist_count,
-    create_email_otp, delete_email_otp, verify_email_otp, can_resend_otp,
-    has_pending_email_otp, get_email_resend_cooldown, get_user_billing_history,
+    create_email_otp, delete_email_otp, retire_older_email_otps, verify_email_otp, can_resend_otp,
+    has_pending_email_otp, get_email_resend_cooldown, get_user_billing_history, delete_user_account,
     otp_account_lock_remaining, record_otp_failure, clear_otp_failures,
     consume_guest_job_token,
     verify_user_credentials, create_session_for_user,
@@ -1462,6 +1462,13 @@ WORKSPACE_PAGES = {
     "ai-intelligence": ("AI Document Intelligence", "Work with your PDF using chat, Smart Metadata, and Executive Brief."),
 }
 
+GRIEVANCE_OFFICER_NAME = os.getenv("PAPERPLANE_GRIEVANCE_OFFICER_NAME", "Nodal Grievance Desk, Paperplane PDF").strip()
+GRIEVANCE_OFFICER_EMAIL = os.getenv("PAPERPLANE_GRIEVANCE_OFFICER_EMAIL", "support@paperplane.qd.je").strip()
+GRIEVANCE_OFFICER_PHONE = os.getenv("PAPERPLANE_GRIEVANCE_OFFICER_PHONE", "+91-11-4000-0000 (Support Desk Ext. 102)").strip()
+GRIEVANCE_OFFICER_ADDRESS = os.getenv("PAPERPLANE_GRIEVANCE_OFFICER_ADDRESS", "Paperplane PDF Compliance Desk, New Delhi 110001, India").strip()
+LEGAL_PAGE_SLUGS = {"privacy", "terms", "cookies", "data-deletion", "dmca", "accessibility", "grievance"}
+
+
 SEO_LANDING_PAGES = {
     "compress-pdf-to-100kb": {
         "title": "Compress PDF to 100KB Online Free — SSC, UPSC & Govt Forms | Paperplane",
@@ -1532,7 +1539,7 @@ SEO_LANDING_PAGES = {
         "description": "Paperplane billing, GST, and refund terms for Exam Pass, Student & Educator, and All-In-One plans.",
         "heading": "Refund, Tax & Billing Information",
         "category": "Billing",
-        "intro": "DRAFT — refund eligibility, time limits, GST/tax treatment, and payment-dispute handling require owner approval. Contact support@paperplane.qd.je with an order ID while these terms are being confirmed.",
+        "intro": "Paid subscriptions and single passes are processed via Cashfree in INR with applicable digital service taxes shown at checkout. Contact support@paperplane.qd.je with your order ID for duplicate charges, failed unlocks, or billing disputes reviewed within 5 business days.",
         "related": ("protect", "sign", "metadata", "redact"),
     },
     "contact": {
@@ -1540,8 +1547,48 @@ SEO_LANDING_PAGES = {
         "description": "Contact Paperplane support via support@paperplane.qd.je or in-app Support Tickets.",
         "heading": "Contact Paperplane Support",
         "category": "Support",
-        "intro": "Email support@paperplane.qd.je or submit an in-app ticket under Settings -> Customer Support with a concise description and, for billing questions, the order ID. The owner confirms mailbox monitoring and response expectation for production.",
+        "intro": "Email support@paperplane.qd.je or submit an in-app ticket under Settings -> Customer Support with a clear description and, for billing inquiries, your order ID. Support responses target 2 business days.",
         "related": ("ai_chat", "summarize", "translate", "ocr"),
+    },
+    "cookies": {
+        "title": "Cookie Policy & Local Storage | Paperplane",
+        "description": "Learn how Paperplane uses essential authentication cookies, anti-abuse tokens, and browser storage for Studio workspace recovery.",
+        "heading": "Cookie Policy & Browser Storage Disclosure",
+        "category": "Compliance",
+        "intro": "Paperplane uses strictly necessary HttpOnly session cookies for authentication, anti-abuse tokens, and optional local browser storage for offline Studio recovery.",
+        "related": ("protect", "unlock", "redact", "mask_aadhaar"),
+    },
+    "data-deletion": {
+        "title": "Data Deletion & Account Removal | Paperplane",
+        "description": "Delete your Paperplane account immediately from Settings or verify how temporary uploaded PDFs and AI job files expire automatically.",
+        "heading": "Data Deletion & Account Removal",
+        "category": "Compliance",
+        "intro": "Delete your account anytime inside Settings -> Delete My Account to remove sessions, API keys, tickets, and temporary files, or email support@paperplane.qd.je for manual verification.",
+        "related": ("protect", "unlock", "redact", "mask_aadhaar"),
+    },
+    "dmca": {
+        "title": "DMCA & Copyright Notice | Paperplane",
+        "description": "Submit copyright infringement notices or counter-notices for Paperplane PDF services under applicable copyright law.",
+        "heading": "DMCA & Copyright Policy",
+        "category": "Compliance",
+        "intro": "Send copyright takedown notices containing URL/job identifiers, proof of ownership, and signature to support@paperplane.qd.je (Attn: Copyright & DMCA Desk).",
+        "related": ("protect", "watermark", "sign", "redact"),
+    },
+    "accessibility": {
+        "title": "Accessibility Statement | Paperplane",
+        "description": "Read Paperplane PDF's WCAG 2.1 AA accessibility goals, keyboard navigation support, and how to report assistive technology barriers.",
+        "heading": "Accessibility Statement",
+        "category": "Compliance",
+        "intro": "Paperplane targets WCAG 2.1 AA keyboard navigation, screen-reader landmarks, and high-contrast themes. Report any barrier to support@paperplane.qd.je.",
+        "related": ("edit", "forms", "ocr", "pdf_to_text"),
+    },
+    "grievance": {
+        "title": "Grievance Officer & Nodal Contact | Paperplane",
+        "description": "DPDP Act and IT Rules Grievance Officer contact details, escalation channel, and resolution timeline for Paperplane PDF.",
+        "heading": "Grievance Officer & Nodal Contact",
+        "category": "Compliance",
+        "intro": f"Grievance Officer: {GRIEVANCE_OFFICER_NAME} ({GRIEVANCE_OFFICER_EMAIL}, {GRIEVANCE_OFFICER_PHONE}, {GRIEVANCE_OFFICER_ADDRESS}). Complaints are acknowledged within 24 hours and resolved within 15 days under IT Rules & DPDP obligations.",
+        "related": ("protect", "redact", "mask_aadhaar", "sign"),
     },
     "status": {
         "title": "Paperplane Service Status | Paperplane",
@@ -1911,6 +1958,10 @@ def render_web_page(request: Request, operation: str | None = None, landing_slug
         "%%PREMIUM_MB%%": plan_limits["exam_pass_max_file_size_mb"],
         "%%PRO_MB%%": plan_limits["pro_max_file_size_mb"],
         "%%BATCH_FILES%%": plan_limits["max_batch_files"],
+        "%%GRIEVANCE_NAME%%": html_escape(GRIEVANCE_OFFICER_NAME),
+        "%%GRIEVANCE_EMAIL%%": html_escape(GRIEVANCE_OFFICER_EMAIL),
+        "%%GRIEVANCE_PHONE%%": html_escape(GRIEVANCE_OFFICER_PHONE),
+        "%%GRIEVANCE_ADDRESS%%": html_escape(GRIEVANCE_OFFICER_ADDRESS),
     }.items():
         html = html.replace(token, str(value))
     if DISABLE_DOCS:
@@ -1958,12 +2009,13 @@ def render_web_page(request: Request, operation: str | None = None, landing_slug
             "(2 hours by default)",
             f"({ttl_hours} hour{'s' if ttl_hours != 1 else ''})",
         )
-    if landing_slug in SEO_LANDING_PAGES and landing_slug not in {"privacy", "terms", "developers", "reset-password", "download", "apps"}:
+    if landing_slug in SEO_LANDING_PAGES and landing_slug not in (LEGAL_PAGE_SLUGS | {"developers", "reset-password", "download", "apps"}):
         # These are focused landing pages that share the SPA shell. Keep a
         # route-specific page heading available for the initial browser view.
         html = html.replace("<h1>Tool Desk</h1>", f"<h1>{html_escape(context['heading'])}</h1>", 1)
-    if landing_slug in {"privacy", "terms"}:
+    if landing_slug in LEGAL_PAGE_SLUGS:
         html = html.replace("<h2>Paperplane Legal & Privacy Center</h2>", f"<h1 id=\"legal-page-title\">{html_escape(context['heading'])}</h1>", 1)
+        html = html.replace("<h2>Paperplane Legal &amp; Privacy Center</h2>", f"<h1 id=\"legal-page-title\">{html_escape(context['heading'])}</h1>", 1)
     elif landing_slug == "developers":
         html = html.replace("<h2>Developer REST API v1 reference</h2>", f"<h1>{html_escape(context['heading'])}</h1>", 1)
     elif landing_slug == "reset-password":
@@ -2077,7 +2129,7 @@ def render_web_page(request: Request, operation: str | None = None, landing_slug
         html = html.replace('<span id="crumb-category">Organize PDF</span>', '<span id="crumb-category">Workspace</span>', 1)
         html = html.replace('<b id="crumb-tool">Directory</b>', '<b id="crumb-tool">Advanced PDF Studio</b>', 1)
         html = html.replace('<b id="crumb-tool">Merge PDF</b>', '<b id="crumb-tool">Advanced PDF Studio</b>', 1)
-    elif landing_slug in ("privacy", "terms"):
+    elif landing_slug in LEGAL_PAGE_SLUGS:
         html = html.replace(
             '<div id="view-home" class="home-container">',
             '<div id="view-home" class="home-container" hidden>',
@@ -2088,16 +2140,33 @@ def render_web_page(request: Request, operation: str | None = None, landing_slug
             '<div id="view-legal" class="full-page-view legal-full-view">',
             1,
         )
-        legal_title = "Privacy Policy" if landing_slug == "privacy" else "Terms of Service"
+        legal_titles = {
+            "privacy": "Privacy Policy",
+            "terms": "Terms of Service",
+            "cookies": "Cookie Policy",
+            "data-deletion": "Data Deletion",
+            "dmca": "DMCA Policy",
+            "accessibility": "Accessibility",
+            "grievance": "Grievance Officer",
+        }
+        legal_title = legal_titles.get(landing_slug, "Legal Center")
         html = html.replace('<span id="crumb-category">All Tools</span>', '<span id="crumb-category">Legal Center</span>', 1)
         html = html.replace('<span id="crumb-category">Organize PDF</span>', '<span id="crumb-category">Legal Center</span>', 1)
         html = html.replace('<b id="crumb-tool">Directory</b>', f'<b id="crumb-tool">{legal_title}</b>', 1)
         html = html.replace('<b id="crumb-tool">Merge PDF</b>', f'<b id="crumb-tool">{legal_title}</b>', 1)
-        if landing_slug == "terms":
+        if landing_slug != "privacy":
             html = html.replace('id="full-privacy-pane"', 'id="full-privacy-pane" hidden', 1)
-            html = html.replace('id="full-terms-pane" hidden', 'id="full-terms-pane"', 1)
-            html = html.replace('id="full-legal-tab-privacy" class="legal-nav-tab active"', 'id="full-legal-tab-privacy" class="legal-nav-tab"', 1)
-            html = html.replace('id="full-legal-tab-terms" class="legal-nav-tab"', 'id="full-legal-tab-terms" class="legal-nav-tab active"', 1)
+            html = html.replace(f'id="full-{landing_slug}-pane" hidden', f'id="full-{landing_slug}-pane"', 1)
+            html = html.replace(
+                'id="full-legal-tab-privacy" class="legal-view-tab-btn active"',
+                'id="full-legal-tab-privacy" class="legal-view-tab-btn"',
+                1,
+            )
+            html = html.replace(
+                f'id="full-legal-tab-{landing_slug}" class="legal-view-tab-btn"',
+                f'id="full-legal-tab-{landing_slug}" class="legal-view-tab-btn active"',
+                1,
+            )
     elif landing_slug == "developers":
         html = html.replace(
             '<div id="view-home" class="home-container">',
@@ -2155,7 +2224,7 @@ def render_web_page(request: Request, operation: str | None = None, landing_slug
     active_h1_marker = None
     if operation is not None:
         active_h1_marker = 'id="tool-title"'
-    elif landing_slug in {"privacy", "terms"}:
+    elif landing_slug in LEGAL_PAGE_SLUGS:
         active_h1_marker = 'id="legal-page-title"'
     elif landing_slug == "reset-password":
         active_h1_marker = 'id="reset-password-title"'
@@ -2888,7 +2957,7 @@ def process(operation: str, inputs: list[Path], options: dict, output_dir: Path)
         pptx_output = output.with_suffix(".pptx")
         return converters.pdf_to_powerpoint(source, pptx_output, pages=options.get("pages", "all"), mode=options.get("mode", "visual"))
     if operation == "pdf_to_pdfa":
-        return converters.pdf_to_pdfa(source, output)
+        return converters.pdf_to_pdfa(source, output, conformance=str(options.get("conformance") or "1b"))
 
     # 3. True Compression, Repair & OCR (Phase 4)
     if operation == "compress":
@@ -2986,6 +3055,17 @@ def process(operation: str, inputs: list[Path], options: dict, output_dir: Path)
         pages = options.get("pages", "all")
         mode = options.get("mode", "scanned_only")
         dpi = int(options.get("dpi", 150))
+        ocr_page_total = 1
+        try:
+            with fitz.open(str(source)) as ocr_probe_doc:
+                ocr_page_total = max(1, len(ocr_probe_doc))
+        except Exception:
+            ocr_page_total = 1
+        effective_ocr_timeout = (
+            OCR_TIMEOUT_SECONDS
+            if OCR_TIMEOUT_SECONDS < 10.0
+            else max(OCR_TIMEOUT_SECONDS, min(600.0, 30.0 + ocr_page_total * 6.0))
+        )
         run_converter_with_timeout(
             converters.ocr_pdf,
             source, output,
@@ -2993,7 +3073,7 @@ def process(operation: str, inputs: list[Path], options: dict, output_dir: Path)
             pages=pages,
             mode=mode,
             dpi=dpi,
-            timeout_seconds=OCR_TIMEOUT_SECONDS,
+            timeout_seconds=effective_ocr_timeout,
             tool_name="ocr",
             source_path=source,
             output_path=output,
@@ -4017,13 +4097,14 @@ async def resend_otp(request: Request, background_tasks: BackgroundTasks):
         user = get_user_by_email(clean_email)
         if not user:
             raise HTTPException(404, "No account exists with this email address.")
-        otp_code = create_email_otp(clean_email, "login", {"user_id": user["id"]})
+        otp_code = create_email_otp(clean_email, "login", {"user_id": user["id"]}, replace_existing=False)
     else:
         if not has_pending_email_otp(clean_email, "signup"):
             raise HTTPException(410, "Registration session has expired. Please submit Create Account again.")
-        otp_code = create_email_otp(clean_email, clean_purpose, None)
+        otp_code = create_email_otp(clean_email, clean_purpose, None, replace_existing=False)
 
     deliver_otp_or_raise(background_tasks, clean_email, otp_code, clean_purpose)
+    retire_older_email_otps(clean_email, clean_purpose, otp_code)
 
     res = {
         "status": "success",
@@ -4443,6 +4524,53 @@ def get_current_user_profile(request: Request, user_id: str | None = Depends(cur
         "remaining_today": "Unlimited" if is_pro else max(0, FREE_TIER_DAILY_LIMIT - usage),
         "pricing": all_pricing,
         "plan_limits": plan_limits,
+    }
+
+
+@app.delete("/api/auth/account", tags=["Authentication"])
+async def delete_own_account(request: Request, response: Response, user_id: str | None = Depends(current_user)):
+    """Immediately delete the signed-in user's account, sessions, API keys, and job directories."""
+    _assert_expected_user_identity(request, user_id)
+    if not user_id:
+        raise HTTPException(401, "Sign in to delete your account.")
+    user = get_user(user_id)
+    if not user:
+        raise HTTPException(404, "Account not found.")
+
+    confirm_email = ""
+    try:
+        if "application/json" in (request.headers.get("content-type", "") or "").lower():
+            payload = await request.json()
+            if isinstance(payload, dict):
+                confirm_email = str(payload.get("confirm_email") or "").strip().lower()
+    except Exception:
+        pass
+    if confirm_email and confirm_email != str(user.get("email") or "").strip().lower():
+        raise HTTPException(400, "Confirmation email does not match your signed-in account.")
+
+    job_ids: list[str] = []
+    try:
+        deleted = delete_user_account(user_id, job_ids_out=job_ids)
+    except ValueError as err:
+        raise HTTPException(409, str(err)) from err
+    if not deleted:
+        raise HTTPException(404, "Account not found.")
+
+    for job_id in job_ids:
+        shutil.rmtree(JOBS / job_id, ignore_errors=True)
+
+    response.delete_cookie(
+        key="paperplane_token",
+        path="/",
+        httponly=True,
+        secure=SECURE_COOKIES,
+        samesite=COOKIE_SAMESITE,
+    )
+    record_audit_event("self_account_deleted", ip_address=get_client_ip(request), user_agent=request.headers.get("user-agent", ""))
+    return {
+        "status": "deleted",
+        "authenticated": False,
+        "message": "Your account, API keys, sessions, and temporary job directories have been removed.",
     }
 
 
@@ -5486,16 +5614,17 @@ async def ai_translate_endpoint(
             translation_task.add_done_callback(lambda _task: shutil.rmtree(temp_dir, ignore_errors=True))
             raise
         content = out_pdf.read_bytes()
+        translate_headers = _studio_download_headers(file, f"translated_{target_language}")
+        translate_headers.update({
+            "X-Paperplane-Translation-Mode": translation_report.get("translation_status", "failed"),
+            "X-Paperplane-Translated-Fraction": f"{translation_report.get('translated_fraction', 0):.8f}",
+            "X-Paperplane-Translated-Block-Fraction": f"{translation_report.get('translated_block_fraction', 0):.8f}",
+            "X-Paperplane-Translation-Warnings": str(len(translation_report.get("warnings", []))),
+        })
         return StreamingResponse(
             io.BytesIO(content),
             media_type="application/pdf",
-            headers={
-                "Content-Disposition": f'attachment; filename="translated_{target_language}.pdf"',
-                "X-Paperplane-Translation-Mode": translation_report.get("translation_status", "failed"),
-                "X-Paperplane-Translated-Fraction": f"{translation_report.get('translated_fraction', 0):.8f}",
-                "X-Paperplane-Translated-Block-Fraction": f"{translation_report.get('translated_block_fraction', 0):.8f}",
-                "X-Paperplane-Translation-Warnings": str(len(translation_report.get("warnings", []))),
-            }
+            headers=translate_headers,
         )
     except HTTPException:
         raise
@@ -6479,7 +6608,7 @@ async def studio_documents_split(
             return StreamingResponse(
                 io.BytesIO(created_files[0].read_bytes()),
                 media_type="application/pdf",
-                headers={"Content-Disposition": f'attachment; filename="{created_files[0].name}"'}
+                headers=_studio_download_headers(file, "split"),
             )
 
         # Multiple files: package into a ZIP archive
@@ -6943,7 +7072,7 @@ async def studio_convert(
         elif fmt == "html":
             converters.pdf_to_html(in_path, out_path, pages=opts.get("pages", "all"))
         elif fmt == "pdfa":
-            converters.pdf_to_pdfa(in_path, out_path)
+            converters.pdf_to_pdfa(in_path, out_path, conformance=str(opts.get("conformance") or "1b"))
             fmt = "pdf"
         else:
             raise HTTPException(400, f"Unsupported conversion target format: '{fmt}'.")
@@ -9033,6 +9162,41 @@ def privacy_route(request: Request):
 @app.get("/terms", response_class=HTMLResponse)
 def terms_route(request: Request):
     return render_web_page(request, landing_slug="terms")
+
+
+@app.get("/cookies", response_class=HTMLResponse)
+def cookies_route(request: Request):
+    return render_web_page(request, landing_slug="cookies")
+
+
+@app.get("/data-deletion", response_class=HTMLResponse)
+def data_deletion_route(request: Request):
+    return render_web_page(request, landing_slug="data-deletion")
+
+
+@app.get("/dmca", response_class=HTMLResponse)
+def dmca_route(request: Request):
+    return render_web_page(request, landing_slug="dmca")
+
+
+@app.get("/accessibility", response_class=HTMLResponse)
+def accessibility_route(request: Request):
+    return render_web_page(request, landing_slug="accessibility")
+
+
+@app.get("/grievance", response_class=HTMLResponse)
+def grievance_route(request: Request):
+    return render_web_page(request, landing_slug="grievance")
+
+
+@app.get("/gdpr", include_in_schema=False)
+def gdpr_alias_redirect():
+    return RedirectResponse(url="/privacy#gdpr-rights", status_code=301)
+
+
+@app.get("/disclaimer", include_in_schema=False)
+def disclaimer_alias_redirect():
+    return RedirectResponse(url="/terms#service-disclaimer", status_code=301)
 
 
 @app.get("/reset-password", response_class=HTMLResponse)

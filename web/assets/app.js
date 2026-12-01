@@ -518,6 +518,22 @@ window.persistPaperplaneStudioEdits = ({ immediate = false, suppressWarning = fa
   return Promise.resolve(false);
 };
 
+window.clearPaperplaneStudioUnsavedState = async () => {
+  clearTimeout(studioEditPersistTimer);
+  studioEditPersistTimer = null;
+  try { sessionStorage.removeItem(studioEditsSessionKey()); } catch { /* ignore */ }
+  try { sessionStorage.removeItem(studioUnsavedSessionKey()); } catch { /* ignore */ }
+  const srcFile = state.studio.srcFile;
+  try {
+    await writeLocalWork('studio-edits', {
+      version: 1,
+      source: srcFile ? studioSourceIdentity(srcFile) : null,
+      objects: [],
+      updatedAt: Date.now(),
+    });
+  } catch { /* ignore storage errors */ }
+};
+
 function fileFromLocalRecord(record) {
   const payload = record?.bytes || record?.blob;
   if (!payload) return null;
@@ -798,6 +814,14 @@ async function clearStudioPdf({ silent = false } = {}) {
 }
 
 let studioUndoTimer = null;
+let activeStudioPageUndoFn = null;
+window.triggerPaperplaneStudioPageUndo = () => {
+  if (typeof activeStudioPageUndoFn !== 'function') return false;
+  const fn = activeStudioPageUndoFn;
+  activeStudioPageUndoFn = null;
+  void fn();
+  return true;
+};
 window.showStudioUndoMutation = (previousFile, page, description, expectedCurrentFile, previousAnnotations = null) => {
   const banner = $('#studio-undo-banner');
   if (!banner) return;
@@ -809,7 +833,12 @@ window.showStudioUndoMutation = (previousFile, page, description, expectedCurren
   undo.type = 'button';
   undo.className = 'work-clear-btn';
   undo.textContent = 'Undo';
-  undo.addEventListener('click', async () => {
+  let ranUndo = false;
+  const executeUndo = async () => {
+    if (ranUndo) return;
+    ranUndo = true;
+    activeStudioPageUndoFn = null;
+    clearTimeout(studioUndoTimer);
     if (state.studio.srcFile !== expectedCurrentFile) {
       banner.hidden = true;
       showToast('Undo expired because the document changed again.', 'warning');
@@ -825,14 +854,21 @@ window.showStudioUndoMutation = (previousFile, page, description, expectedCurren
       banner.hidden = true;
       showToast('Last page action undone.', 'success');
     } else {
+      ranUndo = false;
+      activeStudioPageUndoFn = executeUndo;
       undo.disabled = false;
       undo.textContent = 'Retry undo';
       showToast('Undo could not restore the prior PDF. Try again before leaving Studio.', 'error', 7000);
     }
-  }, { once: true });
+  };
+  activeStudioPageUndoFn = executeUndo;
+  undo.addEventListener('click', executeUndo, { once: true });
   banner.append(copy, undo);
   banner.hidden = false;
-  studioUndoTimer = setTimeout(() => { banner.hidden = true; }, 30000);
+  studioUndoTimer = setTimeout(() => {
+    banner.hidden = true;
+    if (activeStudioPageUndoFn === executeUndo) activeStudioPageUndoFn = null;
+  }, 30000);
 };
 
 document.getElementById('studio-clear-work-btn')?.addEventListener('click', async () => {
@@ -1085,6 +1121,8 @@ function formatBytes(bytes) {
 }
 
 function showToast(message, type = 'success', duration = 3500) {
+  const upgradeModal = $('#upgrade-modal');
+  if (upgradeModal && !upgradeModal.hidden) return;
   const existing = $('.toast-notice');
   if (existing) existing.remove();
   const toast = document.createElement('div');
@@ -1098,6 +1136,15 @@ function showToast(message, type = 'success', duration = 3500) {
   toast.innerHTML = `<span style="font-weight: 700; font-size: 11px; padding: 1px 5px; border-radius: 3px; background: rgba(255,255,255,0.15);">${icon}</span> <span>${escapeHtml(message)}</span>`;
   document.body.appendChild(toast);
   const positionStudioToast = () => {
+    if (document.querySelector('.modal-backdrop:not([hidden])')) {
+      toast.style.left = '';
+      toast.style.right = '24px';
+      toast.style.top = '16px';
+      toast.style.bottom = '';
+      toast.style.width = '';
+      toast.style.maxWidth = '';
+      return;
+    }
     if (!document.body.classList.contains('studio-active') && !document.documentElement.classList.contains('studio-active')) return;
     const toolbar = $('.studio-toolbar');
     if (!toolbar) return;
@@ -1322,6 +1369,7 @@ function showUserErrorModal(title, message, options = {}) {
 function openUpgradeModal(contextMessage = '') {
   const modal = $('#upgrade-modal');
   if (!modal) return;
+  document.querySelectorAll('.toast-notice').forEach(el => el.remove());
   const alertEl = $('#upgrade-context-alert');
   if (alertEl) {
     if (contextMessage) {
@@ -1331,7 +1379,7 @@ function openUpgradeModal(contextMessage = '') {
       alertEl.hidden = true;
     }
   }
-  modal.style.zIndex = '1600';
+  modal.style.zIndex = '3600';
   modal.hidden = false;
 }
 
@@ -2163,14 +2211,14 @@ function switchWorkspaceView(view, extra = 'privacy', updateHistory = true, pres
     }
   } else if (view === 'legal') {
     if (crumbCat) crumbCat.textContent = 'Compliance';
-    const isTerms = extra === 'terms';
-    if (crumbTool) crumbTool.textContent = isTerms ? 'Terms of Service' : 'Privacy Policy';
-    document.title = `${isTerms ? 'Terms of Service' : 'Privacy Policy'} | Paperplane`;
-    switchFullLegalTab(extra);
+    const legalSlug = normalizeLegalTabSlug(extra);
+    const meta = LEGAL_TABS_META[legalSlug];
+    if (crumbTool) crumbTool.textContent = meta.crumb;
+    document.title = meta.pageTitle;
+    switchFullLegalTab(legalSlug, false);
     if (updateHistory && window.history.pushState) {
-      const targetPath = isTerms ? '/terms' : '/privacy';
-      if (window.location.pathname !== targetPath) {
-        window.history.pushState({ view: 'legal', extra }, '', targetPath);
+      if (window.location.pathname !== meta.path) {
+        window.history.pushState({ view: 'legal', extra: legalSlug }, '', meta.path);
       }
     }
   } else if (view === 'api-docs') {
@@ -3417,6 +3465,10 @@ async function checkAuthStatus({ explicitAuthTransition = false, fromOtherTab = 
     // Never overwrite the active session or paint a misleading Free 0/10 shell
     // when /api/auth/me only failed due to transient load/503 (ID 443, ID 452).
     if (hadError && !explicitUnauthenticated) {
+      if (!state.user?.authenticated && !hasInitializedTabAuth) {
+        renderAuthShell(data || { authenticated: false });
+        if (!data) setQuotaUnavailable();
+      }
       return;
     }
     clearAuthShellEmail();
@@ -3437,8 +3489,14 @@ async function checkAuthStatus({ explicitAuthTransition = false, fromOtherTab = 
       } catch { /* preserve last known count in updateBillingUI */ }
     }
     if (requestVersion !== authRequestVersion) return;
-    await setAuthenticatedWorkspaceUser(data, { explicitAuthTransition, fromOtherTab });
-    if (requestVersion === authRequestVersion) renderAuthShell(data);
+    renderAuthShell(data);
+    await Promise.race([
+      setAuthenticatedWorkspaceUser(data, { explicitAuthTransition, fromOtherTab }),
+      new Promise(resolve => setTimeout(resolve, 1500)),
+    ]);
+    if (requestVersion === authRequestVersion && state.user?.email !== (data?.authenticated ? data.email : null)) {
+      renderAuthShell(data);
+    }
   } catch (err) {
     hadError = true;
     console.warn('Paperplane auth status sync failed:', err);
@@ -4706,6 +4764,38 @@ async function renderStudioThumbnails() {
     await organizer.reorderPages(order);
   };
 
+  container.ondragover = e => {
+    if (!draggedFromPage) return;
+    e.preventDefault();
+  };
+  container.ondrop = async e => {
+    if (!draggedFromPage) return;
+    e.preventDefault();
+    const cards = Array.from(container.querySelectorAll('.thumb-card'));
+    cards.forEach(c => c.classList.remove('drag-over-top', 'drag-over-bottom'));
+    const directCard = e.target?.closest?.('#studio-thumbnails-container .thumb-card');
+    let targetCard = directCard;
+    if (!targetCard && cards.length) {
+      let bestDist = Infinity;
+      for (const candidate of cards) {
+        const rect = candidate.getBoundingClientRect();
+        const mid = rect.top + rect.height / 2;
+        const dist = Math.abs(e.clientY - mid);
+        if (dist < bestDist) {
+          bestDist = dist;
+          targetCard = candidate;
+        }
+      }
+    }
+    const from = draggedFromPage;
+    draggedFromPage = null;
+    if (!targetCard) return;
+    const targetPage = parseInt(targetCard.dataset.page || '0', 10);
+    const rect = targetCard.getBoundingClientRect();
+    const after = e.clientY > rect.top + rect.height / 2;
+    await commitSidebarReorder(from, targetPage, after);
+  };
+
   for (let i = 1; i <= state.studio.totalCount; i++) {
     const page = await state.studio.pdfDoc.getPage(i);
     const viewport = page.getViewport({ scale: 0.25 });
@@ -4713,7 +4803,7 @@ async function renderStudioThumbnails() {
     const card = document.createElement('div');
     card.className = `thumb-card ${i === state.studio.currentPage ? 'active' : ''}`;
     card.dataset.page = String(i);
-    card.draggable = true;
+    card.draggable = false;
 
     const thumbCanvas = document.createElement('canvas');
     thumbCanvas.width = viewport.width;
@@ -4733,86 +4823,73 @@ async function renderStudioThumbnails() {
     `;
     card.insertBefore(thumbCanvas, card.firstChild);
 
-    card.addEventListener('dragstart', e => {
-      draggedFromPage = i;
-      card.classList.add('dragging');
-      try {
-        e.dataTransfer.effectAllowed = 'move';
-        e.dataTransfer.setData('text/plain', String(i));
-      } catch { /* ignore dataTransfer restrictions */ }
-    });
-    card.addEventListener('dragover', e => {
-      if (!draggedFromPage || draggedFromPage === i) return;
-      e.preventDefault();
-      const rect = card.getBoundingClientRect();
-      const after = e.clientY > rect.top + rect.height / 2;
-      card.classList.toggle('drag-over-bottom', after);
-      card.classList.toggle('drag-over-top', !after);
-    });
-    card.addEventListener('dragleave', () => {
-      card.classList.remove('drag-over-top', 'drag-over-bottom');
-    });
-    card.addEventListener('drop', async e => {
-      e.preventDefault();
-      card.classList.remove('drag-over-top', 'drag-over-bottom');
-      const from = draggedFromPage || parseInt(e.dataTransfer?.getData('text/plain') || '0', 10);
-      draggedFromPage = null;
-      const rect = card.getBoundingClientRect();
-      const after = e.clientY > rect.top + rect.height / 2;
-      await commitSidebarReorder(from, i, after);
-    });
-    card.addEventListener('dragend', () => {
-      draggedFromPage = null;
-      card.classList.remove('dragging', 'drag-over-top', 'drag-over-bottom');
-      container.querySelectorAll('.thumb-card').forEach(c => c.classList.remove('drag-over-top', 'drag-over-bottom'));
-    });
+    let suppressNextClick = false;
+    let ptrDrag = null;
+    const findHitThumbCard = (clientX, clientY) => {
+      const direct = document.elementFromPoint(clientX, clientY)?.closest('#studio-thumbnails-container .thumb-card');
+      if (direct) return direct;
+      const cards = Array.from(container.querySelectorAll('.thumb-card'));
+      let best = null;
+      let bestDist = Infinity;
+      for (const candidate of cards) {
+        const rect = candidate.getBoundingClientRect();
+        const mid = rect.top + rect.height / 2;
+        const d = Math.abs(clientY - mid);
+        if (d < bestDist) {
+          bestDist = d;
+          best = candidate;
+        }
+      }
+      return best;
+    };
 
-    const gripBtn = card.querySelector('.thumb-grip');
-    if (gripBtn) {
-      let ptrDrag = null;
-      gripBtn.addEventListener('pointerdown', e => {
-        if (e.button !== undefined && e.button !== 0) return;
-        e.preventDefault();
-        e.stopPropagation();
-        ptrDrag = { pointerId: e.pointerId, fromPage: i, startY: e.clientY, startX: e.clientX, moved: false };
+    card.addEventListener('pointerdown', e => {
+      if (e.button !== undefined && e.button !== 0) return;
+      if (e.target.closest('.thumb-action-btn')) return;
+      if (e.target.closest('.thumb-grip')) e.preventDefault();
+      e.stopPropagation();
+      ptrDrag = { pointerId: e.pointerId, fromPage: i, startY: e.clientY, startX: e.clientX, moved: false };
+      try { card.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+    });
+    card.addEventListener('pointermove', e => {
+      if (!ptrDrag || e.pointerId !== ptrDrag.pointerId) return;
+      if (!ptrDrag.moved && Math.hypot(e.clientX - ptrDrag.startX, e.clientY - ptrDrag.startY) >= 5) {
+        ptrDrag.moved = true;
         card.classList.add('dragging');
-        try { gripBtn.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+      }
+      if (!ptrDrag.moved) return;
+      const hitCard = findHitThumbCard(e.clientX, e.clientY);
+      container.querySelectorAll('.thumb-card').forEach(c => {
+        if (c !== hitCard) c.classList.remove('drag-over-top', 'drag-over-bottom');
       });
-      gripBtn.addEventListener('pointermove', e => {
-        if (!ptrDrag || e.pointerId !== ptrDrag.pointerId) return;
-        if (!ptrDrag.moved && Math.hypot(e.clientX - ptrDrag.startX, e.clientY - ptrDrag.startY) >= 5) ptrDrag.moved = true;
-        if (!ptrDrag.moved) return;
-        const hitCard = document.elementFromPoint(e.clientX, e.clientY)?.closest('#studio-thumbnails-container .thumb-card');
-        container.querySelectorAll('.thumb-card').forEach(c => {
-          if (c !== hitCard) c.classList.remove('drag-over-top', 'drag-over-bottom');
-        });
-        if (hitCard && Number(hitCard.dataset.page) !== i) {
-          const rect = hitCard.getBoundingClientRect();
-          const after = e.clientY > rect.top + rect.height / 2;
-          hitCard.classList.toggle('drag-over-bottom', after);
-          hitCard.classList.toggle('drag-over-top', !after);
-        }
-      });
-      const finishGripDrag = async (e, cancelled = false) => {
-        if (!ptrDrag || e.pointerId !== ptrDrag.pointerId) return;
-        const activeDrag = ptrDrag;
-        ptrDrag = null;
-        card.classList.remove('dragging');
-        container.querySelectorAll('.thumb-card').forEach(c => c.classList.remove('drag-over-top', 'drag-over-bottom'));
-        if (gripBtn.hasPointerCapture?.(e.pointerId)) {
-          try { gripBtn.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
-        }
-        if (cancelled || !activeDrag.moved) return;
-        const hitCard = document.elementFromPoint(e.clientX, e.clientY)?.closest('#studio-thumbnails-container .thumb-card');
-        if (!hitCard) return;
-        const targetPage = parseInt(hitCard.dataset.page || '0', 10);
+      if (hitCard && Number(hitCard.dataset.page) !== i) {
         const rect = hitCard.getBoundingClientRect();
         const after = e.clientY > rect.top + rect.height / 2;
-        await commitSidebarReorder(activeDrag.fromPage, targetPage, after);
-      };
-      gripBtn.addEventListener('pointerup', e => finishGripDrag(e, false));
-      gripBtn.addEventListener('pointercancel', e => finishGripDrag(e, true));
-    }
+        hitCard.classList.toggle('drag-over-bottom', after);
+        hitCard.classList.toggle('drag-over-top', !after);
+      }
+    });
+    const finishCardDrag = async (e, cancelled = false) => {
+      if (!ptrDrag || e.pointerId !== ptrDrag.pointerId) return;
+      const activeDrag = ptrDrag;
+      ptrDrag = null;
+      card.classList.remove('dragging');
+      container.querySelectorAll('.thumb-card').forEach(c => c.classList.remove('drag-over-top', 'drag-over-bottom'));
+      if (card.hasPointerCapture?.(e.pointerId)) {
+        try { card.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+      }
+      if (cancelled || !activeDrag.moved) return;
+      suppressNextClick = true;
+      setTimeout(() => { suppressNextClick = false; }, 120);
+      const hitCard = findHitThumbCard(e.clientX, e.clientY);
+      if (!hitCard) return;
+      const targetPage = parseInt(hitCard.dataset.page || '0', 10);
+      const rect = hitCard.getBoundingClientRect();
+      const after = e.clientY > rect.top + rect.height / 2;
+      await commitSidebarReorder(activeDrag.fromPage, targetPage, after);
+    };
+    card.addEventListener('pointerup', e => finishCardDrag(e, false));
+    card.addEventListener('pointercancel', e => finishCardDrag(e, true));
 
     const rotateBtn = card.querySelector('.thumb-action-btn');
     if (rotateBtn) {
@@ -4824,7 +4901,7 @@ async function renderStudioThumbnails() {
     }
 
     card.onclick = (e) => {
-      if (e.target.closest('button')) return;
+      if (suppressNextClick || e.target.closest('button')) return;
       $$('.thumb-card').forEach(c => c.classList.remove('active'));
       card.classList.add('active');
       jumpToStudioPage(i);
@@ -5117,9 +5194,12 @@ $('#editor-redo-btn')?.addEventListener('click', () => {
 });
 
 // Clear canvas button
-$('#clear-canvas-btn')?.addEventListener('click', () => {
+$('#clear-canvas-btn')?.addEventListener('click', async () => {
   if (window.PaperplaneEditor) {
-    if (confirm('Clear all annotations on this page?')) {
+    const confirmed = window.confirmAction
+      ? await window.confirmAction('Clear all annotations on this page?', { confirmLabel: 'Clear page', danger: true })
+      : confirm('Clear all annotations on this page?');
+    if (confirmed) {
       window.PaperplaneEditor.clearPage(state.studio.currentPage);
     }
   }
@@ -5683,7 +5763,10 @@ function renderOptions() {
       { value: '72', label: '72 DPI (Web)' },
     ]);
   } else if (state.operation === 'pdf_to_pdfa') {
-    fields += selectField('conformance', 'PDF/A Conformance', ['PDF/A-1b (Archival standard)', 'PDF/A-2b (Modern vector)']);
+    fields += selectField('conformance', 'PDF/A Conformance', [
+      { value: '1b', label: 'PDF/A-1b (Archival standard)' },
+      { value: '2b', label: 'PDF/A-2b (Modern vector)' },
+    ]);
   } else if (state.operation === 'annotate') {
     fields += selectField('annot_type', 'Annotation Type', ['highlight', 'underline', 'strikeout', 'note', 'rect']);
     fields += field('page', 'Target Page Number', 'number', '1', '1', '999', '1');
@@ -6341,27 +6424,52 @@ async function prefillFormFieldsPanel(targetFile) {
       for (const field of form.getFields()) {
         const name = field.getName?.() || '';
         const ctor = field.constructor?.name || '';
-        let typeLabel = 'Text';
+        let ftName = '';
+        try {
+          const ftObj = field.acroField?.dict?.get?.(PDFLib.PDFName.of('FT'))
+            || field.acroField?.dict?.lookup?.(PDFLib.PDFName.of('FT'));
+          ftName = String(ftObj?.asString?.() || ftObj?.toString?.() || '').toUpperCase();
+        } catch { ftName = ''; }
+        const isCheck = Boolean(
+          (PDFLib.PDFCheckBox && field instanceof PDFLib.PDFCheckBox)
+          || typeof field.isChecked === 'function'
+          || /CheckBox/i.test(ctor)
+        );
+        const isRadio = !isCheck && Boolean(
+          (PDFLib.PDFRadioGroup && field instanceof PDFLib.PDFRadioGroup)
+          || /RadioGroup/i.test(ctor)
+          || (ftName === '/BTN' && typeof field.getOptions === 'function' && typeof field.getSelected === 'function')
+        );
+        const isDropdown = !isCheck && !isRadio && Boolean(
+          (PDFLib.PDFDropdown && field instanceof PDFLib.PDFDropdown)
+          || /Dropdown/i.test(ctor)
+          || (ftName === '/CH' && !/OptionList/i.test(ctor))
+        );
+        const isOptionList = !isCheck && !isRadio && !isDropdown && Boolean(
+          (PDFLib.PDFOptionList && field instanceof PDFLib.PDFOptionList)
+          || /OptionList/i.test(ctor)
+        );
+        let typeLabel = 'TEXT';
         let sample = '';
-        if (/CheckBox/i.test(ctor)) {
-          typeLabel = 'Checkbox';
+        if (isCheck) {
+          typeLabel = 'CHECKBOX';
           try { sample = Boolean(field.isChecked?.()); } catch { sample = false; }
-        } else if (/Dropdown/i.test(ctor)) {
-          typeLabel = 'Dropdown';
+        } else if (isDropdown) {
+          typeLabel = 'DROPDOWN';
           try {
             const sel = field.getSelected?.();
             const opts = field.getOptions?.();
             sample = (Array.isArray(sel) && sel[0]) || (Array.isArray(opts) && opts[0]) || '';
           } catch { sample = ''; }
-        } else if (/RadioGroup/i.test(ctor)) {
-          typeLabel = 'Radio';
+        } else if (isRadio) {
+          typeLabel = 'RADIO';
           try {
             const sel = field.getSelected?.();
             const opts = field.getOptions?.();
             sample = sel || (Array.isArray(opts) && opts[0]) || '';
           } catch { sample = ''; }
-        } else if (/OptionList/i.test(ctor)) {
-          typeLabel = 'List';
+        } else if (isOptionList) {
+          typeLabel = 'LIST';
           try {
             const sel = field.getSelected?.();
             const opts = field.getOptions?.();
@@ -6387,8 +6495,8 @@ async function prefillFormFieldsPanel(targetFile) {
             for (const annot of annots || []) {
               if (annot?.subtype !== 'Widget' || !annot.fieldName) continue;
               const ft = String(annot.fieldType || 'Tx');
-              const typeLabel = ft === 'Btn' ? (annot.radioButton ? 'Radio' : 'Checkbox') : ft === 'Ch' ? 'Dropdown' : 'Text';
-              const sample = typeLabel === 'Checkbox' ? Boolean(annot.checkBox && annot.fieldValue && annot.fieldValue !== 'Off') : (annot.fieldValue || '');
+              const typeLabel = ft === 'Btn' ? (annot.radioButton ? 'RADIO' : 'CHECKBOX') : ft === 'Ch' ? 'DROPDOWN' : 'TEXT';
+              const sample = typeLabel === 'CHECKBOX' ? Boolean(annot.checkBox && annot.fieldValue && annot.fieldValue !== 'Off') : (annot.fieldValue || '');
               recordField(annot.fieldName, typeLabel, sample);
             }
           }
@@ -6967,8 +7075,21 @@ $('#cloud-form').onsubmit = async e => {
 // Progress Animation & Job Execution
 // ----------------------------------------------------------------------
 
-function updateProgress(step, percent, title) {
+function revealDeskProgressCard() {
+  const card = $('#progress-card');
+  if (!card) return null;
+  const wasHidden = card.hidden;
   $('#progress-card').hidden = false;
+  if (wasHidden) {
+    requestAnimationFrame(() => {
+      card.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+    });
+  }
+  return card;
+}
+
+function updateProgress(step, percent, title) {
+  revealDeskProgressCard();
   const stepLabels = state.clientSideMode
     ? ['Read files locally', 'Process in browser', 'Prepare output', 'Ready']
     : ['Upload files', 'Process on server', 'Prepare download', 'Ready'];
@@ -6997,9 +7118,8 @@ let deskAiRequestTimedOut = false;
 let deskWorkflowEpoch = 0;
 
 function updateAiWorkflowProgress(message, percent = null) {
-  const card = $('#progress-card');
+  const card = revealDeskProgressCard();
   if (!card) return;
-  card.hidden = false;
   card.classList.add('ai-workflow-progress');
   $('#progress-status-title').textContent = message;
   const numericPercent = Number(percent);
@@ -8863,7 +8983,7 @@ async function processClientSide(isCurrent = () => true) {
     const warning = target && blob.size > target
       ? 'Could only reach ' + (blob.size / 1024).toFixed(1) + ' KB at minimum quality.'
       : '';
-    showLocalPhotoResult(blob, file.name.replace(/\.[^.]+$/, '') + '-compressed.jpg', canvas, warning);
+    showLocalPhotoResult(blob, file.name.replace(/\.[^.]+$/, '') + '_compressed.jpg', canvas, warning);
     return;
   }
 
@@ -8903,7 +9023,7 @@ async function processClientSide(isCurrent = () => true) {
     }
     const canvas = targetW && targetH ? fitPhoto(img, finalW, finalH) : drawPhoto(img, finalW, finalH);
     showLocalPhotoResult(await encodePhoto(canvas, 0, 0.92),
-      file.name.replace(/\.[^.]+$/, '') + '-resized.jpg', canvas);
+      file.name.replace(/\.[^.]+$/, '') + '_resized.jpg', canvas);
     return;
   }
 
@@ -8937,7 +9057,8 @@ async function processClientSide(isCurrent = () => true) {
       ctx.drawImage(image, sum(widths.slice(0, index % columns)),
         sum(heights.slice(0, Math.floor(index / columns))));
     });
-    showLocalPhotoResult(await encodePhoto(canvas, 0, 0.9), 'merged-photos.jpg', canvas);
+    const firstStem = (selectedFiles[0]?.name || 'photos').replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^[._-]+|[._-]+$/g, '') || 'photos';
+    showLocalPhotoResult(await encodePhoto(canvas, 0, 0.9), `${firstStem}_merged.jpg`, canvas);
     return;
   }
 
@@ -11250,6 +11371,73 @@ async function handleGoogleCodeCallback(response) {
   await completeGoogleAuthPayload({ code: response.code });
 }
 
+// Self-Service Account Deletion Handler
+const deleteAccountBtn = $('#settings-delete-account-btn');
+if (deleteAccountBtn) {
+  deleteAccountBtn.onclick = async () => {
+    if (!state.user?.authenticated) {
+      showToast('Sign in to delete your account.', 'warning');
+      return;
+    }
+    const confirmInput = $('#settings-delete-confirm-email');
+    const msgEl = $('#settings-delete-account-msg');
+    if (msgEl) { msgEl.hidden = true; msgEl.textContent = ''; }
+    const typedEmail = String(confirmInput?.value || '').trim().toLowerCase();
+    const expectedEmail = String(state.user.email || '').trim().toLowerCase();
+    if (!typedEmail || typedEmail !== expectedEmail) {
+      if (msgEl) {
+        msgEl.className = 'result-card error';
+        msgEl.textContent = `Enter your signed-in email (${state.user.email}) to confirm permanent deletion.`;
+        msgEl.hidden = false;
+      }
+      confirmInput?.focus();
+      return;
+    }
+    const confirmed = window.confirmAction
+      ? await window.confirmAction('Permanently delete your Paperplane account, API keys, active sessions, and temporary job directories? This cannot be undone.', { confirmLabel: 'Delete Account Permanently', danger: true })
+      : confirm('Permanently delete your Paperplane account? This cannot be undone.');
+    if (!confirmed) return;
+
+    deleteAccountBtn.disabled = true;
+    const origText = deleteAccountBtn.textContent;
+    deleteAccountBtn.textContent = 'Deleting Account…';
+    try {
+      const resp = await paperplaneNativeFetch('/api/auth/account', {
+        method: 'DELETE',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', ...withExpectedUserHeaders('/api/auth/account') },
+        body: JSON.stringify({ confirm_email: typedEmail }),
+      });
+      const payload = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(payload.detail || 'Could not delete account.');
+      authRequestVersion += 1;
+      await clearStudioWorkspace().catch(() => {});
+      clearAuthShellEmail();
+      state.billing = null;
+      state.dailyUsage = 0;
+      if (confirmInput) confirmInput.value = '';
+      try { localStorage.removeItem('paperplane_token'); } catch { /* ignore */ }
+      await setAuthenticatedWorkspaceUser(null);
+      renderAuthShell(null);
+      closeSettingsModal();
+      broadcastAuthChange();
+      switchWorkspaceView('home');
+      await checkAuthStatus({ explicitAuthTransition: true });
+      showToast('Your account and temporary job files have been deleted.', 'success', 6000);
+    } catch (err) {
+      if (msgEl) {
+        msgEl.className = 'result-card error';
+        msgEl.textContent = err.message || 'Could not delete account.';
+        msgEl.hidden = false;
+      }
+      showToast(err.message || 'Could not delete account.', 'error');
+    } finally {
+      deleteAccountBtn.disabled = false;
+      deleteAccountBtn.textContent = origText;
+    }
+  };
+}
+
 // Secure Logout Handler
 const signoutBtn = $('#settings-signout-btn');
 if (signoutBtn) {
@@ -12248,20 +12436,75 @@ async function handleCashfreeReturn() {
 }
 
 // --------------------------------------------------------------------------
-// Full-Screen Legal Center Controller (Privacy Policy & Terms of Service)
+// Full-Screen Legal Center Controller (Compliance & Policy Pages)
 // --------------------------------------------------------------------------
-function switchFullLegalTab(tab = 'privacy') {
-  const isPrivacy = tab === 'privacy';
-  if (state.activeView === 'legal') document.title = `${isPrivacy ? 'Privacy Policy' : 'Terms of Service'} | Paperplane`;
-    const legalTitle = $('#legal-page-title');
-    if (legalTitle) legalTitle.textContent = isPrivacy ? 'Paperplane Privacy Policy & Data Protection' : 'Terms of Service';
-  $('#full-legal-tab-privacy')?.classList.toggle('active', isPrivacy);
-  $('#full-legal-tab-terms')?.classList.toggle('active', !isPrivacy);
-  if ($('#full-privacy-pane')) $('#full-privacy-pane').hidden = !isPrivacy;
-  if ($('#full-terms-pane')) $('#full-terms-pane').hidden = isPrivacy;
+const LEGAL_TABS_META = {
+  privacy: {
+    pageTitle: 'Privacy Policy | Paperplane',
+    heading: 'Paperplane Privacy Policy & Data Protection',
+    crumb: 'Privacy Policy',
+    path: '/privacy',
+  },
+  terms: {
+    pageTitle: 'Terms of Service | Paperplane',
+    heading: 'Terms of Service',
+    crumb: 'Terms of Service',
+    path: '/terms',
+  },
+  cookies: {
+    pageTitle: 'Cookie Policy | Paperplane',
+    heading: 'Cookie Policy & Browser Storage Disclosure',
+    crumb: 'Cookie Policy',
+    path: '/cookies',
+  },
+  'data-deletion': {
+    pageTitle: 'Data Deletion & Account Removal | Paperplane',
+    heading: 'Data Deletion & Account Removal',
+    crumb: 'Data Deletion',
+    path: '/data-deletion',
+  },
+  dmca: {
+    pageTitle: 'DMCA & Copyright Policy | Paperplane',
+    heading: 'DMCA & Copyright Policy',
+    crumb: 'DMCA Policy',
+    path: '/dmca',
+  },
+  accessibility: {
+    pageTitle: 'Accessibility Statement | Paperplane',
+    heading: 'Accessibility Statement',
+    crumb: 'Accessibility',
+    path: '/accessibility',
+  },
+  grievance: {
+    pageTitle: 'Grievance Officer & Nodal Contact | Paperplane',
+    heading: 'Grievance Officer & Nodal Contact',
+    crumb: 'Grievance Officer',
+    path: '/grievance',
+  },
+};
+
+function normalizeLegalTabSlug(tab = 'privacy') {
+  const clean = String(tab || 'privacy').toLowerCase().trim();
+  return Object.prototype.hasOwnProperty.call(LEGAL_TABS_META, clean) ? clean : 'privacy';
+}
+
+function switchFullLegalTab(tab = 'privacy', updateUrl = false) {
+  const slug = normalizeLegalTabSlug(tab);
+  const meta = LEGAL_TABS_META[slug];
+  if (state.activeView === 'legal') document.title = meta.pageTitle;
+  const legalTitle = $('#legal-page-title');
+  if (legalTitle) legalTitle.textContent = meta.heading;
+  Object.keys(LEGAL_TABS_META).forEach(key => {
+    $(`#full-legal-tab-${key}`)?.classList.toggle('active', key === slug);
+    const pane = $(`#full-${key}-pane`);
+    if (pane) pane.hidden = key !== slug;
+  });
   const crumbTool = $('#crumb-tool');
   if (crumbTool && state.activeView === 'legal') {
-    crumbTool.textContent = isPrivacy ? 'Privacy Policy' : 'Terms of Service';
+    crumbTool.textContent = meta.crumb;
+  }
+  if (updateUrl && state.activeView === 'legal' && window.history.pushState && window.location.pathname !== meta.path) {
+    window.history.pushState({ view: 'legal', extra: slug }, '', meta.path);
   }
 }
 
@@ -12270,8 +12513,44 @@ if ($('#legal-back-btn')) $('#legal-back-btn').onclick = () => switchWorkspaceVi
 if ($('#api-docs-back-btn')) $('#api-docs-back-btn').onclick = () => switchWorkspaceView('home');
 
 // Legal view tabs
-if ($('#full-legal-tab-privacy')) $('#full-legal-tab-privacy').onclick = () => switchFullLegalTab('privacy');
-if ($('#full-legal-tab-terms')) $('#full-legal-tab-terms').onclick = () => switchFullLegalTab('terms');
+Object.keys(LEGAL_TABS_META).forEach(key => {
+  const btn = $(`#full-legal-tab-${key}`);
+  if (btn) btn.onclick = () => switchFullLegalTab(key, true);
+});
+document.querySelectorAll('[data-legal-nav]').forEach(link => {
+  link.addEventListener('click', e => {
+    e.preventDefault();
+    switchWorkspaceView('legal', link.dataset.legalNav || 'privacy');
+  });
+});
+if ($('#legal-delete-account-btn')) {
+  $('#legal-delete-account-btn').onclick = () => {
+    if (state.user?.authenticated) {
+      openSettingsModal('account');
+      setTimeout(() => $('#settings-delete-account-card')?.scrollIntoView?.({ behavior: 'smooth', block: 'center' }), 80);
+    } else {
+      showToast('Sign in first to access Settings -> Delete My Account.', 'info', 4500);
+      openAuthModal('login');
+    }
+  };
+}
+
+// Dismissible Cookie Notice Banner
+const COOKIE_NOTICE_KEY = 'paperplane-cookie-notice-v1';
+const cookieBanner = $('#cookie-consent-banner');
+if (cookieBanner) {
+  let cookieAccepted = false;
+  try { cookieAccepted = localStorage.getItem(COOKIE_NOTICE_KEY) === 'accepted'; } catch { /* ignore */ }
+  cookieBanner.hidden = cookieAccepted;
+  $('#cookie-banner-accept-btn')?.addEventListener('click', () => {
+    try { localStorage.setItem(COOKIE_NOTICE_KEY, 'accepted'); } catch { /* ignore */ }
+    cookieBanner.hidden = true;
+  });
+  cookieBanner.querySelector('.cookie-banner-link')?.addEventListener('click', e => {
+    e.preventDefault();
+    switchWorkspaceView('legal', 'cookies');
+  });
+}
 
 // Global footer links
 if ($('#footer-link-developers')) $('#footer-link-developers').onclick = () => switchWorkspaceView('api-docs');
@@ -12618,9 +12897,13 @@ function handleInitialRouting() {
     checkPasswordResetUrl();
   }
 
-  if (path.includes('terms') || urlParams.get('legal') === 'terms' || urlParams.get('tab') === 'terms') {
+  if (Object.prototype.hasOwnProperty.call(LEGAL_TABS_META, pathSlug)) {
+    setInitialView('legal', pathSlug);
+  } else if (urlParams.get('legal') && Object.prototype.hasOwnProperty.call(LEGAL_TABS_META, urlParams.get('legal'))) {
+    setInitialView('legal', urlParams.get('legal'));
+  } else if (path.includes('terms') || urlParams.get('tab') === 'terms') {
     setInitialView('legal', 'terms');
-  } else if (path.includes('privacy') || urlParams.get('legal') === 'privacy' || urlParams.get('view') === 'legal') {
+  } else if (path.includes('privacy') || urlParams.get('view') === 'legal') {
     setInitialView('legal', 'privacy');
   } else if (path.includes('reset-password')) {
     checkPasswordResetUrl();
@@ -12689,7 +12972,9 @@ window.addEventListener('popstate', e => {
   const path = window.location.pathname.toLowerCase();
   const pathSlug = path.replace(/^\/+|\/+$/g, '');
   const urlParams = new URLSearchParams(window.location.search);
-  if (path.includes('terms')) {
+  if (Object.prototype.hasOwnProperty.call(LEGAL_TABS_META, pathSlug)) {
+    switchWorkspaceView('legal', pathSlug, false);
+  } else if (path.includes('terms')) {
     switchWorkspaceView('legal', 'terms', false);
   } else if (path.includes('privacy')) {
     switchWorkspaceView('legal', 'privacy', false);

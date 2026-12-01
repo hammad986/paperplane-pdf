@@ -104,7 +104,8 @@ function zipPages(files, extension = 'pdf', pageNumbers = null) {
 
 function outputFilenameFromSource(options, suffix, ext = 'pdf') {
   const rawName = String(options?.originalFilename || '').replace(/\\/g, '/').split('/').pop() || '';
-  const stem = rawName.replace(/\.[^/.]+$/, '').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^[._-]+|[._-]+$/g, '') || 'document';
+  const cleaned = rawName.replace(/^(?:\d{1,4}[-_])?(?:[0-9a-fA-F]{16,32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})[_-]+/, '');
+  const stem = (cleaned || rawName).replace(/\.[^/.]+$/, '').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^[._-]+|[._-]+$/g, '') || 'document';
   return `${stem}_${suffix}.${ext}`;
 }
 

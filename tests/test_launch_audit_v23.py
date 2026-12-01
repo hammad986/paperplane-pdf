@@ -53,7 +53,7 @@ def test_mobile_result_download_has_touch_target_and_fresh_stylesheet_cache_key(
     assert "#result.result-card {" in styles
     assert "flex-direction: column;" in styles
     assert "#result .result-actions > * {" in styles
-    assert "/assets/styles.css?v=108" in html
+    assert "/assets/styles.css?v=109" in html
     assert ".ai-chat-header #ai-chat-clear-btn {" in styles
     assert "min-height: 36px;" in styles
 
@@ -101,7 +101,7 @@ def test_mobile_workspace_navigation_uses_short_visible_labels_with_full_accessi
     assert '<span>AI</span>' in nav
     assert '<span>Apps</span>' in nav
     assert '<span>AI Intelligence</span>' not in nav
-    assert "paperplane-shell-v264" in service_worker
+    assert "paperplane-shell-v265" in service_worker
 
 
 def test_mobile_workspace_pill_uses_compact_labels_and_full_accessible_names():
@@ -135,8 +135,8 @@ def test_ai_document_bar_discloses_distinct_studio_copy_page_count():
     index_html = (root / "web" / "index.html").read_text(encoding="utf-8")
     service_worker = (root / "web" / "assets" / "service-worker.js").read_text(encoding="utf-8")
     assert "AI copy: ${pdf.numPages} pages · Studio copy: ${studioPages} pages" in app_js
-    assert "/assets/app.js?v=261" in index_html
-    assert "'/assets/app.js?v=261'" in service_worker
+    assert "/assets/app.js?v=262" in index_html
+    assert "'/assets/app.js?v=262'" in service_worker
 
 
 def test_studio_footer_visibility_rechecks_after_document_load_establishes_scroll_range():
@@ -984,8 +984,9 @@ def test_mobile_scan_and_installable_web_app_contracts():
 
 def test_legal_spa_navigation_updates_page_title():
     app_js=(Path(__file__).resolve().parents[1]/"web"/"assets"/"app.js").read_text(encoding="utf-8")
-    assert "document.title = `${isTerms ? 'Terms of Service' : 'Privacy Policy'} | Paperplane`" in app_js
-    assert "if (state.activeView === 'legal') document.title = `${isPrivacy ? 'Privacy Policy' : 'Terms of Service'} | Paperplane`" in app_js
+    assert "if (state.activeView === 'legal') document.title = meta.pageTitle;" in app_js
+    for key in ("privacy", "terms", "cookies", "data-deletion", "dmca", "accessibility", "grievance"):
+        assert f"'{key}'" in app_js or f"{key}:" in app_js
 
 
 def test_translate_restart_preserves_selected_target_language():
@@ -1668,16 +1669,23 @@ def test_compress_pdf_downsamples_soft_mask_images_without_losing_transparency(t
 
 def test_launch_gating_legal_and_support_routes_are_present_and_honest():
     client = TestClient(server.app)
+    for route in ("/privacy", "/terms", "/refund", "/contact", "/cookies", "/data-deletion", "/dmca", "/accessibility", "/grievance"):
+        resp = client.get(route)
+        assert resp.status_code == 200, route
+        lowered = resp.text.lower()
+        assert "draft —" not in lowered
+        assert "owner review required" not in lowered
+        assert "the owner must confirm" not in lowered
+        assert "owner confirms mailbox" not in lowered
+        assert "response expectation" not in lowered
     privacy = client.get("/privacy")
-    assert privacy.status_code == 200
-    assert "Draft — owner review required" in privacy.text
-    assert "AI provider configured for this deployment" in privacy.text
-    assert "At-rest encryption" in privacy.text
+    assert "gdpr" in privacy.text.lower() and "dpdp" in privacy.text.lower()
     assert "never used to train" not in privacy.text.lower()
-    for path, marker in (("/refund", "DRAFT"), ("/contact", "response expectation"), ("/status", "No live uptime monitor")):
-        response = client.get(path)
-        assert response.status_code == 200
-        assert marker.lower() in response.text.lower()
+    status = client.get("/status")
+    assert status.status_code == 200 and "no live uptime monitor" in status.text.lower()
+    for alias, target in (("/gdpr", "/privacy#gdpr-rights"), ("/disclaimer", "/terms#service-disclaimer")):
+        redir = client.get(alias, follow_redirects=False)
+        assert redir.status_code == 301 and redir.headers["location"] == target
     tool = client.get("/merge-pdf")
     assert "/pricing#pricing-limits-table" in tool.text
 
@@ -1937,8 +1945,8 @@ def test_scan_to_pdf_local_path_declares_enhancement_limit_and_size_safety():
     assert "pageWidth = image.naturalWidth * 72 / 200" in app_js
     assert_current_app_script_reference(index_html)
     assert re.search(r"paperplane-shell-v\d+", worker)
-    assert "'/assets/styles.css?v=108'" in worker
-    assert 'href="/assets/styles.css?v=108"' in index_html
+    assert "'/assets/styles.css?v=109'" in worker
+    assert 'href="/assets/styles.css?v=109"' in index_html
     assert "'/assets/styles.css?v=51'" not in worker
 
 
@@ -1969,11 +1977,11 @@ def test_grayscale_pdf_supports_bounded_browser_local_rendering_and_preserves_gr
     assert "32_000_000" in grayscale and "64 * 1024 * 1024" in grayscale
     assert "Unlock it before converting to grayscale" in grayscale
     assert "grayscale_pages" in worker and "result.embedPng(files[index])" in worker
-    assert "local_pdf_worker.js?v=36" in runtime
+    assert "local_pdf_worker.js?v=37" in runtime
     assert "Grayscale PDF" in index_html and "searchable text" in index_html
     assert_current_app_script_reference(index_html)
     assert re.search(r"paperplane-shell-v\d+", service_worker)
-    assert "'/assets/local_pdf_worker.js?v=36'" in service_worker
+    assert "'/assets/local_pdf_worker.js?v=37'" in service_worker
     assert "menuBtn.onclick = () => sidebar?.classList.contains('mobile-open')" in app_js
 
 
@@ -2263,13 +2271,13 @@ def test_pdf_to_text_forms_flatten_metadata_page_numbers_and_crop_are_zero_uploa
     assert "if (operation === 'metadata')" in app_js and "options[key] = value" in app_js
     assert "PDF-to-Text" in index_html
     assert all(label in index_html for label in ("Fill PDF Forms", "Flatten PDF forms", "Edit PDF Metadata", "Page Numbers", "Crop PDF"))
-    assert "local_pdf_worker.js?v=36" in (root / "web/assets/pdf_runtime.js").read_text(encoding="utf-8")
-    assert 'src="/assets/pdf_runtime.js?v=32"' in index_html
+    assert "local_pdf_worker.js?v=37" in (root / "web/assets/pdf_runtime.js").read_text(encoding="utf-8")
+    assert 'src="/assets/pdf_runtime.js?v=33"' in index_html
     assert_current_app_script_reference(index_html)
-    assert 'src="/assets/page_organizer.js?v=30"' in index_html
+    assert 'src="/assets/page_organizer.js?v=31"' in index_html
     assert re.search(r"paperplane-shell-v\d+", service_worker)
     assert_current_app_asset_cached(service_worker)
-    assert "'/assets/page_organizer.js?v=30'" in service_worker
+    assert "'/assets/page_organizer.js?v=31'" in service_worker
 
 
 def test_annotate_has_guarded_browser_local_text_markup_path():
@@ -2286,7 +2294,7 @@ def test_annotate_has_guarded_browser_local_text_markup_path():
     assert "PDFName.of('Highlight')" in worker or "Subtype: PDFName.of(subtype)" in worker
     assert "QuadPoints" in worker and "page.node.addAnnot" in worker
     assert "50 * 1024 * 1024" in app_js and "50000" in app_js
-    assert "'/assets/styles.css?v=108'" in service_worker
+    assert "'/assets/styles.css?v=109'" in service_worker
 
 
 def test_studio_more_tools_menu_escapes_scrolling_ribbon_and_bounds_to_viewport():
@@ -2390,7 +2398,7 @@ def test_offline_shell_precaches_pdf_dependencies_for_browser_local_processing()
         "'/assets/pdf.min.js'",
         "'/assets/pdf.worker.min.js'",
         "'/assets/pdf-lib.min.js'",
-        "'/assets/local_pdf_worker.js?v=36'",
+        "'/assets/local_pdf_worker.js?v=37'",
     ))
 
 
@@ -2428,7 +2436,7 @@ def test_forms_and_security_audit_show_structured_free_tier_limit_message():
     assert "window.openUpgradeModal?.(message)" in source
     assert "throw await studioRequestError(resp, 'Form analysis')" in source
     assert "throw await studioRequestError(resp, 'Security inspection')" in source
-    assert "/assets/security_forms.js?v=6.2.9" in index_html
+    assert "/assets/security_forms.js?v=6.3.0" in index_html
 
 
 def test_pdf_to_word_browser_path_builds_disclosed_text_first_docx():
@@ -2459,8 +2467,8 @@ def test_ai_empty_document_context_topbar_does_not_reserve_blank_height():
     assert ".ai-studio-topbar:has(#ai-active-doc-bar[hidden])" in styles
     assert "min-height: 0 !important" in styles
     assert ".ai-engine-notice-bar" in styles
-    assert 'href="/assets/styles.css?v=108"' in index_html
-    assert "'/assets/styles.css?v=108'" in service_worker
+    assert 'href="/assets/styles.css?v=109"' in index_html
+    assert "'/assets/styles.css?v=109'" in service_worker
     assert re.search(r"const CACHE_NAME = 'paperplane-shell-v\d+'", service_worker)
 
 
@@ -2765,8 +2773,8 @@ def test_phone_tool_desk_hides_redundant_quick_steps():
     service_worker = (root / "web" / "assets" / "service-worker.js").read_text(encoding="utf-8")
     assert "#view-tool-desk-directory .tool-desk-quick-steps { display: none; }" in styles
     assert "@media (max-width: 600px)" in styles
-    assert 'href="/assets/styles.css?v=108"' in index_html
-    assert "'/assets/styles.css?v=108'" in service_worker
+    assert 'href="/assets/styles.css?v=109"' in index_html
+    assert "'/assets/styles.css?v=109'" in service_worker
     assert re.search(r"paperplane-shell-v\d+", service_worker)
 
 

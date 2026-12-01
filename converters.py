@@ -1865,8 +1865,9 @@ def pdfa_dependency_issue() -> str | None:
     return None
 
 
-def pdf_to_pdfa(source: Path, output: Path) -> Path:
-    """Convert to PDF/A-1b with Ghostscript; never relabel an ordinary PDF as archival."""
+def pdf_to_pdfa(source: Path, output: Path, conformance: str = "1b") -> Path:
+    """Convert to PDF/A-1b (or PDF/A-2b when requested) with Ghostscript; never relabel an ordinary PDF."""
+    level = "2" if "2b" in str(conformance or "").lower() else "1"
     gs = shutil.which("gs") or shutil.which("gswin64c") or shutil.which("gswin32c")
     if not gs:
         raise RuntimeError("PDF/A conversion is unavailable because Ghostscript is not installed.")
@@ -1900,7 +1901,7 @@ def pdf_to_pdfa(source: Path, output: Path) -> Path:
         definition_copy.write_text(profile_declaration.sub(lambda match: replacement, definition_text, count=1), encoding="latin-1")
         try:
             subprocess.run(
-                [gs, "-dPDFA=1", "-dBATCH", "-dNOPAUSE", "-dNOOUTERSAVE",
+                [gs, f"-dPDFA={level}", "-dBATCH", "-dNOPAUSE", "-dNOOUTERSAVE",
                  "-sProcessColorModel=DeviceRGB", "-sColorConversionStrategy=RGB",
                  "-sDEVICE=pdfwrite", "-dPDFACompatibilityPolicy=2",
                  f"--permit-file-read={icc_profile.resolve()}",
@@ -1909,7 +1910,7 @@ def pdf_to_pdfa(source: Path, output: Path) -> Path:
             )
         except subprocess.CalledProcessError as error:
             output.unlink(missing_ok=True)
-            raise RuntimeError("Ghostscript could not create a conforming PDF/A-1b file.") from error
+            raise RuntimeError(f"Ghostscript could not create a conforming PDF/A-{level}b file.") from error
         except subprocess.TimeoutExpired as error:
             output.unlink(missing_ok=True)
             raise RuntimeError("PDF/A conversion timed out before a validated output was created.") from error
@@ -1918,7 +1919,7 @@ def pdf_to_pdfa(source: Path, output: Path) -> Path:
         with fitz.open(str(output)) as converted:
             metadata = converted.metadata or {}
             xmp = converted.get_xml_metadata() or ""
-            pdfa_claimed = bool(re.search(r"pdfaid:part\s*=\s*['\"]1['\"]", xmp))
+            pdfa_claimed = bool(re.search(rf"pdfaid:part\s*=\s*['\"]{level}['\"]", xmp))
             catalog = converted.pdf_catalog()
             intent_kind, intent_array = converted.xref_get_key(catalog, "OutputIntents")
             intent_ref = re.search(r"\b(\d+)\s+0\s+R", intent_array or "")
@@ -2196,10 +2197,15 @@ def ocr_pdf(
             continue
 
         try:
+            os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+            max_pt = max(float(page.rect.width or 0), float(page.rect.height or 0), 1.0)
+            safe_dpi = max(72, min(int(dpi or 150), 300))
+            if (max_pt * safe_dpi / 72.0) > 2600.0:
+                safe_dpi = max(72, int(2600.0 * 72.0 / max_pt))
             # PyMuPDF C++ Tesseract OCR textpage
             tp = page.get_textpage_ocr(
                 language=language,
-                dpi=dpi,
+                dpi=safe_dpi,
                 full=True,
                 tessdata=str(TESSDATA_DIR)
             )

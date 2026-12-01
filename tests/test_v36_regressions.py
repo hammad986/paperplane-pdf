@@ -1,0 +1,289 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from unittest.mock import patch
+import xml.etree.ElementTree as ET
+
+import fitz
+import pytest
+from fastapi.testclient import TestClient
+
+import converters
+import email_service
+import persistence
+import scripts.deploy_production as deploy_production
+import security_forms_engine
+import server
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _make_sample_pdf(path: Path, pages: int = 3, text_prefix: str = "Paperplane") -> Path:
+    with fitz.open() as doc:
+        for i in range(1, pages + 1):
+            page = doc.new_page()
+            page.insert_text((72, 90), f"{text_prefix} page {i} content for verification", fontsize=14)
+        doc.set_metadata({"title": "Sample Doc", "author": "QA Suite"})
+        doc.save(str(path))
+    return path
+
+
+def test_id543_otp_resend_keeps_prior_otp_until_delivery_succeeds_and_sets_headers(tmp_path, monkeypatch):
+    test_db = tmp_path / "test_id543.db"
+    monkeypatch.setattr(persistence, "DATABASE", test_db)
+    monkeypatch.setenv("TESTING", "True")
+    persistence.init_db()
+
+    email = "resend-safety@example.com"
+    pw = "StrongPassword!123"
+    persistence.create_user(email, pw)
+    user = persistence.get_user_by_email(email)
+    first_otp = persistence.create_email_otp(email, "login", {"user_id": user["id"]})
+
+    monkeypatch.setattr(persistence, "can_resend_otp", lambda *_a, **_kw: (True, 0))
+    monkeypatch.setattr(server, "can_resend_otp", lambda *_a, **_kw: (True, 0))
+    monkeypatch.setattr(server, "send_otp_email", lambda *_a, **_kw: False)
+    monkeypatch.delenv("TESTING", raising=False)
+
+    client = TestClient(server.app)
+    failed_resend = client.post("/api/auth/resend-otp", json={"email": email, "purpose": "login"})
+    assert failed_resend.status_code in (502, 503)
+    # Original delivered OTP must remain valid if the resend mail fails
+    assert persistence.verify_email_otp(email, "login", first_otp) is not None
+
+    monkeypatch.setenv("TESTING", "True")
+    second_otp = persistence.create_email_otp(email, "login", {"user_id": user["id"]})
+    monkeypatch.setattr(server, "send_otp_email", lambda *_a, **_kw: True)
+    ok_resend = client.post("/api/auth/resend-otp", json={"email": email, "purpose": "login"})
+    assert ok_resend.status_code == 200
+    newest_otp = ok_resend.json()["dev_otp"]
+    assert newest_otp != second_otp
+    assert persistence.verify_email_otp(email, "login", second_otp) is None
+    assert persistence.verify_email_otp(email, "login", newest_otp) is not None
+
+    sent_raw: list[str] = []
+
+    class DummySMTP:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def ehlo(self):
+            pass
+
+        def starttls(self):
+            pass
+
+        def login(self, *_a):
+            pass
+
+        def sendmail(self, _sender, _recips, msg_str):
+            sent_raw.append(msg_str)
+            return {}
+
+        def quit(self):
+            pass
+
+    monkeypatch.setattr(email_service, "SMTP_ENABLED", True)
+    monkeypatch.setattr(email_service, "SMTP_HOST", "smtp.example.com")
+    monkeypatch.setattr(email_service, "SMTP_USER", "noreply@paperplane.qd.je")
+    monkeypatch.setattr(email_service, "SMTP_PASSWORD", "secret")
+    monkeypatch.setattr(email_service, "SMTP_FROM_EMAIL", "noreply@paperplane.qd.je")
+    with patch("email_service.smtplib.SMTP", DummySMTP):
+        assert email_service._send_smtp("user@example.com", "Code", "<p>hi</p>", "hi") is True
+    assert sent_raw and "Message-ID:" in sent_raw[0] and "Date:" in sent_raw[0] and "X-Entity-Ref-ID:" in sent_raw[0]
+
+
+def test_id542_and_b2_compliance_routes_redirects_sitemap_and_self_account_deletion(tmp_path, monkeypatch):
+    test_db = tmp_path / "test_id542.db"
+    monkeypatch.setattr(persistence, "DATABASE", test_db)
+    monkeypatch.setattr(server, "JOBS", tmp_path / "jobs")
+    (tmp_path / "jobs").mkdir(parents=True, exist_ok=True)
+    persistence.init_db()
+
+    client = TestClient(server.app)
+    compliance_routes = (
+        "/privacy", "/terms", "/refund", "/contact",
+        "/cookies", "/data-deletion", "/dmca", "/accessibility", "/grievance",
+    )
+    for route in compliance_routes:
+        resp = client.get(route)
+        assert resp.status_code == 200, route
+        lowered = resp.text.lower()
+        assert "draft —" not in lowered
+        assert "owner review required" not in lowered
+        assert "the owner must confirm" not in lowered
+        assert "owner confirms mailbox" not in lowered
+
+    for alias, target in (("/gdpr", "/privacy#gdpr-rights"), ("/disclaimer", "/terms#service-disclaimer")):
+        r = client.get(alias, follow_redirects=False)
+        assert r.status_code == 301 and r.headers["location"] == target
+
+    sitemap_root = ET.fromstring(client.get("/sitemap.xml").text)
+    loc_paths = {elem.text.split("://", 1)[-1].split("/", 1)[-1] for elem in sitemap_root.iter() if elem.tag.endswith("loc") and elem.text}
+    for slug in ("cookies", "data-deletion", "dmca", "accessibility", "grievance"):
+        assert slug in loc_paths
+
+    home_html = client.get("/").text
+    for footer_href in ("/cookies", "/data-deletion", "/dmca", "/accessibility", "/grievance"):
+        assert f'href="{footer_href}"' in home_html
+    assert 'id="cookie-consent-banner"' in home_html
+    assert 'id="settings-delete-account-btn"' in home_html
+
+    # Guest DELETE rejected cleanly
+    assert client.delete("/api/auth/account").status_code == 401
+
+    email = "self-delete@example.com"
+    uid = persistence.create_user(email, "StrongPass!987")
+    job_id, _ = persistence.create_job("compress", uid, 3600)
+    job_dir = tmp_path / "jobs" / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    (job_dir / "sample.pdf").write_bytes(b"%PDF-1.4\n")
+    persistence.update_job(job_id, status="completed")
+    session = persistence.create_session_for_user(uid)
+    client.cookies.set("paperplane_token", session["token"], path="/")
+
+    bad_confirm = client.request("DELETE", "/api/auth/account", json={"confirm_email": "wrong@example.com"})
+    assert bad_confirm.status_code == 400
+
+    ok_del = client.request("DELETE", "/api/auth/account", json={"confirm_email": email})
+    assert ok_del.status_code == 200
+    assert ok_del.json()["status"] == "deleted"
+    assert persistence.get_user(uid) is None
+    assert not job_dir.exists()
+    me_after = client.get("/api/auth/me")
+    assert me_after.status_code == 200 and me_after.json()["authenticated"] is False
+
+
+def test_id478_id530_id539_id541_backend_pipelines(tmp_path, monkeypatch):
+    pdf_path = _make_sample_pdf(tmp_path / "21-r23-sample_notes.pdf", pages=3)
+
+    # ID 478 server output naming cleanup
+    assert server._studio_output_name("0000111122223333_notes_input.pdf", "translated_es") == "notes_input_translated_es.pdf"
+    assert "translated_{target_language}" in (ROOT / "server.py").read_text(encoding="utf-8")
+    assert 'filename="translated_' not in (ROOT / "server.py").read_text(encoding="utf-8")
+
+    # ID 530 PDF/A-1b (default) and PDF/A-2b conformance pass-through & validation
+    gs_cmds: list[list[str]] = []
+    fake_def = tmp_path / "PDFA_def.ps"
+    fake_def.write_text("/ICCProfile (srgb.icc) def\n", encoding="latin-1")
+    fake_icc = tmp_path / "srgb.icc"
+    fake_icc.write_bytes(b"\x00" * 64)
+
+    def _fake_glob(self_path, pattern):
+        return [fake_def] if "PDFA_def" in pattern else []
+
+    def _fake_gs_run(cmd, **_kw):
+        gs_cmds.append(list(cmd))
+        out_arg = next(arg[len("-sOutputFile="):] for arg in cmd if str(arg).startswith("-sOutputFile="))
+        part = "2" if "-dPDFA=2" in cmd else "1"
+        with fitz.open(str(pdf_path)) as d:
+            cat = d.pdf_catalog()
+            icc_xref = d.get_new_xref()
+            d.update_object(icc_xref, "<< /N 3 >>")
+            intent_xref = d.get_new_xref()
+            d.update_object(intent_xref, f"<< /Type /OutputIntent /S /GTS_PDFA1 /DestOutputProfile {icc_xref} 0 R >>")
+            d.xref_set_key(cat, "OutputIntents", f"[{intent_xref} 0 R]")
+            d.set_xml_metadata(
+                f'<?xpacket begin=""?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/" pdfaid:part="{part}" pdfaid:conformance="B"/></rdf:RDF></x:xmpmeta>'
+            )
+            d.save(out_arg)
+
+    if not converters.shutil.which("gs"):
+        monkeypatch.setattr(converters.shutil, "which", lambda name: "/usr/bin/gs" if name == "gs" else None)
+        monkeypatch.setattr(converters, "_find_srgb_icc_profile", lambda: fake_icc)
+        monkeypatch.setattr(converters.Path, "exists", lambda self: True if "ghostscript" in str(self) else Path.__dict__.get("_orig_exists", os.path.exists)(self))
+        monkeypatch.setattr(converters.Path, "glob", _fake_glob)
+        monkeypatch.setattr(converters.subprocess, "run", _fake_gs_run)
+
+    out_1b = converters.pdf_to_pdfa(pdf_path, tmp_path / "out_1b.pdf", conformance="1b")
+    out_2b = converters.pdf_to_pdfa(pdf_path, tmp_path / "out_2b.pdf", conformance="2b")
+    if gs_cmds:
+        assert "-dPDFA=1" in gs_cmds[0] and "-dPDFA=2" in gs_cmds[1]
+    with fitz.open(str(out_1b)) as doc1:
+        xml1 = doc1.get_xml_metadata() or ""
+        assert "pdfaid:part='1'" in xml1 or 'pdfaid:part="1"' in xml1
+    with fitz.open(str(out_2b)) as doc2:
+        xml2 = doc2.get_xml_metadata() or ""
+        assert "pdfaid:part='2'" in xml2 or 'pdfaid:part="2"' in xml2
+
+    # ID 539 Digital Sign -> immediate Verify in Python backend
+    signed_out = tmp_path / "signed_immediately.pdf"
+    cert_pem, key_pem = security_forms_engine.generate_test_certificate("QA Auditor")
+    security_forms_engine.sign_pdf_digitally(
+        pdf_path, signed_out,
+        cert_pem, key_pem,
+        reason="v36 Verification",
+        location="New Delhi",
+    )
+    verify = security_forms_engine.verify_pdf_signatures(signed_out)
+    assert verify["is_signed"] is True and verify["overall_status"] == "VALID"
+
+    # ID 541 OMP_THREAD_LIMIT & scaled Tool Desk OCR timeout present
+    conv_src = (ROOT / "converters.py").read_text(encoding="utf-8")
+    srv_src = (ROOT / "server.py").read_text(encoding="utf-8")
+    assert 'os.environ.setdefault("OMP_THREAD_LIMIT", "1")' in conv_src
+    assert "ocr_page_total" in srv_src
+
+
+def test_v36_frontend_contracts_and_asset_sync():
+    app_js = (ROOT / "web" / "assets" / "app.js").read_text(encoding="utf-8")
+    editor_js = (ROOT / "web" / "assets" / "editor.js").read_text(encoding="utf-8")
+    sec_js = (ROOT / "web" / "assets" / "security_forms.js").read_text(encoding="utf-8")
+    opt_js = (ROOT / "web" / "assets" / "optimization_engine.js").read_text(encoding="utf-8")
+    org_js = (ROOT / "web" / "assets" / "page_organizer.js").read_text(encoding="utf-8")
+    worker_js = (ROOT / "web" / "assets" / "local_pdf_worker.js").read_text(encoding="utf-8")
+    runtime_js = (ROOT / "web" / "assets" / "pdf_runtime.js").read_text(encoding="utf-8")
+    styles_css = (ROOT / "web" / "assets" / "styles.css").read_text(encoding="utf-8")
+    index_html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+    sw_js = (ROOT / "web" / "assets" / "service-worker.js").read_text(encoding="utf-8")
+
+    # ID 531 double period fix
+    assert "cleanErrMsg" in opt_js
+    # ID 538 Studio OCR passes selected pages
+    assert "getSelectedSorted" in org_js and "getSelectedArray" in org_js
+    assert "orgState?.getSelectedSorted" in opt_js and "orgState.getSelectedArray" in opt_js
+    # ID 537 + ID 536 Studio export clears unsaved state & clearPage redraws/clears
+    assert "clearPaperplaneStudioUnsavedState" in editor_js and "clearPaperplaneStudioUnsavedState" in app_js
+    assert "window.confirmAction" in app_js and "editor.js" in index_html
+    # ID 539 Signature Verify receives newFile directly & awaited
+    assert "await this.verifyDocumentSignatures(newFile);" in sec_js
+    # ID 492 Sanitize always prompts & downloads + reveals report
+    assert "Sanitize \"${target.name}\"?" in sec_js and "downloadBlob(blob, sanitizedName);" in sec_js
+    # ID 540 Upgrade modal dismisses toasts & stacks above toasts
+    assert "document.querySelectorAll('.toast-notice').forEach(el => el.remove())" in app_js
+    assert "#upgrade-modal.modal-backdrop {\n  z-index: 3600 !important;" in styles_css
+    # ID 544 Form checkbox / radio / dropdown instanceof + uppercase badges
+    assert "instanceof PDFLib.PDFCheckBox" in app_js and "typeLabel = 'CHECKBOX'" in app_js
+    # ID 530 PDF/A conformance values & default
+    assert "{ value: '1b', label: 'PDF/A-1b (Archival standard)' }" in app_js
+    # ID 524 Scroll progress card into view
+    assert "card.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' })" in app_js
+    # ID 478 photo & worker output filenames
+    assert "_compressed.jpg" in app_js and "_resized.jpg" in app_js and "_merged.jpg" in app_js
+    assert "outputFilenameFromSource" in worker_js
+    # ID 374 full thumb-card drag + Undo shortcut
+    assert "findHitThumbCard" in app_js and "triggerPaperplaneStudioPageUndo" in editor_js
+    # ID 534 /developers 390px workbench wrapping
+    assert ".api-docs-tabs {" in styles_css and ".api-code-workbench-header {\n  display: flex;\n  flex-wrap: wrap;" in styles_css
+
+    # Synchronized cache-busting versions
+    assert 'href="/assets/styles.css?v=109"' in index_html
+    assert 'src="/assets/app.js?v=262"' in index_html
+    assert 'src="/assets/editor.js?v=23"' in index_html
+    assert 'src="/assets/page_organizer.js?v=31"' in index_html
+    assert 'src="/assets/optimization_engine.js?v=4.2.9"' in index_html
+    assert 'src="/assets/security_forms.js?v=6.3.0"' in index_html
+    assert 'src="/assets/pdf_runtime.js?v=33"' in index_html
+    assert "local_pdf_worker.js?v=37" in runtime_js
+    assert "const CACHE_NAME = 'paperplane-shell-v265';" in sw_js
+    assert "'/assets/local_pdf_worker.js?v=37'" in sw_js
+
+
+def test_id525_deploy_script_blocks_dirty_tree_on_live_run(monkeypatch):
+    monkeypatch.setattr(deploy_production.subprocess, "check_output", lambda cmd, **_kw: " M server.py\n" if "status" in cmd else "abc1234\n")
+    advisory = deploy_production.validate_git_cleanliness(dry_run=True)
+    assert "dry-run notice" in advisory.lower()
+    with pytest.raises(deploy_production.DeploymentError, match="non-clean git state"):
+        deploy_production.validate_git_cleanliness(dry_run=False)

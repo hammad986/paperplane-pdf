@@ -355,12 +355,13 @@
               window.showToast(`Compressed! Saved ${savedStr} (${pct}% reduction). Click Export PDF to save.`, 'success', 5000);
             }
           } catch (err) {
+            const cleanErrMsg = String(err?.message || 'Unknown error').replace(/\.+\s*$/, '');
             if (errorBox) {
-              errorBox.textContent = `Compression failed: ${err.message}. Your original PDF is still open. Retry when ready.`;
+              errorBox.textContent = `Compression failed: ${cleanErrMsg}. Your original PDF is still open. Retry when ready.`;
               errorBox.hidden = false;
             }
             applyBtn.textContent = 'Retry Compression →';
-            window.showToast(`Compression error: ${err.message}`, 'error');
+            window.showToast(`Compression error: ${cleanErrMsg}`, 'error');
           } finally {
             applyBtn.disabled = false;
             if (applyBtn.textContent === 'Compressing…') applyBtn.textContent = applyLabel;
@@ -380,7 +381,13 @@
         return;
       }
       this.currentFile = targetFile;
-      this.selectedOcrPages = selectedPages || [];
+      const orgState = window.PaperplanePageOrganizer?.state;
+      const orgSelected = orgState?.getSelectedSorted
+        ? orgState.getSelectedSorted()
+        : (orgState?.getSelectedArray ? orgState.getSelectedArray() : []);
+      this.selectedOcrPages = Array.isArray(selectedPages) && selectedPages.length
+        ? [...selectedPages]
+        : (Array.isArray(orgSelected) ? [...orgSelected] : []);
 
       const modal = document.getElementById('ocr-modal');
       if (!modal) return;
@@ -395,6 +402,9 @@
           scopeSelectedBtn.disabled = true;
         }
       }
+      this._applyOcrScopeSelection?.(
+        Array.isArray(selectedPages) && selectedPages.length > 0 ? 'selected' : 'scanned_only'
+      );
 
       const progressBox = document.getElementById('ocr-progress-box');
       const progressStatus = document.getElementById('ocr-progress-status');
@@ -422,19 +432,28 @@
       const scopeScanned = document.getElementById('ocr-scope-scanned');
       const scopeAll = document.getElementById('ocr-scope-all');
       const scopeSelected = document.getElementById('ocr-scope-selected');
-      let chosenScope = 'scanned_only';
+      this._ocrScope = 'scanned_only';
 
       const setScope = (btn, scopeVal, hint) => {
         [scopeScanned, scopeAll, scopeSelected].forEach(b => b && b.classList.remove('active'));
         if (btn) btn.classList.add('active');
-        chosenScope = scopeVal;
+        this._ocrScope = scopeVal;
         const hintEl = document.getElementById('ocr-scope-hint');
         if (hintEl) hintEl.textContent = hint;
       };
+      this._applyOcrScopeSelection = scopeVal => {
+        if (scopeVal === 'selected' && this.selectedOcrPages?.length) {
+          setScope(scopeSelected, 'selected', `Processes only the ${this.selectedOcrPages.length} currently selected page(s).`);
+        } else if (scopeVal === 'all') {
+          setScope(scopeAll, 'all', 'Forces recognition on every page regardless of existing text.');
+        } else {
+          setScope(scopeScanned, 'scanned_only', 'Smart hybrid detection: skips pages that already possess clean native text.');
+        }
+      };
 
-      if (scopeScanned) scopeScanned.onclick = () => setScope(scopeScanned, 'scanned_only', 'Smart hybrid detection: skips pages that already possess clean native text.');
-      if (scopeAll) scopeAll.onclick = () => setScope(scopeAll, 'all', 'Forces recognition on every page regardless of existing text.');
-      if (scopeSelected) scopeSelected.onclick = () => setScope(scopeSelected, 'selected', `Processes only the ${this.selectedOcrPages.length} currently selected page(s).`);
+      if (scopeScanned) scopeScanned.onclick = () => this._applyOcrScopeSelection('scanned_only');
+      if (scopeAll) scopeAll.onclick = () => this._applyOcrScopeSelection('all');
+      if (scopeSelected) scopeSelected.onclick = () => this._applyOcrScopeSelection('selected');
 
       if (applyBtn) {
         applyBtn.onclick = async () => {
@@ -466,6 +485,7 @@
             form.append('language', lang);
             form.append('dpi', dpi);
 
+            const chosenScope = this._ocrScope || 'scanned_only';
             if (chosenScope === 'selected' && this.selectedOcrPages.length > 0) {
               form.append('pages', JSON.stringify(this.selectedOcrPages));
               form.append('mode', 'selected');
@@ -522,11 +542,12 @@
               'success',
             );
           } catch (err) {
-            if (progressStatus) progressStatus.textContent = `OCR failed: ${err.message}. Your original PDF is unchanged. Retry when ready.`;
+            const cleanErrMsg = String(err?.message || 'Unknown error').replace(/\.+\s*$/, '');
+            if (progressStatus) progressStatus.textContent = `OCR failed: ${cleanErrMsg}. Your original PDF is unchanged. Retry when ready.`;
             if (progressPct) progressPct.textContent = 'Failed';
             if (progressBar) progressBar.style.width = '0%';
             applyBtn.textContent = 'Retry OCR →';
-            window.showToast(`OCR error: ${err.message}`, 'error');
+            window.showToast(`OCR error: ${cleanErrMsg}`, 'error');
           } finally {
             if (ocrProgressTimer) {
               window.clearInterval(ocrProgressTimer);

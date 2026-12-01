@@ -768,7 +768,13 @@ def get_waitlist_count() -> int:
         return row[0] if row else 0
 
 
-def create_email_otp(email: str, purpose: str, payload_dict: dict | None = None, expires_in: int = 600) -> str:
+def create_email_otp(
+    email: str,
+    purpose: str,
+    payload_dict: dict | None = None,
+    expires_in: int = 600,
+    replace_existing: bool = True,
+) -> str:
     """
     Generates a secure 6-digit random code, hashes it with SHA-256,
     stores it in the email_otps table, and returns the plaintext OTP string.
@@ -778,24 +784,26 @@ def create_email_otp(email: str, purpose: str, payload_dict: dict | None = None,
     otp = f"{secrets.randbelow(1_000_000):06d}"
     otp_hash = hashlib.sha256(otp.encode()).hexdigest()
     now = time.time()
-    expires_at = now + expires_in
     record_id = uuid.uuid4().hex
     payload_str = json.dumps(payload_dict) if payload_dict is not None else "{}"
 
     with closing(connect()) as connection:
         connection.execute("BEGIN IMMEDIATE")
-        if payload_dict is None:
-            prev = connection.execute(
-                "SELECT payload_json FROM email_otps WHERE email = ? AND purpose = ? "
-                "ORDER BY created_at DESC LIMIT 1",
-                (cleaned_email, clean_purpose)
-            ).fetchone()
-            if prev and prev["payload_json"]:
-                payload_str = prev["payload_json"]
-        connection.execute(
-            "DELETE FROM email_otps WHERE email = ? AND purpose = ?",
+        prev = connection.execute(
+            "SELECT payload_json, created_at FROM email_otps WHERE email = ? AND purpose = ? "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1",
             (cleaned_email, clean_purpose)
-        )
+        ).fetchone()
+        if payload_dict is None and prev and prev["payload_json"]:
+            payload_str = prev["payload_json"]
+        if replace_existing:
+            connection.execute(
+                "DELETE FROM email_otps WHERE email = ? AND purpose = ?",
+                (cleaned_email, clean_purpose)
+            )
+        elif prev and prev["created_at"] is not None:
+            now = max(now, float(prev["created_at"]) + 0.001)
+        expires_at = now + expires_in
         connection.execute(
             "INSERT INTO email_otps (id, email, otp_hash, purpose, payload_json, attempts, expires_at, created_at) "
             "VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
@@ -836,6 +844,17 @@ def delete_email_otp(email: str, purpose: str, otp_code: str | None = None) -> N
                 "DELETE FROM email_otps WHERE email = ? AND purpose = ? AND otp_hash = ?",
                 (email.lower().strip(), purpose.lower().strip(), otp_hash)
             )
+        connection.commit()
+
+
+def retire_older_email_otps(email: str, purpose: str, keep_code: str) -> None:
+    """Retire any earlier OTP challenges after a newly sent resend code succeeds."""
+    keep_hash = hashlib.sha256(str(keep_code).strip().encode()).hexdigest()
+    with closing(connect()) as connection:
+        connection.execute(
+            "DELETE FROM email_otps WHERE email = ? AND purpose = ? AND otp_hash != ?",
+            (email.lower().strip(), purpose.lower().strip(), keep_hash),
+        )
         connection.commit()
 
 
@@ -2339,9 +2358,14 @@ def _delete_user_rows(connection: sqlite3.Connection, user_id: str, email: str, 
     connection.execute("DELETE FROM email_otp_resend_state WHERE lower(email) = lower(?)", (email,))
     connection.execute("DELETE FROM password_resets WHERE user_id = ?", (user_id,))
     connection.execute("DELETE FROM idempotency_keys WHERE user_id = ?", (user_id,))
+    connection.execute("DELETE FROM app_job_submission_keys WHERE subject = ? OR subject LIKE ?", (user_id, f"%:{user_id}"))
     connection.execute("DELETE FROM app_waitlist WHERE lower(email) = lower(?)", (email,))
     connection.execute(
         "DELETE FROM user_feedbacks WHERE user_id = ? OR lower(email) = lower(?)",
+        (user_id, email),
+    )
+    connection.execute(
+        "DELETE FROM support_tickets WHERE user_id = ? OR lower(email) = lower(?)",
         (user_id, email),
     )
     connection.execute(
@@ -2368,12 +2392,13 @@ def _delete_user_rows(connection: sqlite3.Connection, user_id: str, email: str, 
     return job_ids
 
 
-def admin_delete_user(
+def _delete_user_by_id(
     user_id: str,
+    *,
     protected_emails: set[str] | None = None,
     job_ids_out: list[str] | None = None,
 ) -> bool:
-    """Delete a user transactionally while anonymizing retained financial/audit records."""
+    """Shared transactional account deletion helper for self-delete and admin actions."""
     clean_id = user_id.strip()
     protected = {email.strip().lower() for email in (protected_emails or set()) if email.strip()}
     with closing(connect()) as connection:
@@ -2385,7 +2410,7 @@ def admin_delete_user(
         if not user:
             connection.rollback()
             return False
-        if user["email"].strip().lower() in protected:
+        if protected and user["email"].strip().lower() in protected:
             connection.rollback()
             raise ValueError("This protected owner account cannot be deleted.")
         job_ids = _delete_user_rows(connection, clean_id, user["email"], user["payment_customer_id"])
@@ -2393,6 +2418,24 @@ def admin_delete_user(
     if job_ids_out is not None:
         job_ids_out.extend(job_ids)
     return True
+
+
+def delete_user_account(user_id: str, job_ids_out: list[str] | None = None) -> bool:
+    """Delete an authenticated user's own account and wipe/anonymize associated rows."""
+    return _delete_user_by_id(user_id, protected_emails=None, job_ids_out=job_ids_out)
+
+
+def admin_delete_user(
+    user_id: str,
+    protected_emails: set[str] | None = None,
+    job_ids_out: list[str] | None = None,
+) -> bool:
+    """Delete a user transactionally while anonymizing retained financial/audit records."""
+    return _delete_user_by_id(
+        user_id,
+        protected_emails=protected_emails or set(),
+        job_ids_out=job_ids_out,
+    )
 
 
 def _admin_probe_candidates(connection: sqlite3.Connection, protected_emails: set[str]) -> list[dict]:

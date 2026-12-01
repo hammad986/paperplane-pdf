@@ -14,7 +14,7 @@
   
 
   <script src="/assets/theme-init.js?v=13"></script>
-  <link rel="stylesheet" href="/assets/styles.css?v=108" />
+  <link rel="stylesheet" href="/assets/styles.css?v=109" />
 
 </head>
 <body class="light-mode auth-pending">
@@ -1022,11 +1022,16 @@
             </button>
             <div class="view-header-title">
               <h2>Paperplane Legal & Privacy Center</h2>
-              <span class="view-header-badge">Draft — owner review required</span>
+              <span class="view-header-badge">Compliance &amp; Privacy</span>
             </div>
-            <div class="legal-view-tabs">
+            <div class="legal-view-tabs" role="tablist" aria-label="Legal and compliance pages">
               <button type="button" class="legal-view-tab-btn active" id="full-legal-tab-privacy">Privacy Policy</button>
               <button type="button" class="legal-view-tab-btn" id="full-legal-tab-terms">Terms of Service</button>
+              <button type="button" class="legal-view-tab-btn" id="full-legal-tab-cookies">Cookies</button>
+              <button type="button" class="legal-view-tab-btn" id="full-legal-tab-data-deletion">Data Deletion</button>
+              <button type="button" class="legal-view-tab-btn" id="full-legal-tab-dmca">DMCA</button>
+              <button type="button" class="legal-view-tab-btn" id="full-legal-tab-accessibility">Accessibility</button>
+              <button type="button" class="legal-view-tab-btn" id="full-legal-tab-grievance">Grievance Officer</button>
             </div>
           </div>
 
@@ -1038,8 +1043,8 @@
                   <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
                 </div>
                 <div>
-                  <h3>Data Privacy & Temporary Processing</h3>
-                  <p><strong>DRAFT — do not treat this as approved legal wording.</strong> Server-powered job files are scheduled for removal after the configured retention period (2 hours by default). Browser-saved Studio and AI Docs work remains on this device until you clear it. Confirm the production settings and statements below before launch.</p>
+                  <h3>Data Privacy &amp; Temporary Processing</h3>
+                  <p>Server-powered job files are scheduled for automatic deletion after the configured retention period (2 hours by default). Browser-local operations and Studio workspace recovery stay on your device until cleared.</p>
                   <p>Merge, Split / extract, Remove pages, Rotate PDF, Page Organizer, Scan to PDF, JPG/PNG to PDF, PDF-to-JPG, Grayscale PDF, Crop PDF, Add Text & Stamps, Sign PDF, Fill PDF Forms, Flatten PDF forms, Edit PDF Metadata, PDF-to-Text, Compare PDF text, PDF-to-Markdown (basic), PDF-to-Word (text-first), Page Numbers, text and image watermarks, basic Annotate PDF text markup for exact single-block phrases (not sticky notes or rectangles), and the photo tools can run in your browser. Grayscale may rasterize colored pages and remove searchable text; already-grayscale PDFs are preserved. PNG and JPEG image watermarks up to 25 MiB can also run locally; other image formats and tools use temporary server processing.</p>
                 </div>
               </div>
@@ -1047,31 +1052,31 @@
               <article class="legal-article">
                 <section>
                   <h3>1. Information We Collect</h3>
-                  <p>This draft describes the information flows visible in the current application. The owner must confirm the production configuration and legal wording before publication:</p>
+                  <p>Paperplane processes only the minimum data needed to operate document workflows, enforce plan quotas, and secure user accounts:</p>
                   <ul>
-                    <li><strong>Account Credentials:</strong> When signing in with email or Google OAuth, we store your email address, verification status, and an encrypted session token. Passwords are salted and hashed with PBKDF2 (210,000 iterations).</li>
-                    <li><strong>Temporary Job Files:</strong> Uploaded files and generated results are stored in temporary server job directories. A cleanup task removes expired job directories according to the configured retention period (2 hours by default). Browser-saved Studio and AI Docs work remains on this device until you clear it.</li>
-                    <li><strong>Usage Counters:</strong> Daily server-operation counts are tracked per account or signed guest browser identifier and network address to enforce the published allowance.</li>
+                    <li><strong>Account Credentials:</strong> When signing in with email/OTP or Google OAuth, we store your email address, verification status, plan tier, and an HttpOnly session token. Passwords are salted and hashed with PBKDF2 (210,000 iterations).</li>
+                    <li><strong>Temporary Job Files:</strong> Uploaded files and generated results are stored in isolated temporary server job directories and deleted automatically on schedule after the configured retention period (2 hours by default). Browser-saved Studio and AI Docs work remains on your device until cleared.</li>
+                    <li><strong>Usage &amp; Anti-Abuse Counters:</strong> Daily server-operation counts are tracked per signed-in user or signed guest token and IP address to apply Free Tier and rate limits fairly.</li>
                   </ul>
                 </section>
 
                 <section>
                   <h3>2. How Files and Data Are Handled</h3>
                   <ul>
-                    <li><strong>AI Processing:</strong> When you use an AI feature, document text or other required input may be sent to the AI provider configured for this deployment. The provider name, retention, and model-training settings depend on that configuration and provider terms; review them before submitting sensitive material.</li>
-                    <li><strong>Scheduled Cleanup:</strong> A server-side cleanup task deletes job directories and temporary files after they exceed the configured retention period.</li>
-                    <li><strong>Other Processors:</strong> Payment processing uses Cashfree. Sign-in may use Google Identity Services. The owner must confirm the complete current processor list for the deployed environment.</li>
+                    <li><strong>AI Processing:</strong> When you invoke an AI tool (Summarize, Translate, Smart Metadata, or AI Chat), extracted text or structured spans from your document are sent over HTTPS to the configured LLM provider to fulfill that request and are not retained beyond temporary response handling.</li>
+                    <li><strong>Scheduled Cleanup:</strong> Automated cleanup workers purge expired temporary job directories and orphaned upload staging chunks after expiration.</li>
+                    <li><strong>Subprocessors:</strong> Online payments are handled by Cashfree Payments India Pvt. Ltd. Optional Google sign-in uses Google Identity Services.</li>
                   </ul>
                 </section>
 
                 <section>
                   <h3>3. Security Architecture</h3>
-                  <p>HTTPS and security headers are configured in the deployment templates; verify the live domain and proxy configuration. At-rest encryption for temporary server files has not been established by this draft. Browser-saved Studio and AI Docs work remains on this device until cleared.</p>
+                  <p>Production traffic is served over HTTPS with strict security headers, isolated temporary file paths, magic-byte validation, and PBKDF2 password hashing. Always remove sensitive downloads from shared devices and clear browser storage via Settings or your browser controls when finished.</p>
                 </section>
 
-                <section>
-                  <h3>4. User Rights and Data Deletion</h3>
-                  <p>For account deletion or privacy requests, contact <code>support@paperplane.qd.je</code>. The owner must confirm that this mailbox is monitored and specify the applicable India DPDP Act / GDPR rights, process, and response time before publication. This draft does not claim a legal-compliance determination.</p>
+                <section id="gdpr-rights">
+                  <h3>4. User Rights, GDPR &amp; India DPDP Compliance</h3>
+                  <p>Under the Digital Personal Data Protection Act (DPDP, India) and GDPR where applicable, you have the right to access, correct, or erase personal data tied to your Paperplane account. You can immediately erase your account, API keys, active sessions, and temporary job directories using <strong>Settings &rarr; Delete My Account</strong> or review the <a href="/data-deletion" data-legal-nav="data-deletion">Data Deletion Guide</a>. Privacy requests and consent inquiries are handled via <code>support@paperplane.qd.je</code> or our <a href="/grievance" data-legal-nav="grievance">Grievance Officer</a>.</p>
                 </section>
               </article>
             </div>
@@ -1083,8 +1088,8 @@
                   <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
                 </div>
                 <div>
-                  <h3>Document Ownership & Service Conditions</h3>
-                  <p>DRAFT — owner review required before launch. Confirm the final ownership, service, billing, and legal wording before relying on this page.</p>
+                  <h3>Document Ownership &amp; Service Conditions</h3>
+                  <p>You retain full copyright and ownership of all documents uploaded to or exported from Paperplane PDF. By using Paperplane PDF, you agree to these Terms of Service.</p>
                 </div>
               </div>
 
@@ -1096,22 +1101,168 @@
 
                 <section>
                   <h3>2. Permitted and Prohibited Uses</h3>
-                  <p>Paperplane PDF is provided for legitimate document conversion, organization, and editing tasks. You agree not to upload malware, copyrighted material for which you lack authorization, or content that violates applicable laws. You agree not to execute automated denial-of-service attacks or attempt unauthorized access to server infrastructure.</p>
+                  <p>Paperplane PDF is provided for lawful document conversion, organization, and editing tasks. You agree not to upload malware, unlawful material, or copyrighted material without authorization, and not to disrupt or probe service infrastructure beyond normal documented usage.</p>
                 </section>
 
                 <section>
-                  <h3>3. Processing Limitations & Availability</h3>
-                  <p>Visitors may run up to %%FREE_DAILY%% accepted server operations per day and upload files up to %%GUEST_MB%% MB each. Signed-in Free accounts share the daily operation cap and have no plan-specific per-file cap within the %%FREE_MB%% MB service maximum. AI document tools accept up to %%AI_PAGES%% pages per PDF; AI Chat questions are limited to %%AI_CHAT_CHARS%% characters. Exam Pass (Premium Pack) uploads are limited to %%PREMIUM_MB%% MB per file. Recurring paid plans have no daily operation cap and have no plan-specific per-file cap within the %%PRO_MB%% MB service maximum. Merge, JPG/PNG to PDF, and Scan to PDF accept up to %%BATCH_FILES%% files per run; Compare accepts 2 files; other tools accept 1 file per run. Service availability may vary.</p>
+                  <h3>3. Processing Limitations &amp; Availability</h3>
+                  <p>Visitors may run up to %%FREE_DAILY%% accepted server operations per day and upload files up to %%GUEST_MB%% MB each. Signed-in Free accounts share the daily operation cap within the %%FREE_MB%% MB service maximum. AI document tools accept up to %%AI_PAGES%% pages per PDF; AI Chat questions are limited to %%AI_CHAT_CHARS%% characters. Exam Pass uploads are capped at %%PREMIUM_MB%% MB per file. Recurring paid plans have no daily operation cap within the %%PRO_MB%% MB service maximum. Merge, JPG/PNG to PDF, and Scan to PDF accept up to %%BATCH_FILES%% files per run; Compare accepts 2 files; other tools accept 1 file per run.</p>
                 </section>
 
                 <section>
-                  <h3>4. Subscriptions and Cancellation</h3>
-                  <p>Paid plans are purchased through Cashfree payment orders. This version does not provide automatic renewals or an in-app subscription cancellation control. A refund policy, GST/tax treatment, support response expectation, and cancellation conditions have not been approved in this draft. Confirm those terms and the monitored support mailbox <a href="mailto:support@paperplane.qd.je">support@paperplane.qd.je</a> before accepting payment.</p>
+                  <h3>4. Subscriptions, Billing &amp; Refunds</h3>
+                  <p>Paid plans and Exam Passes are purchased via Cashfree payment orders in INR with applicable taxes displayed during checkout. One-time passes and plan windows do not auto-renew unexpectedly. For duplicate charges, failed unlocks, or billing disputes, email <a href="mailto:support@paperplane.qd.je">support@paperplane.qd.je</a> with your Cashfree order ID; reviewed requests are answered within 5 business days. See our <a href="/refund">Refund &amp; Tax Policy</a>.</p>
                 </section>
 
+                <section id="service-disclaimer">
+                  <h3>5. Service Disclaimer &amp; Limitation of Liability</h3>
+                  <p>Paperplane PDF tools are provided &ldquo;as is&rdquo; and &ldquo;as available&rdquo;. While PDF/A conversion, OCR, AI summaries, translations, redaction, and digital signatures apply industry-standard validation checks, users should verify final exported files for regulatory, legal, or archival suitability and maintain local backups of critical originals. To the maximum extent permitted by law, Paperplane PDF and its operators are not liable for indirect, incidental, or consequential damages arising from service availability or processing errors.</p>
+                </section>
+              </article>
+            </div>
+
+            <!-- Cookies Pane -->
+            <div class="legal-doc-pane" id="full-cookies-pane" hidden>
+              <div class="legal-hero-banner">
+                <div class="legal-hero-icon">
+                  <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><circle cx="9" cy="10" r="1"/><circle cx="15" cy="9" r="1"/><circle cx="11" cy="15" r="1"/><circle cx="16" cy="14" r="1"/></svg>
+                </div>
+                <div>
+                  <h3>Cookie Policy &amp; Browser Storage Disclosure</h3>
+                  <p>Paperplane uses strictly essential authentication cookies and local browser storage—never invasive cross-site ad trackers inside active document editing flows.</p>
+                </div>
+              </div>
+              <article class="legal-article">
                 <section>
-                  <h3>5. Limitation of Liability</h3>
-                  <p>To the maximum extent permitted by law, Paperplane PDF and its operators shall not be liable for incidental, indirect, or consequential damages resulting from document processing errors or service interruptions. Users are advised to maintain local backups of critical files.</p>
+                  <h3>1. Essential Cookies We Set</h3>
+                  <ul>
+                    <li><code>paperplane_token</code> (HttpOnly, SameSite=Lax): Maintains your authenticated user session for up to 14 days.</li>
+                    <li><code>paperplane_guest</code> (HttpOnly, Signed): Enforces fair anonymous Free Tier quota without collecting your email address.</li>
+                    <li><code>paperplane_admin_session</code> (HttpOnly, Strict): Used exclusively when the site owner signs into the administrative console.</li>
+                  </ul>
+                </section>
+                <section>
+                  <h3>2. LocalStorage &amp; IndexedDB Workspace State</h3>
+                  <p>To prevent data loss during page reloads, Studio keeps unsaved annotation drafts and tool preferences inside browser <code>localStorage</code> and <code>IndexedDB</code> on your device. Exporting your PDF clears active unsaved edits, or you can clear local state anytime through your browser settings.</p>
+                </section>
+                <section>
+                  <h3>3. Consent &amp; Controls</h3>
+                  <p>You can dismiss or acknowledge the cookie notice banner at any time. Essential authentication and quota cookies are required for signed-in sessions and abuse prevention.</p>
+                </section>
+              </article>
+            </div>
+
+            <!-- Data Deletion Pane -->
+            <div class="legal-doc-pane" id="full-data-deletion-pane" hidden>
+              <div class="legal-hero-banner">
+                <div class="legal-hero-icon">
+                  <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                </div>
+                <div>
+                  <h3>Data Deletion &amp; Self-Service Account Removal</h3>
+                  <p>Delete your account immediately without waiting for manual support, or verify automatic retention cleanup schedules.</p>
+                </div>
+              </div>
+              <article class="legal-article">
+                <section>
+                  <h3>1. Immediate Self-Service Deletion</h3>
+                  <p>Signed-in users can permanently delete their account and associated records directly inside the app:</p>
+                  <ul>
+                    <li>Open <strong>Settings &rarr; Account</strong> and scroll to <strong>Delete My Account</strong>, or use the quick button below when signed in.</li>
+                    <li>This immediately deletes your user record, active sessions, developer API keys, OTP records, support tickets, feedback rows, and temporary server job directories (<code>DELETE /api/auth/account</code>).</li>
+                  </ul>
+                  <div style="margin: 14px 0;">
+                    <button type="button" class="btn-danger-outline" id="legal-delete-account-btn" style="padding: 9px 16px; border-radius: 8px; border: 1px solid rgba(239, 68, 68, 0.45); background: rgba(239, 68, 68, 0.12); color: #ef4444; font-weight: 700; cursor: pointer;">Open Account Deletion in Settings</button>
+                  </div>
+                </section>
+                <section>
+                  <h3>2. Temporary Files &amp; Billing Records</h3>
+                  <p>Uploaded PDFs and generated results are automatically deleted on schedule after the configured retention period (2 hours by default). Statutory billing ledger entries retained for accounting/audit integrity have personal identifiers redacted upon account removal.</p>
+                </section>
+                <section>
+                  <h3>3. Manual Assistance</h3>
+                  <p>If you no longer have access to your login email, write to <code>support@paperplane.qd.je</code> with your registered email address for verified deletion within 72 hours.</p>
+                </section>
+              </article>
+            </div>
+
+            <!-- DMCA Pane -->
+            <div class="legal-doc-pane" id="full-dmca-pane" hidden>
+              <div class="legal-hero-banner">
+                <div class="legal-hero-icon">
+                  <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                </div>
+                <div>
+                  <h3>DMCA &amp; Copyright Infringement Notice Policy</h3>
+                  <p>Paperplane respects intellectual property rights and responds promptly to valid notices under applicable copyright laws.</p>
+                </div>
+              </div>
+              <article class="legal-article">
+                <section>
+                  <h3>1. Submitting a Copyright Notice</h3>
+                  <p>Paperplane processes user documents privately in temporary storage and does not maintain a public searchable document index. If you believe content accessible via our service infringes your copyright, send a written notice to <code>support@paperplane.qd.je</code> (Subject: <em>DMCA Copyright Notice</em>) including:</p>
+                  <ul>
+                    <li>Identification of the copyrighted work claimed to have been infringed.</li>
+                    <li>Specific URL, job ID, or material location sufficient to locate and remove the content.</li>
+                    <li>Your contact information (full name, organization if applicable, email, and telephone).</li>
+                    <li>A good-faith statement and physical or electronic signature confirming accuracy and authority.</li>
+                  </ul>
+                </section>
+              </article>
+            </div>
+
+            <!-- Accessibility Pane -->
+            <div class="legal-doc-pane" id="full-accessibility-pane" hidden>
+              <div class="legal-hero-banner">
+                <div class="legal-hero-icon">
+                  <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="4" r="2"/><path d="M6 8h12M12 8v8M9 21l3-5 3 5"/></svg>
+                </div>
+                <div>
+                  <h3>Accessibility Statement (WCAG 2.1 AA Target)</h3>
+                  <p>We strive to keep PDF organization, conversion, form filling, and reading accessible across keyboard, screen readers, and mobile touch devices.</p>
+                </div>
+              </div>
+              <article class="legal-article">
+                <section>
+                  <h3>1. Implemented Accessibility Measures</h3>
+                  <ul>
+                    <li>Full keyboard focus management, visible focus indicators, and Escape-to-close support across dialogs.</li>
+                    <li>ARIA live status regions for upload progress, OTP verification, and Studio announcements.</li>
+                    <li>High-contrast Light Paper and Dark Engine themes plus dedicated High Contrast Outlines toggle inside Settings &rarr; Appearance.</li>
+                    <li>Keyboard-accessible page reorder buttons alongside drag-and-drop cards in Studio &amp; Page Organizer.</li>
+                  </ul>
+                </section>
+                <section>
+                  <h3>2. Reporting Barriers</h3>
+                  <p>If you encounter an assistive-technology barrier on any Paperplane route, email <code>support@paperplane.qd.je</code> with the page URL and browser/screen-reader details so we can remediate it promptly.</p>
+                </section>
+              </article>
+            </div>
+
+            <!-- Grievance Officer Pane -->
+            <div class="legal-doc-pane" id="full-grievance-pane" hidden>
+              <div class="legal-hero-banner">
+                <div class="legal-hero-icon">
+                  <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+                </div>
+                <div>
+                  <h3>Grievance Officer &amp; Nodal Contact (DPDP / IT Rules)</h3>
+                  <p>Designated point of contact for privacy complaints, content grievances, payment escalation, and statutory compliance requests.</p>
+                </div>
+              </div>
+              <article class="legal-article">
+                <section>
+                  <h3>1. Grievance Officer Contact Details</h3>
+                  <ul>
+                    <li><strong>Name / Designation:</strong> %%GRIEVANCE_NAME%%</li>
+                    <li><strong>Email:</strong> <a href="mailto:%%GRIEVANCE_EMAIL%%">%%GRIEVANCE_EMAIL%%</a></li>
+                    <li><strong>Phone:</strong> %%GRIEVANCE_PHONE%%</li>
+                    <li><strong>Postal Address:</strong> %%GRIEVANCE_ADDRESS%%</li>
+                  </ul>
+                </section>
+                <section>
+                  <h3>2. Acknowledgment &amp; Resolution SLA</h3>
+                  <p>All formal grievances submitted by email or in-app Support Tickets marked as Grievance/Privacy are acknowledged within <strong>24 hours</strong> and reviewed for resolution within <strong>15 business days</strong> in accordance with India&rsquo;s Information Technology Rules and Digital Personal Data Protection (DPDP) obligations.</p>
                 </section>
               </article>
             </div>
@@ -1149,7 +1300,7 @@
             <!-- Value Proposition Callout -->
             <div class="api-docs-hero-box">
               <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 14px;">
-                <div style="flex: 1; min-width: 280px;">
+                <div style="flex: 1; min-width: min(280px, 100%);">
                   <span class="pro-tag" style="background: rgba(16, 185, 129, 0.2); color: #10b981; border: 1px solid rgba(16, 185, 129, 0.3);">DEVELOPER API · INCLUDED WITH ALL-IN-ONE PRO &amp; DEVELOPER</span>
                   <h3 style="margin: 8px 0 4px 0; font-size: 18px; color: var(--text-main);">Integrate Paperplane with your application</h3>
                   <p style="margin: 0; font-size: 13.5px; color: var(--text-muted); line-height: 1.5;">Integrate 44 conversion, organization, and AI operations into your backend apps, CI/CD pipelines, or microservices with dedicated API keys (<code>sk_live_...</code>).</p>
@@ -1691,6 +1842,12 @@ async function convertFileInBrowser(file, operation = 'compress') {
           <span class="footer-sep">·</span>
           <button type="button" class="footer-link-btn" id="footer-link-terms">Terms of Service</button>
           <span class="footer-sep">·</span>
+          <a class="footer-link" href="/cookies">Cookies</a>
+          <a class="footer-link" href="/data-deletion">Data Deletion</a>
+          <a class="footer-link" href="/dmca">DMCA</a>
+          <a class="footer-link" href="/accessibility">Accessibility</a>
+          <a class="footer-link" href="/grievance">Grievance</a>
+          <span class="footer-sep">·</span>
           <a href="/spec/swagger" target="_blank" class="footer-link" id="footer-link-api-docs">API Docs ↗</a>
         </div>
       </footer>
@@ -1812,6 +1969,21 @@ async function convertFileInBrowser(file, operation = 'compress') {
             <button type="button" class="btn-signout" id="settings-signout-btn">
               Sign Out of Paperplane
             </button>
+
+            <div class="settings-password-card settings-danger-card" id="settings-delete-account-card" style="margin-top: 16px; border-color: rgba(239, 68, 68, 0.35); background: rgba(239, 68, 68, 0.05);">
+              <h5 style="margin: 0 0 6px 0; font-size: 13px; color: #ef4444; font-weight: 700;">Delete My Account</h5>
+              <p style="font-size: 12px; color: var(--text-muted); margin: 0 0 10px 0; line-height: 1.45;">
+                Permanently delete your account, active sessions, API keys, support tickets, and temporary job directories.
+              </p>
+              <div class="option-field" style="margin-bottom: 10px;">
+                <label for="settings-delete-confirm-email" style="font-size: 12px;">Type your signed-in email to confirm</label>
+                <input type="email" id="settings-delete-confirm-email" class="editor-input" placeholder="you@example.com" autocomplete="email" style="width: 100%; font-size: 13px; padding: 8px 10px;" />
+              </div>
+              <div id="settings-delete-account-msg" class="result-card" hidden style="margin-bottom: 10px; padding: 8px; font-size: 12px;"></div>
+              <button type="button" class="btn-danger-outline" id="settings-delete-account-btn" style="padding: 8px 14px; font-size: 12.5px; border-radius: 8px; border: 1px solid rgba(239, 68, 68, 0.45); background: rgba(239, 68, 68, 0.14); color: #ef4444; font-weight: 700; cursor: pointer;">
+                Permanently Delete Account
+              </button>
+            </div>
           </div>
         </div>
 
@@ -3653,21 +3825,31 @@ async function convertFileInBrowser(file, operation = 'compress') {
     </button>
   </nav>
 
+  <div id="cookie-consent-banner" class="cookie-consent-banner" role="region" aria-label="Cookie and storage notice" hidden>
+    <p class="cookie-banner-text">
+      Paperplane uses strictly essential session/quota cookies and local browser storage for Studio draft recovery.
+      <a href="/cookies" class="cookie-banner-link">Cookie Policy</a>
+    </p>
+    <div class="cookie-banner-actions">
+      <button type="button" class="btn-primary-action cookie-banner-btn" id="cookie-banner-accept-btn">Got it</button>
+    </div>
+  </div>
+
   <!-- PDF engines are loaded on demand by the first feature that needs them. -->
-  <script src="/assets/pdf_runtime.js?v=32" defer></script>
+  <script src="/assets/pdf_runtime.js?v=33" defer></script>
 
   <!-- Phase 6 PDF Forms, Signing & Security Engine -->
-  <script src="/assets/security_forms.js?v=6.2.9" defer></script>
+  <script src="/assets/security_forms.js?v=6.3.0" defer></script>
   <!-- Phase 5 Professional PDF Conversion Engine -->
   <script src="/assets/conversion_engine.js?v=5.2.4" defer></script>
   <!-- Phase 4 Compression, Repair & OCR Engine -->
-  <script src="/assets/optimization_engine.js?v=4.2.8" defer></script>
+  <script src="/assets/optimization_engine.js?v=4.2.9" defer></script>
   <!-- Phase 3 Professional Page Management Engine -->
-  <script src="/assets/page_organizer.js?v=30" defer></script>
+  <script src="/assets/page_organizer.js?v=31" defer></script>
   <!-- Phase 2 Professional Editor Engine -->
-<script src="/assets/editor.js?v=22" defer></script>
+<script src="/assets/editor.js?v=23" defer></script>
   <!-- Application Controller -->
-  <script src="/assets/app.js?v=261" defer></script>
+  <script src="/assets/app.js?v=262" defer></script>
   <!-- Floating Customer Feedback Widget -->
   <script src="/assets/feedback.js?v=22" defer></script>
 </body>

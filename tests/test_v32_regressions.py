@@ -321,9 +321,9 @@ def test_id374_id451_id499_id504_id496_studio_and_mobile_contracts():
     assert "Sign Out of Paperplane" in index_html
 
     sw_js = (ROOT / "web" / "assets" / "service-worker.js").read_text(encoding="utf-8")
-    assert "const CACHE_NAME = 'paperplane-shell-v264';" in sw_js
-    assert "'/assets/app.js?v=261'" in sw_js
-    assert "'/assets/styles.css?v=108'" in sw_js
+    assert "const CACHE_NAME = 'paperplane-shell-v265';" in sw_js
+    assert "'/assets/app.js?v=262'" in sw_js
+    assert "'/assets/styles.css?v=109'" in sw_js
     app_js = (ROOT / "web" / "assets" / "app.js").read_text(encoding="utf-8")
     assert "function isStudioPdfDocAlive(doc)" in app_js
 
@@ -373,7 +373,9 @@ def test_id457_cashfree_return_runs_before_auth_check_and_recovers_session(monke
 
 def test_id443_id435_id449_id450_auth_resilience_and_modal_feedback():
     app_js = (ROOT / "web" / "assets" / "app.js").read_text(encoding="utf-8")
-    assert "if (hadError && !explicitUnauthenticated) {\n      return;\n    }" in app_js
+    assert "if (hadError && !explicitUnauthenticated) {" in app_js
+    assert "if (!state.user?.authenticated && !hasInitializedTabAuth)" in app_js
+    assert "return;\n    }" in app_js
     assert "function broadcastQuotaOperationsToday" in app_js
     bcast = app_js.split("function broadcastQuotaOperationsToday", 1)[1].split("window.dispatchEvent", 1)[0]
     assert "if (isPaidTierData(state.user) || isPaidTierData(state.billing)) return;" in bcast

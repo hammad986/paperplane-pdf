@@ -217,8 +217,8 @@ def test_v33_frontend_contracts_and_cache_versions():
     assert "translation-retry-btn" in app_js
     assert "service-status-live-detail" in app_js
     assert ".studio-canvas-area { padding-bottom: calc(196px" in styles
-    assert "const CACHE_NAME = 'paperplane-shell-v264';" in sw_js
-    assert "'/assets/pdf_runtime.js?v=32'" in sw_js
-    assert 'href="/assets/styles.css?v=108"' in index_html
-    assert 'src="/assets/pdf_runtime.js?v=32"' in index_html
-    assert 'src="/assets/app.js?v=261"' in index_html
+    assert "const CACHE_NAME = 'paperplane-shell-v265';" in sw_js
+    assert "'/assets/pdf_runtime.js?v=33'" in sw_js
+    assert 'href="/assets/styles.css?v=109"' in index_html
+    assert 'src="/assets/pdf_runtime.js?v=33"' in index_html
+    assert 'src="/assets/app.js?v=262"' in index_html

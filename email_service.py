@@ -8,11 +8,12 @@ import smtplib
 import urllib.error
 import urllib.request
 import time
+import uuid
 from datetime import datetime, timezone
 from html import escape
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from email.utils import formataddr
+from email.utils import formataddr, formatdate, make_msgid
 
 logger = logging.getLogger("paperplane.email")
 
@@ -50,6 +51,13 @@ def _has_authenticated_mailbox_smtp() -> bool:
     return bool(re.fullmatch(r"[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+", from_addr) and from_addr == user_addr)
 
 
+def _build_email_headers(from_addr: str) -> tuple[str, str, str]:
+    """Return unique Date, Message-ID, and X-Entity-Ref-ID headers to prevent threading."""
+    domain_match = re.search(r"@([^@\s<>]+)$", (from_addr or "").strip())
+    domain = domain_match.group(1) if domain_match else None
+    return formatdate(localtime=False), make_msgid(domain=domain), uuid.uuid4().hex
+
+
 def _normalize_recipient_email(to_email: str) -> str:
     """Normalize whitespace while preserving valid subaddressing (+tag) in recipient addresses."""
     return str(to_email or "").strip()
@@ -67,12 +75,17 @@ def _send_resend_api(to_email: str, subject: str, html_body: str, text_body: str
     try:
         from_email = SMTP_FROM_EMAIL or "onboarding@resend.dev"
         sender_header = f"{SMTP_FROM_NAME} <{from_email}>" if SMTP_FROM_NAME else from_email
+        _date_hdr, message_id, entity_ref = _build_email_headers(from_email)
         payload = {
             "from": sender_header,
             "to": [clean_recipient],
             "subject": subject,
             "html": html_body,
-            "text": text_body
+            "text": text_body,
+            "headers": {
+                "X-Entity-Ref-ID": entity_ref,
+                "Message-ID": message_id,
+            },
         }
         req = urllib.request.Request(
             "https://api.resend.com/emails",
@@ -134,38 +147,59 @@ def _send_smtp(to_email: str, subject: str, html_body: str, text_body: str) -> b
         logger.error("Transactional email refused: From address must use a controlled sending domain or matching authenticated SMTP mailbox.")
         return False
 
-    try:
-        msg = MIMEMultipart("alternative")
-        msg["Subject"] = subject
-        msg["From"] = formataddr((SMTP_FROM_NAME, SMTP_FROM_EMAIL))
-        msg["To"] = clean_recipient
+    msg = MIMEMultipart("alternative")
+    date_hdr, message_id, entity_ref = _build_email_headers(SMTP_FROM_EMAIL)
+    msg["Subject"] = subject
+    msg["From"] = formataddr((SMTP_FROM_NAME, SMTP_FROM_EMAIL))
+    msg["To"] = clean_recipient
+    msg["Date"] = date_hdr
+    msg["Message-ID"] = message_id
+    msg["X-Entity-Ref-ID"] = entity_ref
 
-        part1 = MIMEText(text_body, "plain", "utf-8")
-        part2 = MIMEText(html_body, "html", "utf-8")
-        msg.attach(part1)
-        msg.attach(part2)
+    part1 = MIMEText(text_body, "plain", "utf-8")
+    part2 = MIMEText(html_body, "html", "utf-8")
+    msg.attach(part1)
+    msg.attach(part2)
+    raw_msg = msg.as_string()
 
-        if SMTP_PORT == 465:
-            server = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=10)
-        else:
-            server = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=10)
-            server.ehlo()
-            server.starttls()
-            server.ehlo()
+    retry_delays = (0.3,)
+    for attempt in range(len(retry_delays) + 1):
+        server = None
+        try:
+            if SMTP_PORT == 465:
+                server = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=10)
+            else:
+                server = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=10)
+                server.ehlo()
+                server.starttls()
+                server.ehlo()
 
-        if SMTP_USER and SMTP_PASSWORD:
-            server.login(SMTP_USER, SMTP_PASSWORD)
+            if SMTP_USER and SMTP_PASSWORD:
+                server.login(SMTP_USER, SMTP_PASSWORD)
 
-        rejected = server.sendmail(SMTP_FROM_EMAIL, [clean_recipient], msg.as_string())
-        server.quit()
-        if rejected:
-            logger.warning("SMTP rejected recipient(s): %s", list(rejected.keys()))
+            rejected = server.sendmail(SMTP_FROM_EMAIL, [clean_recipient], raw_msg)
+            if rejected:
+                logger.warning("SMTP rejected recipient(s): %s", list(rejected.keys()))
+                return False
+            logger.info("Transactional email accepted by SMTP")
+            return True
+        except (smtplib.SMTPException, OSError) as exc:
+            if attempt < len(retry_delays):
+                logger.warning("SMTP transient failure (%s); retrying", type(exc).__name__)
+                time.sleep(retry_delays[attempt])
+                continue
+            logger.warning("SMTP transactional delivery failed (%s)", type(exc).__name__)
             return False
-        logger.info("Transactional email accepted by SMTP")
-        return True
-    except Exception as exc:
-        logger.warning("SMTP transactional delivery failed (%s)", type(exc).__name__)
-        return False
+        except Exception as exc:
+            logger.warning("SMTP transactional delivery failed (%s)", type(exc).__name__)
+            return False
+        finally:
+            if server is not None:
+                try:
+                    server.quit()
+                except Exception:
+                    pass
+    return False
 
 
 def _dispatch_email(to_email: str, subject: str, html_body: str, text_body: str, *, allow_simulated: bool = True) -> bool:
@@ -224,7 +258,7 @@ def send_otp_email(to_email: str, otp_code: str, purpose: str = "login") -> bool
         f"Hello,\n\n"
         f"{headline}\n\n"
         f"Your 6-digit one-time code is: {otp_code}\n\n"
-        f"This code will expire in 10 minutes.\n"
+        f"This code will expire in 10 minutes. If you do not see it right away, check Spam or All Mail.\n"
         f"If you did not initiate this request, you can safely disregard this message. Never share this code with anyone.\n\n"
         f"The Paperplane PDF Security Team\n{PAPERPLANE_PUBLIC_URL}"
     )
@@ -248,6 +282,7 @@ def send_otp_email(to_email: str, otp_code: str, purpose: str = "login") -> bool
     <div style="background-color: #1a2528; border: 1px solid #33484c; border-radius: 8px; padding: 14px; margin-bottom: 24px; font-size: 13px;">
       <div style="margin-bottom: 6px;"><strong style="color: #a3b8b6;">Validity:</strong> <span style="color: #f0f5f4;">10 minutes</span></div>
       <div><strong style="color: #a3b8b6;">Security Notice:</strong> <span style="color: #a3b8b6;">Do not share this code with anyone. Paperplane staff will never ask for your code.</span></div>
+      <div style="margin-top: 6px; color: #8da5a3;">Delivery tip: Requesting a new code invalidates older codes once the new email is accepted; check Spam or All Mail if delayed.</div>
     </div>
     <p style="color: #708684; font-size: 12px; line-height: 1.4; margin-bottom: 20px;">
       If you did not initiate this request, you can safely ignore this email.

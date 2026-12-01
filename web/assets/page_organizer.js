@@ -106,6 +106,10 @@
     getSelectedSorted() {
       return Array.from(this.selectedPages).sort((a, b) => a - b);
     }
+
+    getSelectedArray() {
+      return this.getSelectedSorted();
+    }
   }
 
   class PaperplanePageOrganizerController {
@@ -285,11 +289,18 @@
             }
 
             const isZip = (resp.headers.get('content-type') || '').includes('zip');
+            const disposition = resp.headers.get('content-disposition') || '';
+            const cdMatch = /filename\*=UTF-8''([^;]+)|filename="?([^";]+)"?/i.exec(disposition);
+            const serverFilename = cdMatch ? decodeURIComponent(cdMatch[1] || cdMatch[2] || '').trim() : '';
+            const cleanBase = String(this.sourceName || 'document.pdf')
+              .replace(/^.*[\\/]/, '')
+              .replace(/^(?:\d{1,4}[-_])?(?:[0-9a-fA-F]{16,32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})[_-]+/, '')
+              .replace(/\.pdf$/i, '') || 'document';
             const blob = await resp.blob();
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
             a.href = url;
-            a.download = isZip ? `split_${this.sourceName.replace('.pdf', '')}.zip` : `split_${this.sourceName}`;
+            a.download = serverFilename || (isZip ? `${cleanBase}_split.zip` : `${cleanBase}_split.pdf`);
             document.body.appendChild(a);
             a.click();
             document.body.removeChild(a);
@@ -1376,8 +1387,13 @@
       const ocrBatchBtn = document.getElementById('batch-ocr-btn');
       if (ocrBatchBtn) {
         ocrBatchBtn.onclick = () => {
-          if (window.openOcrModal) {
-            window.openOcrModal();
+          const selected = this.state?.getSelectedSorted
+            ? this.state.getSelectedSorted()
+            : (this.state?.getSelectedArray ? this.state.getSelectedArray() : []);
+          if (window.PaperplaneOptimization?.openOcrModal) {
+            window.PaperplaneOptimization.openOcrModal(this.sourceFile, selected);
+          } else if (window.openOcrModal) {
+            window.openOcrModal(this.sourceFile, selected);
           } else {
             document.getElementById('studio-ocr-btn')?.click();
           }
