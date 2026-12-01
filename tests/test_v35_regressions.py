@@ -67,6 +67,50 @@ def test_id2_summarize_pdf_uses_full_single_call_timeout_and_monotonic_progress(
     assert attempts == [1, 1]
     assert "Recovered after single transient 429" in text
 
+    # Bluesminds/Nemotron requests disable excessive reasoning thinking tokens and strip safely on HTTP 400 fallback
+    seen_payloads: list[dict] = []
+
+    class _FakeResp:
+        status = 200
+
+        def __init__(self, body_dict: dict):
+            self._raw = json.dumps(body_dict).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def read(self):
+            return self._raw
+
+    def _fake_open_with_fallback(request, timeout=10):
+        req_payload = json.loads(request.data.decode("utf-8"))
+        seen_payloads.append(req_payload)
+        if len(seen_payloads) == 1:
+            import urllib.error
+
+            raise urllib.error.HTTPError(request.full_url, 400, "Bad Request", {}, None)
+        return _FakeResp({"choices": [{"message": {"content": "Summary ok"}}]})
+
+    monkeypatch.setattr(ai_engine, "_open_ai_request", _fake_open_with_fallback)
+    out = ai_engine._provider_request(
+        "sys",
+        "usr",
+        {
+            "provider": "bluesminds",
+            "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+            "api_key": "k",
+            "base_url": "https://provider.example/v1",
+        },
+        timeout_seconds=15.0,
+        max_attempts=1,
+    )
+    assert out == "Summary ok"
+    assert seen_payloads[0].get("chat_template_kwargs") == {"enable_thinking": False}
+    assert "chat_template_kwargs" not in seen_payloads[1]
+
 
 def test_id1_id532_translation_parser_salvages_reasoning_and_partial_json_and_recovers_many_blocks(tmp_path, monkeypatch):
     # Reasoning tags, surrounding prose, and mid-JSON truncation are safely salvaged.

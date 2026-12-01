@@ -1113,6 +1113,10 @@ def _provider_request(
             "temperature": response_temperature,
             "max_tokens": BLUESMINDS_MAX_OUTPUT_TOKENS or 4096,
         }
+        model_lower = model.lower()
+        if provider in {"bluesminds", "nvidia"} or any(tag in model_lower for tag in ("nemotron", "qwen")):
+            # Reasoning-capable models spend ~35s/2k+ thinking tokens per call unless disabled.
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
     elif provider == "anthropic":
         endpoint = f"{base_url}/messages" if base_url.endswith("/v1") else f"{base_url}/v1/messages"
         headers["x-api-key"] = api_key
@@ -1152,7 +1156,9 @@ def _provider_request(
                     pass
         return retry_delays[min(attempt, len(retry_delays) - 1)]
 
-    for attempt in range(attempts):
+    attempt = 0
+    stripped_thinking_fallback = False
+    while attempt < attempts:
         attempts_left = attempts - attempt
         remaining_budget = request_deadline - time.monotonic()
         if remaining_budget <= 0.1:
@@ -1188,6 +1194,17 @@ def _provider_request(
         except urllib.error.HTTPError as error:
             logger.warning("AI provider host=%s attempt=%d timeout=%.1fs HTTP=%s",
                            provider_host, attempt + 1, request_timeout, error.code)
+            if (
+                error.code in (400, 422)
+                and isinstance(payload, dict)
+                and "chat_template_kwargs" in payload
+                and not stripped_thinking_fallback
+            ):
+                stripped_thinking_fallback = True
+                payload.pop("chat_template_kwargs", None)
+                body = json.dumps(payload).encode("utf-8")
+                if (request_deadline - time.monotonic()) > 1.0:
+                    continue
             if attempt + 1 < attempts and error.code in (408, 429, 500, 502, 503, 504):
                 retry_after = error.headers.get("Retry-After") if error.headers else None
                 future_attempts = attempts - attempt - 1
@@ -1205,6 +1222,7 @@ def _provider_request(
                 if delay <= 0:
                     raise RuntimeError(f"AI service returned HTTP {error.code}. Please try again.") from error
                 time.sleep(delay)
+                attempt += 1
                 continue
             raise RuntimeError(f"AI service returned HTTP {error.code}. Please try again.") from error
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
@@ -1218,12 +1236,14 @@ def _provider_request(
                     request_deadline - time.monotonic() - reserve_per_attempt * future_attempts,
                 )
                 time.sleep(min(retry_delay(attempt), sleep_budget))
+                attempt += 1
                 continue
             raise RuntimeError("AI service could not be reached or timed out. Please try again.") from error
         except (ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
             logger.warning("AI provider host=%s attempt=%d returned an empty or invalid response", provider_host, attempt + 1)
             if attempt + 1 < attempts:
                 time.sleep(retry_delay(attempt))
+                attempt += 1
                 continue
             raise RuntimeError("AI service returned an empty or invalid response. Please try again.") from error
     return answer.strip()
@@ -2157,7 +2177,7 @@ def summarize_pdf(
             _report_ai_progress(progress_callback, 80, "Extracting local document highlights across all pages…")
         else:
             completed_chunks = 0
-            with ThreadPoolExecutor(max_workers=min(4, len(chunks_spec)), thread_name_prefix="brief-chunk") as pool:
+            with ThreadPoolExecutor(max_workers=min(3, len(chunks_spec)), thread_name_prefix="brief-chunk") as pool:
                 future_chunks = {pool.submit(summarize_chunk, item): item[0] for item in chunks_spec}
                 for future in as_completed(future_chunks):
                     idx, note = future.result()
@@ -2898,15 +2918,19 @@ def _call_llm_single_with_fast_retry(
     except Exception as exc:
         elapsed = time.monotonic() - started
         err_lower = str(exc).lower()
-        is_transient = any(tok in err_lower for tok in ("429", "502", "503", "rate limit", "temporarily"))
+        is_rate_limit = any(tok in err_lower for tok in ("429", "rate limit"))
+        is_transient = is_rate_limit or any(
+            tok in err_lower for tok in ("502", "503", "temporarily", "empty", "invalid response")
+        )
         remaining_budget = (deadline - time.monotonic()) if deadline is not None else float(timeout_seconds)
         if not is_transient or elapsed > min(10.0, float(timeout_seconds) * 0.45) or remaining_budget < 8.0:
             raise
-        time.sleep(min(1.0, max(0.2, remaining_budget * 0.1)))
+        backoff = min(3.5, max(1.2, remaining_budget * 0.15)) if is_rate_limit else min(1.0, max(0.2, remaining_budget * 0.1))
+        time.sleep(backoff)
         retry_timeout = (
             _bounded_document_timeout(deadline, float(timeout_seconds))
             if deadline is not None
-            else max(1.0, float(timeout_seconds) - elapsed - 1.0)
+            else max(1.0, float(timeout_seconds) - elapsed - backoff)
         )
         kwargs["timeout_seconds"] = retry_timeout
         return call_llm(system_prompt, user_prompt, **kwargs)
