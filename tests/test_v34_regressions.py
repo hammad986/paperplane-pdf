@@ -350,8 +350,8 @@ def test_id522_id341_id340_id430_id467_v34_frontend_contracts():
     assert "scroll-margin-bottom: calc(122px + env(safe-area-inset-bottom, 0px)) !important;" in styles
 
     assert 'href="/assets/styles.css?v=108"' in index_html
-    assert 'src="/assets/app.js?v=260"' in index_html
+    assert 'src="/assets/app.js?v=261"' in index_html
     assert 'src="/assets/editor.js?v=22"' in index_html
     assert 'src="/assets/page_organizer.js?v=30"' in index_html
     assert 'src="/assets/security_forms.js?v=6.2.9"' in index_html
-    assert "const CACHE_NAME = 'paperplane-shell-v263';" in sw_js
+    assert "const CACHE_NAME = 'paperplane-shell-v264';" in sw_js

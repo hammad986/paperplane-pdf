@@ -1569,7 +1569,7 @@ async function safeFetch(url, options = {}) {
       broadcastQuotaOperationsToday(opsTodayHeader);
     }
   } catch (netErr) {
-    if (netErr?.name === 'AbortError' || netErr?.name === 'TimeoutError') throw netErr;
+    if (netErr?.name === 'AbortError' || netErr?.name === 'TimeoutError' || netErr?.uploadStalled) throw netErr;
     const connectionError = new Error(`Connection error: Could not reach server. (${netErr.message})`);
     connectionError.networkFailure = true;
     throw connectionError;

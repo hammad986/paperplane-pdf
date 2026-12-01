@@ -1,10 +1,10 @@
-const CACHE_NAME = 'paperplane-shell-v263';
+const CACHE_NAME = 'paperplane-shell-v264';
 const APP_SHELL = [
   '/manifest.webmanifest',
   '/assets/styles.css?v=108',
   '/assets/theme-init.js?v=13',
   '/assets/editor.js?v=22',
-  '/assets/app.js?v=260',
+  '/assets/app.js?v=261',
   '/assets/feedback.js?v=22',
   '/assets/security_forms.js?v=6.2.9',
   '/assets/optimization_engine.js?v=4.2.8',
