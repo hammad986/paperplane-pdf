@@ -2910,11 +2910,15 @@ def process(operation: str, inputs: list[Path], options: dict, output_dir: Path)
     stem = _clean_output_stem(source, options)
     output = output_dir / f"{stem}_{operation}.pdf"
 
+    last_reported_progress = 12
+
     def write_job_progress(percent: int, message: str) -> None:
+        nonlocal last_reported_progress
         progress_path = output_dir / ".job-progress.json"
         tmp_path = output_dir / ".job-progress.json.tmp"
         try:
-            clamped = max(0, min(100, int(percent)))
+            clamped = max(last_reported_progress, min(100, int(percent)))
+            last_reported_progress = clamped
             tmp_path.write_text(
                 json.dumps({"progress": clamped, "message": str(message)}),
                 encoding="utf-8",
@@ -8025,7 +8029,7 @@ def run_job(
 ) -> None:
     job_dir = JOBS / job_id
     try:
-        update_job(job_id, status="processing", progress=20)
+        update_job(job_id, status="processing", progress=12)
         result = process(operation, paths, options, job_dir)
         update_job(
             job_id,
@@ -8065,7 +8069,8 @@ def job_status(
                 prog_data = json.loads(progress_path.read_text(encoding="utf-8"))
                 if isinstance(prog_data, dict):
                     if isinstance(prog_data.get("progress"), (int, float)):
-                        res["progress"] = max(0, min(100, int(prog_data["progress"])))
+                        prog_val = max(0, min(100, int(prog_data["progress"])))
+                        res["progress"] = max(int(res.get("progress") or 0), prog_val)
                     if prog_data.get("message"):
                         res["progress_message"] = str(prog_data["message"])
             except Exception:

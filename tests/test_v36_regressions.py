@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from unittest.mock import patch
@@ -9,6 +10,7 @@ import fitz
 import pytest
 from fastapi.testclient import TestClient
 
+import ai_engine
 import converters
 import email_service
 import persistence
@@ -335,3 +337,50 @@ def test_id525_deploy_script_blocks_dirty_tree_on_live_run(monkeypatch):
     assert "dry-run notice" in advisory.lower()
     with pytest.raises(deploy_production.DeploymentError, match="non-clean git state"):
         deploy_production.validate_git_cleanliness(dry_run=False)
+
+
+def test_job_progress_monotonic_across_run_job_and_status_polls(monkeypatch, tmp_path):
+    """Polling /api/jobs/{id} must never regress from initial run_job progress to ai_engine 15%."""
+    monkeypatch.setattr(persistence, "DATABASE", tmp_path / "mono_progress.db")
+    monkeypatch.setattr(server, "JOBS", tmp_path / "jobs")
+    persistence.init_db()
+
+    source = _make_sample_pdf(tmp_path / "mono_src.pdf", pages=2)
+    observed: list[int] = []
+    job_id, guest_tok = persistence.create_job("translate", None, 3600, guest_token="tok-mono-123")
+    (server.JOBS / job_id).mkdir(parents=True, exist_ok=True)
+    client = TestClient(server.app)
+
+    def _poll() -> int:
+        r = client.get(f"/api/jobs/{job_id}", headers={"X-Guest-Token": guest_tok})
+        assert r.status_code == 200
+        return int(r.json()["progress"])
+
+    def _fake_translate(_src, output, *, target_lang="es", report=None, progress_callback=None):
+        observed.append(_poll())
+        for pct in (15, 10, 55):
+            if progress_callback:
+                progress_callback(pct, f"step {pct}")
+            observed.append(_poll())
+        Path(output).write_bytes(source.read_bytes())
+        if isinstance(report, dict):
+            report["translation_status"] = "completed"
+            report["translated_fraction"] = 1.0
+            report["translated_block_fraction"] = 1.0
+        return Path(output)
+
+    monkeypatch.setattr(ai_engine, "translate_pdf_layout", _fake_translate)
+    server.run_job(job_id, "translate", [source], {"target_language": "es"}, None)
+    observed.append(_poll())
+
+    assert observed == [12, 15, 15, 55, 100]
+    assert observed == sorted(observed)
+
+    # Also verify job_status never dips below DB progress if file progress lags
+    job_id2, guest_tok2 = persistence.create_job("summarize", None, 3600, guest_token="tok-mono-456")
+    persistence.update_job(job_id2, status="processing", progress=25)
+    j2_dir = server.JOBS / job_id2
+    j2_dir.mkdir(parents=True, exist_ok=True)
+    (j2_dir / ".job-progress.json").write_text(json.dumps({"progress": 15, "message": "early"}), encoding="utf-8")
+    r2 = client.get(f"/api/jobs/{job_id2}", headers={"X-Guest-Token": guest_tok2})
+    assert r2.status_code == 200 and r2.json()["progress"] == 25
