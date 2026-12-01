@@ -14,7 +14,7 @@
   
 
   <script src="/assets/theme-init.js?v=13"></script>
-  <link rel="stylesheet" href="/assets/styles.css?v=107" />
+  <link rel="stylesheet" href="/assets/styles.css?v=108" />
 
 </head>
 <body class="light-mode auth-pending">
@@ -2200,7 +2200,14 @@ async function convertFileInBrowser(file, operation = 'compress') {
         <h3 id="reset-password-title">Create New Password</h3>
         <button type="button" class="close-modal-btn" id="close-reset-modal" aria-label="Close reset password dialog"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
       </div>
-      <p style="font-size: 13px; color: var(--text-muted); margin-bottom: 16px; line-height: 1.5;">Enter and confirm your new account password (at least 8 characters).</p>
+      <p id="reset-password-subtitle" style="font-size: 13px; color: var(--text-muted); margin-bottom: 16px; line-height: 1.5;">Enter and confirm your new account password (at least 8 characters).</p>
+      <div id="reset-password-missing-token" hidden style="margin-bottom: 14px;">
+        <p style="font-size: 13px; color: var(--text-muted); margin: 0 0 14px; line-height: 1.55;">Open the password reset link sent to your email address to set a new password. Each link works once and expires cleanly.</p>
+        <div style="display: flex; flex-direction: column; gap: 8px;">
+          <button type="button" class="btn-primary-action" id="reset-request-link-btn" style="width: 100%; justify-content: center;">Request a New Reset Link</button>
+          <button type="button" class="btn-outline" id="reset-back-signin-btn" style="width: 100%; justify-content: center;">Back to Sign In</button>
+        </div>
+      </div>
       <form id="reset-password-form">
         <input type="hidden" id="reset-token" />
         <div class="option-field" style="margin-bottom: 14px;">
@@ -3656,11 +3663,11 @@ async function convertFileInBrowser(file, operation = 'compress') {
   <!-- Phase 4 Compression, Repair & OCR Engine -->
   <script src="/assets/optimization_engine.js?v=4.2.8" defer></script>
   <!-- Phase 3 Professional Page Management Engine -->
-  <script src="/assets/page_organizer.js?v=29" defer></script>
+  <script src="/assets/page_organizer.js?v=30" defer></script>
   <!-- Phase 2 Professional Editor Engine -->
 <script src="/assets/editor.js?v=22" defer></script>
   <!-- Application Controller -->
-  <script src="/assets/app.js?v=258" defer></script>
+  <script src="/assets/app.js?v=259" defer></script>
   <!-- Floating Customer Feedback Widget -->
   <script src="/assets/feedback.js?v=22" defer></script>
 </body>

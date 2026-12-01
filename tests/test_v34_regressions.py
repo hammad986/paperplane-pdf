@@ -193,6 +193,11 @@ def test_id1_id2_id359_id493_ai_config_capabilities_classifier_and_translation(m
     assert body["model"]
     assert "nvapi-unit-test-secret" not in caps.text
 
+    monkeypatch.setattr(ai_engine, "test_bluesminds_connectivity", lambda: {"status": "inference_succeeded", "http_status": 200})
+    probed = client.get("/api/ai/capabilities?probe=true")
+    assert probed.status_code == 200
+    assert probed.json()["executive_brief_available"] is True
+
     # AI progress milestones fire through completion/embedding steps
     pdf_in = _make_sample_pdf(tmp_path / "translate_v34.pdf", pages=1, text_prefix="Hello World")
     pdf_out = tmp_path / "translate_v34_es.pdf"
@@ -337,15 +342,16 @@ def test_id522_id341_id340_id430_id467_v34_frontend_contracts():
     assert "new BroadcastChannel(QUOTA_SYNC_STORAGE_KEY)" in app_js
     assert "studioEditsSessionKey" in app_js
     assert "mirrorStudioEditsRecordToSession" in app_js
+    assert "state.studio.srcFile?.size !== file.size" not in app_js
     assert "window.persistPaperplaneStudioEdits?.({ immediate: true })" in editor_js
 
     assert ".topbar:has(#install-app-btn:not([hidden])) .topbar-right" in styles
     assert "display: contents !important;" in styles
     assert "scroll-margin-bottom: calc(122px + env(safe-area-inset-bottom, 0px)) !important;" in styles
 
-    assert 'href="/assets/styles.css?v=107"' in index_html
-    assert 'src="/assets/app.js?v=258"' in index_html
+    assert 'href="/assets/styles.css?v=108"' in index_html
+    assert 'src="/assets/app.js?v=259"' in index_html
     assert 'src="/assets/editor.js?v=22"' in index_html
-    assert 'src="/assets/page_organizer.js?v=29"' in index_html
+    assert 'src="/assets/page_organizer.js?v=30"' in index_html
     assert 'src="/assets/security_forms.js?v=6.2.9"' in index_html
-    assert "const CACHE_NAME = 'paperplane-shell-v261';" in sw_js
+    assert "const CACHE_NAME = 'paperplane-shell-v262';" in sw_js

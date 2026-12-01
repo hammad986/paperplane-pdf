@@ -559,7 +559,7 @@
       const countBadge = document.getElementById('studio-page-count');
       if (countBadge) countBadge.textContent = totalPages;
 
-      this.renderThumbnails();
+      this._renderPromise = this.renderThumbnails();
       this._updateBatchToolbar();
     }
 
@@ -602,13 +602,28 @@
       grid.appendChild(dropIndicator);
 
       const resolveClosestCardAtPoint = (clientX, clientY) => {
+        if (typeof document.elementsFromPoint === 'function') {
+          const stack = document.elementsFromPoint(clientX, clientY);
+          for (const el of stack) {
+            const c = el?.closest?.('.organizer-thumb-card');
+            if (c && grid.contains(c) && !c.classList.contains('dragging')) {
+              const rect = c.getBoundingClientRect();
+              if (rect.width > 0 && rect.height > 0) return { card: c, rect };
+            }
+          }
+        }
         const direct = document.elementFromPoint(clientX, clientY)?.closest?.('.organizer-thumb-card');
-        if (direct && grid.contains(direct)) return { card: direct, rect: direct.getBoundingClientRect() };
+        if (direct && grid.contains(direct) && !direct.classList.contains('dragging')) {
+          const rect = direct.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) return { card: direct, rect };
+        }
         const allCards = Array.from(grid.querySelectorAll('.organizer-thumb-card'));
         let best = null;
         let bestDist = Infinity;
         for (const c of allCards) {
+          if (c.classList.contains('dragging')) continue;
           const r = c.getBoundingClientRect();
+          if (!r || r.width <= 0 || r.height <= 0) continue;
           const cx = r.left + r.width / 2;
           const cy = r.top + r.height / 2;
           const dist = Math.hypot(clientX - cx, clientY - cy);
@@ -890,6 +905,11 @@
     _bindCardEvents(card, pageNum) {
       // Click selection
       card.addEventListener('click', (e) => {
+        if (this._suppressCardClickUntil && performance.now() < this._suppressCardClickUntil) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
         if (e.target.closest('.thumb-mini-btn')) return; // Ignore quick action buttons
         if (e.target.closest('.thumb-checkbox-label')) {
           e.stopPropagation();
@@ -1064,18 +1084,28 @@
           }
           if (!drag.moved) return;
           moveEvent.preventDefault();
-          const scrollContainer = document.getElementById('studio-thumbnails-container') || document.getElementById('organizer-grid')?.parentElement;
-          if (scrollContainer && scrollContainer.scrollHeight > scrollContainer.clientHeight) {
-            const sRect = scrollContainer.getBoundingClientRect();
-            if (moveEvent.clientY < sRect.top + 48) {
-              scrollContainer.scrollTop = Math.max(0, scrollContainer.scrollTop - 28);
-            } else if (moveEvent.clientY > sRect.bottom - 48) {
-              scrollContainer.scrollTop = Math.min(scrollContainer.scrollHeight, scrollContainer.scrollTop + 28);
+          const scrollCandidates = [
+            document.getElementById('organizer-grid'),
+            document.getElementById('studio-thumbnails-container'),
+            document.querySelector('.studio-sidebar-scroll'),
+            document.getElementById('organizer-grid')?.parentElement,
+          ].filter(Boolean);
+          for (const scrollContainer of scrollCandidates) {
+            if (scrollContainer.scrollHeight > scrollContainer.clientHeight + 2) {
+              const sRect = scrollContainer.getBoundingClientRect();
+              if (sRect.height > 0 && moveEvent.clientY < sRect.top + 48) {
+                scrollContainer.scrollTop = Math.max(0, scrollContainer.scrollTop - 28);
+                break;
+              } else if (sRect.height > 0 && moveEvent.clientY > sRect.bottom - 48) {
+                scrollContainer.scrollTop = Math.min(scrollContainer.scrollHeight, scrollContainer.scrollTop + 28);
+                break;
+              }
             }
           }
           const hit = this._resolveClosestCardAtPoint?.(moveEvent.clientX, moveEvent.clientY);
           const rawEl = document.elementFromPoint(moveEvent.clientX, moveEvent.clientY);
-          const targetCard = hit?.card || rawEl?.closest?.('.organizer-thumb-card');
+          const directCard = rawEl?.closest?.('.organizer-thumb-card');
+          const targetCard = hit?.card || (directCard && !directCard.classList.contains('dragging') ? directCard : null);
           if (!targetCard) return;
           drag.targetPage = parseInt(targetCard.dataset.page, 10);
           drag.isAfter = this._computeDropIsAfter(targetCard, moveEvent.clientX, moveEvent.clientY);
@@ -1086,15 +1116,11 @@
           if (!drag || endEvent.pointerId !== drag.pointerId) return;
           cleanupWindowListeners();
           this.pointerDrag = null;
-          if (drag.sourceCard) {
-            drag.sourceCard.draggable = true;
-            drag.sourceCard.classList.remove('dragging');
-          }
-          this._hideDropIndicator();
           if (!drag.moved && Math.hypot(endEvent.clientX - drag.startX, endEvent.clientY - drag.startY) >= 5) {
             drag.moved = true;
           }
           if (!cancelled && drag.moved) {
+            this._suppressCardClickUntil = performance.now() + 400;
             const hit = this._resolveClosestCardAtPoint?.(endEvent.clientX, endEvent.clientY);
             const finalCard = hit?.card;
             if (finalCard) {
@@ -1104,16 +1130,29 @@
                 drag.isAfter = this._computeDropIsAfter(finalCard, endEvent.clientX, endEvent.clientY);
               }
             }
+            if (drag.sourceCard) {
+              drag.sourceCard.draggable = true;
+              drag.sourceCard.classList.remove('dragging');
+            }
+            this._hideDropIndicator();
             if (drag.targetPage && drag.targetPage !== drag.sourcePage) {
               this.draggedPage = drag.sourcePage;
               this._executeDropReorder(drag.targetPage, drag.isAfter);
             }
-          } else if (!cancelled && Math.hypot(endEvent.clientX - drag.startX, endEvent.clientY - drag.startY) >= 4) {
-            const hit = this._resolveClosestCardAtPoint?.(endEvent.clientX, endEvent.clientY);
-            const parsedPage = hit?.card ? parseInt(hit.card.dataset.page, 10) : 0;
-            if (parsedPage && parsedPage !== drag.sourcePage) {
-              this.draggedPage = drag.sourcePage;
-              this._executeDropReorder(parsedPage, this._computeDropIsAfter(hit.card, endEvent.clientX, endEvent.clientY));
+          } else {
+            if (drag.sourceCard) {
+              drag.sourceCard.draggable = true;
+              drag.sourceCard.classList.remove('dragging');
+            }
+            this._hideDropIndicator();
+            if (!cancelled && Math.hypot(endEvent.clientX - drag.startX, endEvent.clientY - drag.startY) >= 4) {
+              this._suppressCardClickUntil = performance.now() + 400;
+              const hit = this._resolveClosestCardAtPoint?.(endEvent.clientX, endEvent.clientY);
+              const parsedPage = hit?.card ? parseInt(hit.card.dataset.page, 10) : 0;
+              if (parsedPage && parsedPage !== drag.sourcePage) {
+                this.draggedPage = drag.sourcePage;
+                this._executeDropReorder(parsedPage, this._computeDropIsAfter(hit.card, endEvent.clientX, endEvent.clientY));
+              }
             }
           }
           this.draggedPage = null;
@@ -1569,9 +1608,17 @@
     async reorderPages(newOrderArray, opts = {}) {
       if (this._mutatingPages) {
         window.showToast?.('A page reorder is already in progress. Please wait…', 'info');
-        return;
+        return false;
       }
       const snapshot = this._snapshotUnsavedAnnotations();
+      if (snapshot.length > 0 && !opts.skipUnsavedPrompt && typeof window.confirmAction === 'function') {
+        const noun = snapshot.length === 1 ? '1 unsaved annotation' : `${snapshot.length} unsaved annotations`;
+        const confirmed = await window.confirmAction(
+          `This document has ${noun}. Reordering pages will rewrite page numbers and carry matching edits onto the moved pages. Continue?`,
+          { confirmLabel: 'Reorder pages' }
+        );
+        if (!confirmed) return false;
+      }
 
       this._mutatingPages = true;
       try {
@@ -1589,6 +1636,9 @@
           const primaryOld = selectedOldPages.length ? Number(selectedOldPages[0]) : Number(previousPage);
           const nextActive = pageMap.get(primaryOld) || pageMap.get(Number(previousPage)) || 1;
           await this._reloadPdfAfterMutation(newFile, nextActive);
+          if (this._renderPromise) {
+            try { await this._renderPromise; } catch { /* thumbnail refresh already fell back */ }
+          }
           const restored = this._restoreAnnotationsWithPageMap(snapshot, pageMap);
           await window.persistPaperplaneStudioEdits?.({ immediate: true });
           const restoredSelected = selectedOldPages.map(p => pageMap.get(Number(p))).filter(Boolean);
@@ -1615,7 +1665,12 @@
             restored ? `Pages reordered — ${restored} annotation(s) kept on their moved pages.` : 'Pages reordered successfully.',
             'success'
           );
+          return true;
         }
+        return false;
+      } catch (err) {
+        window.showToast?.(err?.message || 'Could not reorder pages. Try again.', 'error', 4500);
+        return false;
       } finally {
         this._mutatingPages = false;
       }

@@ -70,8 +70,13 @@ function withBrowserTimeout(promise, ms = 15000, message = 'Browser operation ti
   ]);
 }
 
+let _recentQuotaCheck = { ts: 0, scope: '', result: null };
 async function checkDailyQuotaBeforeUpload(signal) {
   if (isPaidTierData(state.user) || isPaidTierData(state.billing)) return { allowed: true };
+  const scope = typeof localWorkScope === 'function' ? localWorkScope() : 'guest';
+  if (_recentQuotaCheck.result && _recentQuotaCheck.scope === scope && Date.now() - _recentQuotaCheck.ts < 1500) {
+    return _recentQuotaCheck.result;
+  }
   try {
     const resp = await paperplaneNativeFetch('/api/quota/check', {
       credentials: 'same-origin',
@@ -86,7 +91,9 @@ async function checkDailyQuotaBeforeUpload(signal) {
     if (info && Number.isFinite(Number(info.usage_today))) {
       broadcastQuotaOperationsToday(info.usage_today, { emitStorage: false });
     }
-    return info || { allowed: true };
+    const normalized = info || { allowed: true };
+    _recentQuotaCheck = { ts: Date.now(), scope, result: normalized };
+    return normalized;
   } catch (err) {
     if (err?.name === 'AbortError') throw err;
     return { allowed: true };
@@ -1124,6 +1131,12 @@ function showToast(message, type = 'success', duration = 3500) {
         toast.style.setProperty('--studio-toast-top', `${Math.ceil(Math.max(toolbarBottom + 10, pageRect.top))}px`);
         return;
       }
+      if (type === 'error' || type === 'warning') {
+        toast.style.left = '';
+        toast.style.right = '';
+        toast.style.setProperty('--studio-toast-top', `${Math.ceil(Math.max(8, toolbarBottom + 10))}px`);
+        return;
+      }
       // Keep the live announcement, but never cover a visible PDF or the
       // fixed Studio commands when this viewport has no clear placement.
       toast.classList.add('toast-visually-hidden');
@@ -1423,6 +1436,37 @@ async function safeFetch(url, options = {}) {
       response = await new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         let settled = false;
+        const stallTimeoutMs = Number.isFinite(Number(requestOptions.uploadStallTimeoutMs))
+          ? Math.max(0, Number(requestOptions.uploadStallTimeoutMs))
+          : 15000;
+        let lastLoadedBytes = -1;
+        let uploadFinished = false;
+        let stallTimer = null;
+        const clearStallTimer = () => {
+          if (stallTimer !== null) {
+            window.clearTimeout(stallTimer);
+            stallTimer = null;
+          }
+        };
+        const cleanup = () => {
+          clearStallTimer();
+          requestOptions.signal?.removeEventListener('abort', onSignalAbort);
+        };
+        const armStallWatchdog = () => {
+          clearStallTimer();
+          if (settled || uploadFinished || stallTimeoutMs <= 0) return;
+          stallTimer = window.setTimeout(() => {
+            if (settled || uploadFinished) return;
+            settled = true;
+            cleanup();
+            try { xhr.abort(); } catch { /* ignore */ }
+            const stallErr = new Error('Upload stalled before reaching server.');
+            stallErr.networkFailure = true;
+            stallErr.uploadStalled = true;
+            stallErr.status = 408;
+            reject(stallErr);
+          }, stallTimeoutMs);
+        };
         const onSignalAbort = () => {
           cleanup();
           if (!settled) {
@@ -1431,14 +1475,25 @@ async function safeFetch(url, options = {}) {
           }
           try { xhr.abort(); } catch { /* ignore */ }
         };
-        const cleanup = () => {
-          requestOptions.signal?.removeEventListener('abort', onSignalAbort);
-        };
         xhr.open(requestOptions.method || 'GET', url, true);
         xhr.withCredentials = requestOptions.credentials === 'include';
         Object.entries(requestOptions.headers || {}).forEach(([name, value]) => xhr.setRequestHeader(name, value));
         xhr.upload.onprogress = event => {
-          if (event.lengthComputable && event.total > 0) onUploadProgress(event.loaded, event.total);
+          if (event.lengthComputable && event.total > 0) {
+            if (event.loaded > lastLoadedBytes) {
+              lastLoadedBytes = event.loaded;
+              armStallWatchdog();
+            }
+            onUploadProgress(event.loaded, event.total);
+          }
+        };
+        xhr.upload.onload = () => {
+          uploadFinished = true;
+          clearStallTimer();
+        };
+        xhr.upload.onloadend = () => {
+          uploadFinished = true;
+          clearStallTimer();
         };
         xhr.onload = () => {
           cleanup();
@@ -1473,6 +1528,7 @@ async function safeFetch(url, options = {}) {
           }
           requestOptions.signal.addEventListener('abort', onSignalAbort, { once: true });
         }
+        armStallWatchdog();
         xhr.send(requestOptions.body ?? null);
       });
     } else {
@@ -1603,10 +1659,19 @@ async function submitJobWithUploadProgress(form, operation, options, files, sign
   };
   const useChunks = safeFiles.some(file => file.size > 10 * 1024 * 1024);
   if (!useChunks) {
-    return retrySubmission(() => safeFetch('/api/jobs', {
-      method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: form, signal,
-      onUploadProgress: (loaded, total) => onProgress(loaded, total)
-    }));
+    try {
+      return await retrySubmission(() => safeFetch('/api/jobs', {
+        method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: form, signal,
+        onUploadProgress: (loaded, total) => onProgress(loaded, total)
+      }));
+    } catch (directError) {
+      const canFallbackChunked = !signal?.aborted
+        && safeFiles.length > 0
+        && safeFiles.every(file => Number(file?.size || 0) > 0)
+        && (directError?.uploadStalled || directError?.networkFailure || [502, 503, 504].includes(Number(directError?.status)));
+      if (!canFallbackChunked) throw directError;
+      updateProgress(2, null, 'Switching to resumable chunked upload…');
+    }
   }
 
   const totalBytes = safeFiles.reduce((sum, file) => sum + file.size, 0);
@@ -1624,11 +1689,11 @@ async function submitJobWithUploadProgress(form, operation, options, files, sign
         if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
         const start = chunkIndex * session.chunk_bytes;
         const chunk = file.slice(start, Math.min(file.size, start + session.chunk_bytes));
-        $('#progress-status-title').textContent = `Uploading file ${fileIndex + 1} of ${files.length}…`;
-        await safeFetch(`/api/uploads/chunked/${encodeURIComponent(session.upload_id)}/${fileIndex}/${chunkIndex}`, {
+        $('#progress-status-title').textContent = `Uploading file ${fileIndex + 1} of ${safeFiles.length}…`;
+        await retrySubmission(() => safeFetch(`/api/uploads/chunked/${encodeURIComponent(session.upload_id)}/${fileIndex}/${chunkIndex}`, {
           method: 'PUT', body: chunk, signal,
           onUploadProgress: (loaded, total) => onProgress(completedBytes + Math.min(loaded, total), totalBytes)
-        });
+        }));
         completedBytes += chunk.size;
         onProgress(completedBytes, totalBytes);
       }
@@ -5606,7 +5671,17 @@ function renderOptions() {
   } else if (state.operation === 'metadata') {
     fields += field('title', 'Document Title', 'text', '') + field('author', 'Author', 'text', '') + field('subject', 'Subject', 'text', '');
   } else if (state.operation === 'forms') {
-    fields += `<div class="option-field option-field-wide"><label for="fields">Form JSON Map</label><textarea id="fields" rows="3" wrap="soft" placeholder='{"Name":"Alex", "Email":"alex@example.com", "City":"Pune"}'></textarea></div>`;
+    fields += `<div class="option-field option-field-wide">
+      <div id="forms-detected-panel" class="forms-detected-panel" hidden>
+        <div class="forms-detected-header">
+          <span id="forms-detected-status" class="option-help">Inspecting PDF form fields…</span>
+          <button type="button" class="btn-secondary-inline" id="forms-use-template-btn" hidden>Use field template</button>
+        </div>
+        <div id="forms-detected-fields" class="forms-detected-fields"></div>
+      </div>
+      <label for="fields">Form JSON Map</label>
+      <textarea id="fields" rows="3" wrap="soft" placeholder='{"Name":"Alex", "Email":"alex@example.com", "City":"Pune"}'></textarea>
+    </div>`;
   } else if (state.operation === 'ai_extract') {
     fields += selectField('doc_type', 'Document Type', ['auto', 'general', 'invoice', 'resume']);
   }
@@ -5622,6 +5697,13 @@ function renderOptions() {
     });
     if (state.files[0]?.name.toLowerCase().endsWith('.pdf')) {
       void prefillMetadataFields(state.files[0]);
+    }
+  }
+
+  if (state.operation === 'forms') {
+    $('#fields')?.addEventListener('input', event => { event.currentTarget.dataset.userEdited = 'true'; });
+    if (state.files[0]?.name.toLowerCase().endsWith('.pdf')) {
+      void prefillFormFieldsPanel(state.files[0]);
     }
   }
 
@@ -6190,8 +6272,162 @@ async function prefillMetadataFields(targetFile) {
   } catch { /* Keep the editable fields available when metadata cannot be read. */ }
 }
 
+let formFieldDetectRequestSeq = 0;
+async function prefillFormFieldsPanel(targetFile) {
+  const panel = $('#forms-detected-panel');
+  const statusEl = $('#forms-detected-status');
+  const listEl = $('#forms-detected-fields');
+  const templateBtn = $('#forms-use-template-btn');
+  const textarea = $('#fields');
+  if (!panel || !statusEl || !listEl || !targetFile?.name?.toLowerCase().endsWith('.pdf')) {
+    if (panel) panel.hidden = true;
+    return;
+  }
+  const reqSeq = ++formFieldDetectRequestSeq;
+  panel.hidden = false;
+  statusEl.textContent = 'Inspecting PDF form fields…';
+  listEl.replaceChildren();
+  if (templateBtn) templateBtn.hidden = true;
+  if (textarea && !textarea.value.trim()) textarea.dataset.userEdited = '';
+  try {
+    const buffer = await targetFile.arrayBuffer();
+    if (reqSeq !== formFieldDetectRequestSeq || state.operation !== 'forms' || state.files[0] !== targetFile) return;
+    const fields = [];
+    const seenNames = new Set();
+    const recordField = (name, typeLabel, sampleVal) => {
+      const cleanName = String(name || '').trim();
+      if (!cleanName || seenNames.has(cleanName)) return;
+      seenNames.add(cleanName);
+      fields.push({ name: cleanName, type: typeLabel || 'Text', sample: sampleVal });
+    };
+    try {
+      const PDFLib = await window.PaperplanePdfRuntime.ensurePdfLib();
+      const doc = await PDFLib.PDFDocument.load(buffer, { ignoreEncryption: true });
+      const form = doc.getForm();
+      for (const field of form.getFields()) {
+        const name = field.getName?.() || '';
+        const ctor = field.constructor?.name || '';
+        let typeLabel = 'Text';
+        let sample = '';
+        if (/CheckBox/i.test(ctor)) {
+          typeLabel = 'Checkbox';
+          try { sample = Boolean(field.isChecked?.()); } catch { sample = false; }
+        } else if (/Dropdown/i.test(ctor)) {
+          typeLabel = 'Dropdown';
+          try {
+            const sel = field.getSelected?.();
+            const opts = field.getOptions?.();
+            sample = (Array.isArray(sel) && sel[0]) || (Array.isArray(opts) && opts[0]) || '';
+          } catch { sample = ''; }
+        } else if (/RadioGroup/i.test(ctor)) {
+          typeLabel = 'Radio';
+          try {
+            const sel = field.getSelected?.();
+            const opts = field.getOptions?.();
+            sample = sel || (Array.isArray(opts) && opts[0]) || '';
+          } catch { sample = ''; }
+        } else if (/OptionList/i.test(ctor)) {
+          typeLabel = 'List';
+          try {
+            const sel = field.getSelected?.();
+            const opts = field.getOptions?.();
+            sample = (Array.isArray(sel) && sel[0]) || (Array.isArray(opts) && opts[0]) || '';
+          } catch { sample = ''; }
+        } else {
+          try { sample = field.getText?.() || ''; } catch { sample = ''; }
+        }
+        recordField(name, typeLabel, sample);
+      }
+    } catch { /* Fall through to pdf.js widget inspection */ }
+
+    if (!fields.length && window.PaperplanePdfRuntime?.ensurePdfJs) {
+      try {
+        const pdfjsLib = await window.PaperplanePdfRuntime.ensurePdfJs();
+        const task = pdfjsLib.getDocument({ data: buffer.slice(0), isEvalSupported: false });
+        const pdfDoc = await task.promise;
+        try {
+          const pagesToScan = Math.min(pdfDoc.numPages || 0, 20);
+          for (let pageNo = 1; pageNo <= pagesToScan; pageNo += 1) {
+            const page = await pdfDoc.getPage(pageNo);
+            const annots = await page.getAnnotations();
+            for (const annot of annots || []) {
+              if (annot?.subtype !== 'Widget' || !annot.fieldName) continue;
+              const ft = String(annot.fieldType || 'Tx');
+              const typeLabel = ft === 'Btn' ? (annot.radioButton ? 'Radio' : 'Checkbox') : ft === 'Ch' ? 'Dropdown' : 'Text';
+              const sample = typeLabel === 'Checkbox' ? Boolean(annot.checkBox && annot.fieldValue && annot.fieldValue !== 'Off') : (annot.fieldValue || '');
+              recordField(annot.fieldName, typeLabel, sample);
+            }
+          }
+        } finally {
+          await task.destroy();
+        }
+      } catch { /* ignore fallback errors */ }
+    }
+
+    if (reqSeq !== formFieldDetectRequestSeq || state.operation !== 'forms' || state.files[0] !== targetFile) return;
+    if (!fields.length) {
+      statusEl.textContent = 'No interactive AcroForm fields detected in this PDF.';
+      return;
+    }
+    statusEl.textContent = `Detected ${fields.length} fillable field${fields.length === 1 ? '' : 's'} — click any field to insert or edit below:`;
+    const templateObj = {};
+    fields.forEach(item => {
+      templateObj[item.name] = item.sample;
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'forms-field-chip';
+      chip.dataset.fieldName = item.name;
+      chip.dataset.fieldType = item.type;
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'forms-field-chip__name';
+      nameSpan.textContent = item.name;
+      const typeSpan = document.createElement('span');
+      typeSpan.className = 'forms-field-chip__type';
+      typeSpan.textContent = item.type;
+      chip.append(nameSpan, typeSpan);
+      chip.onclick = () => {
+        if (!textarea) return;
+        let current = {};
+        try {
+          const parsed = JSON.parse(textarea.value || '{}');
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) current = parsed;
+        } catch { /* start clean object if malformed */ }
+        if (!(item.name in current)) current[item.name] = item.sample;
+        textarea.value = JSON.stringify(current, null, 2);
+        textarea.dataset.userEdited = 'true';
+        textarea.focus();
+        updateButton?.();
+      };
+      listEl.appendChild(chip);
+    });
+    const templateJson = JSON.stringify(templateObj, null, 2);
+    if (templateBtn) {
+      templateBtn.hidden = false;
+      templateBtn.onclick = () => {
+        if (!textarea) return;
+        textarea.value = templateJson;
+        textarea.dataset.userEdited = 'true';
+        textarea.focus();
+        updateButton?.();
+      };
+    }
+    if (textarea) {
+      textarea.placeholder = templateJson;
+      if (!textarea.value.trim() && textarea.dataset.userEdited !== 'true') {
+        textarea.value = templateJson;
+      }
+    }
+  } catch {
+    if (reqSeq !== formFieldDetectRequestSeq) return;
+    statusEl.textContent = 'Could not read PDF form schema locally; enter a Form JSON Map below.';
+  }
+}
+
   if (state.operation === 'metadata' && state.files[0]?.name.toLowerCase().endsWith('.pdf')) {
     void prefillMetadataFields(state.files[0]);
+  }
+  if (state.operation === 'forms' && state.files[0]?.name.toLowerCase().endsWith('.pdf')) {
+    void prefillFormFieldsPanel(state.files[0]);
   }
 
   // If on Split tool, analyze page count dynamically
@@ -7171,31 +7407,39 @@ async function waitForJob(url, signal, onProgress = null, { notFoundMessage = nu
 }
 
 async function submitAsyncAiJob(operation, rawFile, options, signal, onProgress = null) {
+  let highestPct = 0;
+  const emitProgress = update => {
+    if (!update || typeof update !== 'object') return;
+    const next = { ...update };
+    if (Number.isFinite(Number(next.progress))) {
+      highestPct = Math.max(highestPct, Math.min(100, Number(next.progress)));
+      next.progress = highestPct;
+    }
+    onProgress?.(next);
+  };
   const quota = await checkDailyQuotaBeforeUpload(signal);
   if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
   if (quota && quota.allowed === false) {
     throw new Error(quota.message || 'Daily operation limit reached.');
   }
-  const file = await toSafeUploadFile(rawFile);
-  if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
   const form = new FormData();
   form.append('operation', operation);
   form.append('options', JSON.stringify(options || {}));
-  form.append('files', file);
+  form.append('files', rawFile);
   const submitted = await submitJobWithUploadProgress(
     form,
     operation,
     options || {},
-    [file],
+    [rawFile],
     signal,
-    (loaded, total) => onProgress?.({
+    (loaded, total) => emitProgress({
       status: 'uploading',
       progress: Math.round((loaded / Math.max(1, total)) * 15),
       progress_message: 'Uploading PDF for AI processing…',
     }),
   );
-  onProgress?.({ status: 'queued', progress: 15, progress_message: 'Queued for AI processing…' });
-  const job = await waitForJob(submitted.status_url, signal, onProgress, {
+  emitProgress({ status: 'queued', progress: 15, progress_message: 'Queued for AI processing…' });
+  const job = await waitForJob(submitted.status_url, signal, emitProgress, {
     notFoundMessage: operation === 'translate' ? 'Translation failed — please retry' : null,
   });
   if (!job.download_url && submitted.download_url) job.download_url = submitted.download_url;
@@ -9059,7 +9303,7 @@ async function processClientSide(isCurrent = () => true) {
     const { markdown, unsupportedGlyphCount } = extracted;
     const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
     showLocalResult({
-      output_name: file.name.replace(/\.pdf$/i, '') + '.md',
+      output_name: (file.name.replace(/\.pdf$/i, '') || 'document') + '_markdown.md',
       output_size: blob.size,
       status: 'completed',
       local_processing: true,
@@ -9076,7 +9320,7 @@ async function processClientSide(isCurrent = () => true) {
     const { markdown, unsupportedGlyphCount } = extracted;
     const blob = buildTextOnlyDocx(markdown);
     showLocalResult({
-      output_name: file.name.replace(/\.pdf$/i, '') + '.docx',
+      output_name: (file.name.replace(/\.pdf$/i, '') || 'document') + '_word.docx',
       output_size: blob.size,
       status: 'completed',
       local_processing: true,
@@ -9433,18 +9677,24 @@ async function openAiDocumentInStudio() {
 
   const studioHasDoc = Boolean(state.studio.pdfDoc && state.studio.srcFile);
   const isSameDocument = samePdfFile(file, state.studio.srcFile)
-    || (studioHasDoc && state.studio.srcFile?.name === file.name && (state.studio.srcFile?.size !== file.size || state.studio.totalCount > 0));
+    || (studioHasDoc && state.studio.srcFile?.name === file.name && Number(state.studio.srcFile?.size) === Number(file.size) && state.studio.totalCount > 0);
   let targetPage = Math.max(1, Number(state.aiContextPage) || 1);
 
   if (!isSameDocument) {
     if (!await confirmReplacingStudioDocument()) return;
+    switchWorkspaceView('studio', 'privacy', true, false, true);
     const loaded = await loadDocumentIntoStudio(file, { initialPage: targetPage });
     if (!loaded) return;
+  } else {
+    switchWorkspaceView('studio');
   }
 
-  switchWorkspaceView('studio');
   targetPage = Math.min(targetPage, Math.max(1, Number(state.studio.totalCount) || targetPage));
   await jumpToStudioPage(targetPage);
+  requestAnimationFrame(() => {
+    window.PaperplaneEditor?.canvas?.syncSize?.();
+    window.PaperplaneEditor?.canvas?.redraw?.();
+  });
 }
 
 $('#ai-open-studio-btn')?.addEventListener('click', () => openAiDocumentInStudio());
@@ -11344,15 +11594,47 @@ if (resetPwForm) {
 
 function checkPasswordResetUrl() {
   const params = new URLSearchParams(window.location.search);
-  const token = params.get('token') || params.get('reset_token');
-  if (token || window.location.pathname.includes('/reset-password') || params.has('reset')) {
-    const resetModal = $('#reset-password-modal');
-    const tokenInput = $('#reset-token');
-    if (resetModal) {
-      if (token && tokenInput) tokenInput.value = token;
-      resetModal.hidden = false;
-    }
+  const token = (params.get('token') || params.get('reset_token') || '').trim();
+  const isResetRoute = window.location.pathname.includes('/reset-password') || params.has('reset');
+  if (!token && !isResetRoute) return;
+  const resetModal = $('#reset-password-modal');
+  const tokenInput = $('#reset-token');
+  const resetForm = $('#reset-password-form');
+  const missingNotice = $('#reset-password-missing-token');
+  const subtitle = $('#reset-password-subtitle');
+  if (!resetModal) return;
+  if (token) {
+    if (tokenInput) tokenInput.value = token;
+    if (resetForm) resetForm.hidden = false;
+    if (missingNotice) missingNotice.hidden = true;
+    if (subtitle) subtitle.hidden = false;
+  } else {
+    if (tokenInput) tokenInput.value = '';
+    if (resetForm) resetForm.hidden = true;
+    if (missingNotice) missingNotice.hidden = false;
+    if (subtitle) subtitle.hidden = true;
   }
+  resetModal.hidden = false;
+}
+
+if ($('#reset-request-link-btn')) {
+  $('#reset-request-link-btn').onclick = () => {
+    $('#reset-password-modal').hidden = true;
+    if (window.location.pathname.includes('/reset-password')) switchWorkspaceView('tool-desk');
+    openAuthModal('login');
+    if ($('#auth-form')) $('#auth-form').hidden = true;
+    if ($('#auth-forgot-row')) $('#auth-forgot-row').hidden = true;
+    if ($('#auth-forgot-pane')) $('#auth-forgot-pane').hidden = false;
+    $('#forgot-email')?.focus();
+  };
+}
+
+if ($('#reset-back-signin-btn')) {
+  $('#reset-back-signin-btn').onclick = () => {
+    $('#reset-password-modal').hidden = true;
+    if (window.location.pathname.includes('/reset-password')) switchWorkspaceView('tool-desk');
+    openAuthModal('login');
+  };
 }
 
 // Settings Modal: Change Password Handler
@@ -12459,11 +12741,13 @@ window.formatStudioErrorMessage = function formatStudioErrorMessage(payload, fal
 };
 
 (function initTopbarHeightSync() {
+  let lastHeight = 0;
   const update = () => {
     const topbar = document.querySelector('.topbar');
     if (!topbar) return;
     const height = Math.ceil(topbar.getBoundingClientRect().height || 76);
-    if (height > 0) {
+    if (height > 0 && height !== lastHeight) {
+      lastHeight = height;
       document.documentElement.style.setProperty('--topbar-height', `${height}px`);
     }
   };

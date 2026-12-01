@@ -3542,11 +3542,11 @@ def reorder_pdf_pages(source: Path, output: Path, new_order: list[int]) -> Path:
     doc.select(new_order)
     if Path(source).resolve() == Path(output).resolve():
         temp_out = output.with_name(f"{output.stem}_tmp_{os.getpid()}.pdf")
-        doc.save(str(temp_out), garbage=4, deflate=True)
+        doc.save(str(temp_out), garbage=0, deflate=False)
         doc.close()
         temp_out.replace(output)
     else:
-        doc.save(str(output), garbage=4, deflate=True)
+        doc.save(str(output), garbage=0, deflate=False)
         doc.close()
     return output
 

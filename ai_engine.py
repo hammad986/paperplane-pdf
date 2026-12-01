@@ -1042,6 +1042,31 @@ def get_ai_configuration_health() -> dict[str, Any]:
     return health
 
 
+def _extract_openai_choice_text(choice: Any) -> str:
+    """Extract normalized text from OpenAI-compatible choice objects."""
+    if not isinstance(choice, dict):
+        return ""
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        return str(choice.get("text") or "")
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text_val = item.get("text") or item.get("content")
+                if isinstance(text_val, str):
+                    parts.append(text_val)
+        return "".join(parts)
+    if isinstance(choice.get("text"), str):
+        return choice["text"]
+    return ""
+
+
 def _provider_request(
     system_prompt: str,
     user_prompt: str,
@@ -1154,7 +1179,7 @@ def _provider_request(
                 answer = "".join(item.get("text", "") for item in parts if isinstance(item, dict))
             else:
                 choices = data.get("choices", [])
-                answer = choices[0].get("message", {}).get("content", "") if choices else ""
+                answer = _extract_openai_choice_text(choices[0]) if choices else ""
             if not isinstance(answer, str) or not answer.strip():
                 raise ValueError("Empty provider response")
             if is_safety_classifier_output(answer):
@@ -2030,7 +2055,7 @@ def summarize_pdf(
 ) -> str | tuple[str, list[int]]:
     """Summarizes document into executive overview and bulleted key takeaways."""
     deadline = time.monotonic() + DOCUMENT_AI_BUDGET_SECONDS
-    _report_ai_progress(progress_callback, 10, "Extracting document pages for synthesis…")
+    _report_ai_progress(progress_callback, 15, "Extracting document pages for synthesis…")
     with fitz.open(str(pdf_path)) as doc:
         page_limit = min(doc.page_count, max_pages) if max_pages and max_pages > 0 else doc.page_count
         if page_limit > SUMMARY_PAGE_LIMIT:
@@ -2065,12 +2090,12 @@ def summarize_pdf(
         full_text = "\n\n".join(f"--- Page {number} ---\n{text}" for number, text in page_texts)
         _report_ai_progress(progress_callback, 40, "Synthesizing executive brief…")
         try:
-            summary = call_llm(
+            summary = _call_llm_single_with_fast_retry(
                 system_prompt,
                 f"DOCUMENT CONTENT:\n\n{full_text}",
                 timeout_seconds=_bounded_document_timeout(deadline, SUMMARY_CALL_TIMEOUT_SECONDS),
-                max_attempts=4,
                 temperature=0.0,
+                deadline=deadline,
             )
             if is_safety_classifier_output(summary):
                 raise RuntimeError("Provider returned safety-classifier JSON instead of an executive brief.")
@@ -2106,8 +2131,13 @@ def summarize_pdf(
                 timeout = _bounded_document_timeout(
                     deadline, SUMMARY_CALL_TIMEOUT_SECONDS, remaining_calls=remaining_calls
                 )
-                note = call_llm(system_prompt, chunk_prompt, timeout_seconds=timeout, max_attempts=3,
-                                temperature=0.0).strip()
+                note = _call_llm_single_with_fast_retry(
+                    system_prompt,
+                    chunk_prompt,
+                    timeout_seconds=timeout,
+                    temperature=0.0,
+                    deadline=deadline,
+                ).strip()
                 if is_safety_classifier_output(note):
                     raise RuntimeError("Provider returned safety-classifier JSON instead of section notes.")
             except Exception as error:
@@ -2127,7 +2157,7 @@ def summarize_pdf(
             _report_ai_progress(progress_callback, 80, "Extracting local document highlights across all pages…")
         else:
             completed_chunks = 0
-            with ThreadPoolExecutor(max_workers=min(2, len(chunks_spec)), thread_name_prefix="brief-chunk") as pool:
+            with ThreadPoolExecutor(max_workers=min(4, len(chunks_spec)), thread_name_prefix="brief-chunk") as pool:
                 future_chunks = {pool.submit(summarize_chunk, item): item[0] for item in chunks_spec}
                 for future in as_completed(future_chunks):
                     idx, note = future.result()
@@ -2150,8 +2180,13 @@ def summarize_pdf(
             if any("Executive Summary (Offline Analysis)" in note or "Local extractive notes from " in note for note in chunk_notes):
                 raise RuntimeError("One or more sections used local extraction")
             timeout = _bounded_document_timeout(deadline, SUMMARY_CALL_TIMEOUT_SECONDS)
-            summary = call_llm(system_prompt, final_prompt, timeout_seconds=timeout, max_attempts=3,
-                               temperature=0.0)
+            summary = _call_llm_single_with_fast_retry(
+                system_prompt,
+                final_prompt,
+                timeout_seconds=timeout,
+                temperature=0.0,
+                deadline=deadline,
+            )
             if not summary.strip() or "Executive Summary (Offline Analysis)" in summary:
                 raise RuntimeError("Synthesis did not produce a provider summary")
         except Exception as error:
@@ -2842,50 +2877,139 @@ def _build_translation_batches(
     return batches
 
 
+def _call_llm_single_with_fast_retry(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    timeout_seconds: float,
+    temperature: float | None = 0.0,
+    deadline: float | None = None,
+) -> str:
+    """Give the primary upstream call the full timeout budget, with one fast transient retry."""
+    kwargs: dict[str, Any] = {
+        "timeout_seconds": max(1.0, float(timeout_seconds)),
+        "max_attempts": 1,
+    }
+    if temperature is not None:
+        kwargs["temperature"] = temperature
+    started = time.monotonic()
+    try:
+        return call_llm(system_prompt, user_prompt, **kwargs)
+    except Exception as exc:
+        elapsed = time.monotonic() - started
+        err_lower = str(exc).lower()
+        is_transient = any(tok in err_lower for tok in ("429", "502", "503", "rate limit", "temporarily"))
+        remaining_budget = (deadline - time.monotonic()) if deadline is not None else float(timeout_seconds)
+        if not is_transient or elapsed > min(10.0, float(timeout_seconds) * 0.45) or remaining_budget < 8.0:
+            raise
+        time.sleep(min(1.0, max(0.2, remaining_budget * 0.1)))
+        retry_timeout = (
+            _bounded_document_timeout(deadline, float(timeout_seconds))
+            if deadline is not None
+            else max(1.0, float(timeout_seconds) - elapsed - 1.0)
+        )
+        kwargs["timeout_seconds"] = retry_timeout
+        return call_llm(system_prompt, user_prompt, **kwargs)
+
+
+def _strip_reasoning_preamble(raw: str) -> str:
+    cleaned = re.sub(r"<(?:think|reasoning)>.*?</(?:think|reasoning)>", "", raw, flags=re.IGNORECASE | re.DOTALL)
+    unclosed = re.search(r"<(?:think|reasoning)>", cleaned, flags=re.IGNORECASE)
+    if unclosed:
+        tail = cleaned[unclosed.end():]
+        fence_or_json = re.search(r"(?:```|[\{\[])", tail)
+        if fence_or_json:
+            cleaned = tail[fence_or_json.start():]
+        else:
+            cleaned = cleaned[:unclosed.start()]
+    return cleaned.strip()
+
+
 def _parse_translation_batch(response: str, expected_ids: list[int]) -> dict[int, str]:
     """Parse a provider response without accepting prose as a translation."""
-    if not response:
+    if not response or not isinstance(response, str):
         return {}
 
-    candidate = response.strip()
+    candidate = _strip_reasoning_preamble(response)
     fenced = re.search(r"```(?:json)?\s*(.*?)\s*```", candidate, re.IGNORECASE | re.DOTALL)
     if fenced:
         candidate = fenced.group(1).strip()
 
-    try:
-        payload = json.loads(candidate)
-    except (TypeError, ValueError, json.JSONDecodeError):
+    def _extract_from_payload(parsed: Any) -> dict[int, str]:
+        if isinstance(parsed, dict):
+            items = parsed.get("translations", parsed.get("results", parsed))
+            if isinstance(items, dict):
+                out_map: dict[int, str] = {}
+                for block_id in expected_ids:
+                    value = items.get(str(block_id), items.get(block_id))
+                    if isinstance(value, str) and value.strip():
+                        out_map[block_id] = value.strip()
+                return out_map
+            parsed = items
+        if isinstance(parsed, list):
+            out_list: dict[int, str] = {}
+            expected_set = set(expected_ids)
+            for item in parsed:
+                if not isinstance(item, dict):
+                    continue
+                raw_block_id = item.get("id")
+                if isinstance(raw_block_id, int) and not isinstance(raw_block_id, bool):
+                    block_id = raw_block_id
+                elif isinstance(raw_block_id, str) and re.fullmatch(r"(?:0|[1-9]\d*)", raw_block_id.strip()):
+                    block_id = int(raw_block_id.strip())
+                else:
+                    continue
+                text = item.get("text", item.get("translation"))
+                if block_id in expected_set and isinstance(text, str) and text.strip():
+                    out_list[block_id] = text.strip()
+            return out_list
         return {}
 
-    if isinstance(payload, dict):
-        items = payload.get("translations", payload.get("results", payload))
-        if isinstance(items, dict):
-            output: dict[int, str] = {}
-            for block_id in expected_ids:
-                value = items.get(str(block_id), items.get(block_id))
-                if isinstance(value, str) and value.strip():
-                    output[block_id] = value.strip()
-            return output
-        payload = items
+    try:
+        payload = json.loads(candidate)
+        extracted = _extract_from_payload(payload)
+        if extracted:
+            return extracted
+    except (TypeError, ValueError, json.JSONDecodeError):
+        pass
 
-    if isinstance(payload, list):
-        output = {}
-        for item in payload:
-            if not isinstance(item, dict):
-                continue
-            raw_block_id = item.get("id")
-            if isinstance(raw_block_id, int) and not isinstance(raw_block_id, bool):
-                block_id = raw_block_id
-            elif isinstance(raw_block_id, str) and re.fullmatch(r"(?:0|[1-9]\d*)", raw_block_id.strip()):
-                block_id = int(raw_block_id.strip())
-            else:
-                continue
-            text = item.get("text", item.get("translation"))
-            if block_id in expected_ids and isinstance(text, str) and text.strip():
-                output[block_id] = text.strip()
-        return output
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(candidate):
+        if ch not in "{[":
+            continue
+        try:
+            payload, _ = decoder.raw_decode(candidate, idx)
+            extracted = _extract_from_payload(payload)
+            if extracted:
+                return extracted
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
 
-    return {}
+    salvaged: list[dict[str, Any]] = []
+    pos = 0
+    while pos < len(candidate):
+        idx = candidate.find("{", pos)
+        if idx < 0:
+            break
+        try:
+            obj, end = decoder.raw_decode(candidate, idx)
+            pos = max(end, idx + 1)
+            if isinstance(obj, dict) and "id" in obj and ("text" in obj or "translation" in obj):
+                salvaged.append(obj)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            pos = idx + 1
+    if salvaged:
+        return _extract_from_payload({"translations": salvaged})
+
+    flat_salvaged: dict[str, str] = {}
+    for match in re.finditer(r'"(0|[1-9]\d*)"\s*:\s*(?=")', candidate):
+        try:
+            val, _ = decoder.raw_decode(candidate, match.end())
+            if isinstance(val, str) and val.strip():
+                flat_salvaged[match.group(1)] = val.strip()
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+    return _extract_from_payload(flat_salvaged) if flat_salvaged else {}
 
 
 def _translate_text_batch(
@@ -2911,7 +3035,7 @@ def _translate_text_batch(
             system_prompt,
             json.dumps(payload, ensure_ascii=False),
             timeout_seconds=timeout,
-            max_attempts=3,
+            max_attempts=(2 if float(timeout) >= 18.0 else 1),
         )
         if is_safety_classifier_output(response):
             raise RuntimeError("Translation provider returned safety-classifier JSON instead of translations.")
@@ -3069,7 +3193,9 @@ def translate_pdf_layout(
                 cursor = position + len(chunk)
             block_segments.append(ids)
         if TRANSLATION_BATCH_SIZE == 16 and len(segments) > 48:
-            batches = _build_translation_batches(segments, max_segments=24, max_characters=9500)
+            batches = _build_translation_batches(segments, max_segments=10, max_characters=4800)
+        elif TRANSLATION_BATCH_SIZE == 16 and len(segments) > 12:
+            batches = _build_translation_batches(segments, max_segments=10, max_characters=6000)
         else:
             batches = _build_translation_batches(segments)
         translated_segments: dict[int, str] = {}
@@ -3099,8 +3225,10 @@ def translate_pdf_layout(
             for future in as_completed(future_batches):
                 batch_number, batch = future_batches[future]
                 block_ids = [block_id for block_id, _ in batch]
+                batch_translations: dict[int, str] = {}
                 try:
-                    translated_segments.update(future.result())
+                    batch_translations = future.result() or {}
+                    translated_segments.update(batch_translations)
                 except Exception as error:
                     safe_failure = str(error)[:180]
                     if "429" in safe_failure:
@@ -3111,11 +3239,18 @@ def translate_pdf_layout(
                     )
                     batch_failures.append((batch_number, block_ids, safe_failure))
                 completed_batches += 1
-                _report_ai_progress(
-                    progress_callback,
-                    15 + int(65 * completed_batches / max(1, len(batches))),
-                    f"Translated batch {completed_batches} of {len(batches)}…",
-                )
+                if batch_translations:
+                    _report_ai_progress(
+                        progress_callback,
+                        15 + int(65 * len(translated_segments) / max(1, len(segments))),
+                        f"Translated batch {completed_batches} of {len(batches)}…",
+                    )
+                else:
+                    _report_ai_progress(
+                        progress_callback,
+                        15 + int(65 * len(translated_segments) / max(1, len(segments))),
+                        f"Batch {completed_batches} of {len(batches)} queued for recovery…",
+                    )
         # Retry missing segments in smaller groups; if an initial parallel burst tripped
         # upstream 429 on multi-batch documents, cool down and probe sequentially first.
         all_rate_limited = bool(batch_failures) and not translated_segments and (
@@ -3125,7 +3260,13 @@ def translate_pdf_layout(
         all_missing_ids = {
             block_id for batch in batches for block_id, _ in batch if block_id not in translated_segments
         }
-        repair_group_size = max(1, min(2, TRANSLATION_BATCH_SIZE // 4))
+        large_recovery_mode = TRANSLATION_BATCH_SIZE == 16 and len(all_missing_ids) > 16
+        repair_group_size = 5 if large_recovery_mode else max(1, min(2, TRANSLATION_BATCH_SIZE // 4))
+        max_repair_requests = (
+            max(TRANSLATION_MAX_REPAIR_REQUESTS, min(320, len(all_missing_ids) + 32))
+            if large_recovery_mode
+            else TRANSLATION_MAX_REPAIR_REQUESTS
+        )
         requested_ids: set[int] = set()
         repaired_ids: set[int] = set()
         repair_requests = 0
@@ -3134,22 +3275,27 @@ def translate_pdf_layout(
             time.sleep(min(8.0, max(1.5, (deadline - time.monotonic()) * 0.08)))
             rate_limited_cooldown_applied = True
             all_rate_limited = False
-        while repair_requests < TRANSLATION_MAX_REPAIR_REQUESTS and not all_rate_limited:
+        while repair_requests < max_repair_requests and not all_rate_limited:
             remaining_budget = deadline - time.monotonic()
             if remaining_budget <= 0:
                 break
             if rate_limit_triggered.is_set() and not rate_limited_cooldown_applied:
                 time.sleep(min(4.0, max(0.0, remaining_budget - 5.0)))
                 rate_limited_cooldown_applied = True
-            _report_ai_progress(progress_callback, 82, "Recovering any skipped text blocks…")
+            repair_pct = min(89, 80 + int(9 * len(repaired_ids) / max(1, len(all_missing_ids))))
+            _report_ai_progress(
+                progress_callback,
+                repair_pct,
+                f"Recovering skipped text blocks ({len(repaired_ids)}/{len(all_missing_ids)})…",
+            )
             repair_batches: list[tuple[int, list[tuple[int, str]]]] = []
             for batch_number, batch in enumerate(batches, start=1):
                 missing = [(block_id, text) for block_id, text in batch if block_id not in translated_segments]
                 for start in range(0, len(missing), repair_group_size):
-                    if repair_requests + len(repair_batches) >= TRANSLATION_MAX_REPAIR_REQUESTS:
+                    if repair_requests + len(repair_batches) >= max_repair_requests:
                         break
                     repair_batches.append((batch_number, missing[start:start + repair_group_size]))
-                if repair_requests + len(repair_batches) >= TRANSLATION_MAX_REPAIR_REQUESTS:
+                if repair_requests + len(repair_batches) >= max_repair_requests:
                     break
             if not repair_batches:
                 break
@@ -3159,7 +3305,7 @@ def translate_pdf_layout(
             if rate_limit_triggered.is_set():
                 consecutive_429 = 0
                 for batch_number, batch in repair_batches:
-                    if deadline - time.monotonic() <= 0 or repair_requests >= TRANSLATION_MAX_REPAIR_REQUESTS:
+                    if deadline - time.monotonic() <= 0 or repair_requests >= max_repair_requests:
                         break
                     requested_ids.update(block_id for block_id, _ in batch)
                     repair_requests += 1
@@ -3209,8 +3355,11 @@ def translate_pdf_layout(
                                 repaired_ids.add(block_id)
                                 round_repaired += 1
                 repair_requests += len(repair_batches)
-            # Avoid repeatedly charging for a provider that made no progress.
+            # Avoid repeatedly charging for a provider that made no progress; bisect large repair chunks first.
             if round_repaired == 0:
+                if large_recovery_mode and repair_group_size > 1:
+                    repair_group_size = 2 if repair_group_size > 2 else 1
+                    continue
                 break
 
         if requested_ids:

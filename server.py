@@ -2124,6 +2124,23 @@ def render_web_page(request: Request, operation: str | None = None, landing_slug
             'id="reset-password-modal" class="modal-backdrop"',
             1,
         )
+        has_reset_token = bool((request.query_params.get("token") or request.query_params.get("reset_token") or "").strip())
+        if not has_reset_token:
+            html = html.replace(
+                'id="reset-password-subtitle"',
+                'id="reset-password-subtitle" hidden',
+                1,
+            )
+            html = html.replace(
+                'id="reset-password-missing-token" hidden',
+                'id="reset-password-missing-token"',
+                1,
+            )
+            html = html.replace(
+                '<form id="reset-password-form">',
+                '<form id="reset-password-form" hidden>',
+                1,
+            )
         html = html.replace('<span id="crumb-category">All Tools</span>', '<span id="crumb-category">Account</span>', 1)
         html = html.replace('<span id="crumb-category">Organize PDF</span>', '<span id="crumb-category">Account</span>', 1)
         html = html.replace('<b id="crumb-tool">Directory</b>', '<b id="crumb-tool">Reset Password</b>', 1)
@@ -5656,7 +5673,7 @@ def ai_capabilities(probe: bool = False):
         }
     if probe:
         health = ai_engine.test_bluesminds_connectivity()
-        if health.get("status") != "connected":
+        if health.get("status") not in ("connected", "inference_succeeded"):
             return {
                 "executive_brief_available": False,
                 "reason": "ai_upstream_unreachable",
