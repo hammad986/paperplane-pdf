@@ -2011,6 +2011,7 @@ def get_conversion_capabilities() -> dict:
     """Returns dynamic capabilities report for installed conversion engines and supported formats."""
     chrome_exe = find_chrome_executable()
     office_exe = find_libreoffice_executable()
+    pdfa_issue = pdfa_dependency_issue()
 
     engines = {
         "chrome": {
@@ -2022,6 +2023,10 @@ def get_conversion_capabilities() -> dict:
             "available": bool(office_exe),
             "path": office_exe or None,
             "reason": None if office_exe else "LibreOffice executable (soffice) not found via LIBREOFFICE_EXECUTABLE, PATH, or standard locations."
+        },
+        "ghostscript": {
+            "available": pdfa_issue is None,
+            "reason": pdfa_issue,
         },
         "pdf2docx": {"available": True, "provider": "Pure Python pdf2docx"},
         "openpyxl": {"available": True, "provider": "Pure Python openpyxl"},
@@ -2057,7 +2062,14 @@ def get_conversion_capabilities() -> dict:
         "pdf_to_docx": {"from": "pdf", "to": "docx", "status": "FULL", "category": "from_pdf", "description": "Convert PDF to editable Word document via pdf2docx layout reconstruction"},
         "pdf_to_excel": {"from": "pdf", "to": "xlsx", "status": "FULL", "category": "from_pdf", "description": "Extract tabular data to Excel worksheets using PyMuPDF table detection"},
         "pdf_to_powerpoint": {"from": "pdf", "to": "pptx", "status": "FULL", "category": "from_pdf", "description": "Convert PDF pages to 16:9 PowerPoint slides with visual/editable modes"},
-        "pdf_to_pdfa": {"from": "pdf", "to": "pdfa", "status": "FULL", "category": "from_pdf", "description": "ISO PDF/A-1b archival standardization"}
+        "pdf_to_pdfa": {
+            "from": "pdf",
+            "to": "pdfa",
+            "status": "FULL" if pdfa_issue is None else "UNAVAILABLE",
+            "reason": pdfa_issue,
+            "category": "from_pdf",
+            "description": "ISO PDF/A-1b archival standardization",
+        }
     }
 
     return {

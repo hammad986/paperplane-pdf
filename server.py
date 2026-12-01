@@ -1717,7 +1717,7 @@ def seo_page_context(operation: str | None, landing_slug: str | None = None) -> 
             "related": ("merge", "compress", "pdf_to_word", "sign"),
             "how_to": ("Choose a PDF tool", "Add the source document", "Download the verified output"),
             "faqs": (
-                ("Where are files processed?", "Merge, Split / extract, Remove pages, Rotate PDF, Page Organizer, Scan to PDF, JPG/PNG to PDF, PDF-to-JPG, Grayscale PDF, Crop PDF, Add Text & Stamps, Sign PDF, Fill PDF Forms, Flatten PDF forms, Edit PDF Metadata, PDF-to-Text, Compare PDF text, PDF-to-Markdown (basic), PDF-to-Word (text-first), Page Numbers, text and image watermarks, basic Annotate PDF text markup for exact single-block phrases (not sticky notes or rectangles), and photo tools can run in your browser when browser processing is selected. Grayscale renders colored pages at 150 DPI and may remove searchable text; already-grayscale files stay unchanged. Browser-local Scan to PDF skips automatic contrast/sharpness enhancement; choose temporary server processing for enhancement. Image watermarks and other tasks use temporary server processing after your choice; expired job files are removed on the configured cleanup schedule (2-hour retention by default)."),
+                ("Where are files processed?", "Merge, Split / extract, Remove pages, Rotate PDF, Page Organizer, Scan to PDF, JPG/PNG to PDF, PDF-to-JPG, Grayscale PDF, Crop PDF, Add Text & Stamps, Sign PDF, Fill PDF Forms, Flatten PDF forms, Edit PDF Metadata, PDF-to-Text, Compare PDF text, PDF-to-Markdown (basic), PDF-to-Word (text-first), Page Numbers, text and image watermarks, basic Annotate PDF text markup for exact single-block phrases (not sticky notes or rectangles), and photo tools can run in your browser when browser processing is selected. Grayscale renders colored pages at 150 DPI and may remove searchable text; already-grayscale files stay unchanged. Browser-local Scan to PDF skips automatic contrast/sharpness enhancement; choose temporary server processing for enhancement. Non-PNG/JPEG image watermarks and other tasks use temporary server processing after your choice; expired job files are removed on the configured cleanup schedule (2-hour retention by default)."),
                 ("What PDF operations are available?", "The catalog covers organizing, compression, conversion, editing, security, and document intelligence workflows."),
                 ("Does Paperplane work on phones?", "Yes. The public web workspace is responsive and uses touch-sized controls on mobile browsers."),
                 ("Where can I check plan prices and usage limits?", "Pricing lists current plan prices. File-size and usage limits depend on your account and the tool; check the limit shown in the workspace before starting a job."),
@@ -2014,8 +2014,11 @@ def render_web_page(request: Request, operation: str | None = None, landing_slug
         # route-specific page heading available for the initial browser view.
         html = html.replace("<h1>Tool Desk</h1>", f"<h1>{html_escape(context['heading'])}</h1>", 1)
     if landing_slug in LEGAL_PAGE_SLUGS:
-        html = html.replace("<h2>Paperplane Legal & Privacy Center</h2>", f"<h1 id=\"legal-page-title\">{html_escape(context['heading'])}</h1>", 1)
-        html = html.replace("<h2>Paperplane Legal &amp; Privacy Center</h2>", f"<h1 id=\"legal-page-title\">{html_escape(context['heading'])}</h1>", 1)
+        legal_heading_tag = f"<h1 id=\"legal-page-title\">{html_escape(context['heading'])}</h1>"
+        html = html.replace('<h2 id="legal-page-title">Paperplane Legal & Privacy Center</h2>', legal_heading_tag, 1)
+        html = html.replace('<h2 id="legal-page-title">Paperplane Legal &amp; Privacy Center</h2>', legal_heading_tag, 1)
+        html = html.replace("<h2>Paperplane Legal & Privacy Center</h2>", legal_heading_tag, 1)
+        html = html.replace("<h2>Paperplane Legal &amp; Privacy Center</h2>", legal_heading_tag, 1)
     elif landing_slug == "developers":
         html = html.replace("<h2>Developer REST API v1 reference</h2>", f"<h1>{html_escape(context['heading'])}</h1>", 1)
     elif landing_slug == "reset-password":

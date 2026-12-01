@@ -398,6 +398,25 @@
       const cards = document.querySelectorAll('#convert-format-grid .format-card');
       cards.forEach(card => {
         const fmt = card.getAttribute('data-format');
+        const entry = {
+          'docx': convs.pdf_to_docx,
+          'xlsx': convs.pdf_to_excel,
+          'pptx': convs.pdf_to_powerpoint,
+          'jpg': convs.pdf_to_jpg,
+          'png': convs.pdf_to_png,
+          'webp': convs.pdf_to_webp,
+          'md': convs.pdf_to_markdown,
+          'txt': convs.pdf_to_txt,
+          'html': convs.pdf_to_html,
+          'pdfa': convs.pdf_to_pdfa,
+          'images_to_pdf': convs.jpg_to_pdf,
+          'docx_to_pdf': convs.docx_to_pdf,
+          'xlsx_to_pdf': convs.xlsx_to_pdf,
+          'pptx_to_pdf': convs.pptx_to_pdf,
+          'md_to_pdf': convs.markdown_to_pdf,
+          'txt_to_pdf': convs.txt_to_pdf,
+          'html_to_pdf': convs.html_to_pdf,
+        }[fmt];
         const st = badgeMap[fmt];
         const badge = card.querySelector('.format-badge');
         if (badge && st) {
@@ -405,8 +424,12 @@
           badge.className = `format-badge ${st === 'FULL' ? 'badge-full' : st === 'LIMITED' ? 'badge-limited' : 'badge-unavail'}`;
           if (st === 'UNAVAILABLE') {
             card.classList.add('disabled');
+            card.setAttribute('aria-disabled', 'true');
+            if (entry?.reason) card.title = entry.reason;
           } else {
             card.classList.remove('disabled');
+            card.removeAttribute('aria-disabled');
+            card.removeAttribute('title');
           }
         }
       });
@@ -430,10 +453,12 @@
         const ext = file.name.split('.').pop().toLowerCase();
         if (ext === 'pdf') iconEl.textContent = 'PDF';
         else if (['jpg', 'jpeg', 'png', 'webp'].includes(ext)) iconEl.textContent = 'IMG';
-        else if (['doc', 'docx'].includes(ext)) iconEl.textContent = 'Note';
+        else if (['doc', 'docx'].includes(ext)) iconEl.textContent = 'DOC';
         else if (['xls', 'xlsx'].includes(ext)) iconEl.textContent = 'XLS';
         else if (['ppt', 'pptx'].includes(ext)) iconEl.textContent = 'PPT';
-        else if (['md', 'txt'].includes(ext)) iconEl.textContent = '';
+        else if (ext === 'md' || ext === 'markdown') iconEl.textContent = 'MD';
+        else if (ext === 'txt') iconEl.textContent = 'TXT';
+        else if (ext === 'html' || ext === 'htm') iconEl.textContent = 'HTML';
         else iconEl.textContent = 'FILE';
       }
     }

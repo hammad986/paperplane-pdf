@@ -249,7 +249,7 @@
         </section>
         <section id="view-faq" class="workspace-page" hidden>
           <h1>Frequently asked questions</h1>
-          <details><summary>Where are files processed?</summary><p>Merge, Split / extract, Remove pages, Rotate PDF, Page Organizer, Scan to PDF, JPG/PNG to PDF, PDF-to-JPG, Grayscale PDF, Crop PDF, Add Text & Stamps, Sign PDF, Fill PDF Forms, Flatten PDF forms, Edit PDF Metadata, PDF-to-Text, Compare PDF text, PDF-to-Markdown (basic), PDF-to-Word (text-first), Page Numbers, text and image watermarks, basic Annotate PDF text markup for exact single-block phrases (not sticky notes or rectangles), and photo tools can run in your browser when browser processing is selected. Grayscale renders colored pages at 150 DPI and may remove searchable text; already-grayscale files stay unchanged. Browser-local Scan to PDF skips automatic contrast/sharpness enhancement; choose temporary server processing for enhancement. Image watermarks and other tasks use temporary server processing after your choice; expired job files are removed on the configured cleanup schedule (2-hour retention by default).</p></details>
+          <details><summary>Where are files processed?</summary><p>Merge, Split / extract, Remove pages, Rotate PDF, Page Organizer, Scan to PDF, JPG/PNG to PDF, PDF-to-JPG, Grayscale PDF, Crop PDF, Add Text & Stamps, Sign PDF, Fill PDF Forms, Flatten PDF forms, Edit PDF Metadata, PDF-to-Text, Compare PDF text, PDF-to-Markdown (basic), PDF-to-Word (text-first), Page Numbers, text and image watermarks, basic Annotate PDF text markup for exact single-block phrases (not sticky notes or rectangles), and photo tools can run in your browser when browser processing is selected. Grayscale renders colored pages at 150 DPI and may remove searchable text; already-grayscale files stay unchanged. Browser-local Scan to PDF skips automatic contrast/sharpness enhancement; choose temporary server processing for enhancement. Non-PNG/JPEG image watermarks and other tasks use temporary server processing after your choice; expired job files are removed on the configured cleanup schedule (2-hour retention by default).</p></details>
           <details><summary>What PDF operations are available?</summary><p>The catalog covers organizing, compression, conversion, editing, security, and document intelligence workflows.</p></details>
           <details><summary>Does Paperplane work on phones?</summary><p>Yes. The public web workspace is responsive and uses touch-sized controls on mobile browsers.</p></details>
           <details><summary>Where can I check plan prices and usage limits?</summary><p><a href="/pricing">Pricing</a> lists current plan prices. File-size and usage limits depend on your account and the tool; check the limit shown in the workspace before starting a job.</p></details>
@@ -850,7 +850,7 @@
              VIEW 3: AI Document Intelligence Studio
              ------------------------------------------------------------------ -->
         <div id="view-ai-studio" class="ai-studio-wrapper" hidden>
-          <h1 class="sr-only">AI Document Intelligence</h1>
+          <h1 class="sr-only" id="ai-page-heading">AI Document Intelligence</h1>
           
           <!-- Top Document Context & Engine Banner -->
           <div class="ai-studio-topbar">
@@ -1021,7 +1021,7 @@
               <span>Back to Workspace</span>
             </button>
             <div class="view-header-title">
-              <h2>Paperplane Legal & Privacy Center</h2>
+              <h2 id="legal-page-title">Paperplane Legal &amp; Privacy Center</h2>
               <span class="view-header-badge">Compliance &amp; Privacy</span>
             </div>
             <div class="legal-view-tabs" role="tablist" aria-label="Legal and compliance pages">
@@ -1324,7 +1324,7 @@
                 <code class="meta-val">Authorization: Bearer ${PAPERPLANE_API_KEY}</code>
               </div>
               <div class="api-meta-item">
-                <span class="meta-label">FREE SANDBOX TIER</span>
+                <span class="meta-label">API SANDBOX QUOTA</span>
                 <span class="meta-val">10 calls/day (3 AI calls/day)</span>
               </div>
               <div class="api-meta-item">
@@ -2057,7 +2057,7 @@ async function convertFileInBrowser(file, operation = 'compress') {
           <div class="api-info-callout">
             <div class="api-info-icon">Info</div>
             <div class="api-info-text">
-              Developer API (All-In-One Pro &amp; Developer): Dedicated REST API keys (<code>sk_live_...</code>) for integrating Paperplane PDF conversion and AI tools directly into your own applications and microservices.
+              Developer API (All-In-One Pro &amp; Developer): Dedicated REST API keys (<code>sk_live_...</code>) for programmatic PDF conversion and AI sandbox workflows (10 calls/day including up to 3 AI calls/day, 10 MB/request, 2 concurrent jobs).
             </div>
           </div>
 
@@ -2092,7 +2092,7 @@ async function convertFileInBrowser(file, operation = 'compress') {
            <div class="settings-card-item privacy-settings-card">
              <span class="settings-eyebrow">DATA CONTROL</span>
              <h4>Ephemeral encrypted storage</h4>
-             <p>Temporary server job files expire after the configured retention period (2 hours by default). Browser-saved Studio and AI Docs work remains on this device until you clear it. Browser-local processing is available for Merge, Split / extract, Remove pages, Rotate PDF, Page Organizer, Scan to PDF, JPG/PNG to PDF, PDF-to-JPG, Grayscale PDF, Crop PDF, Add Text & Stamps, Sign PDF, Fill PDF Forms, Flatten PDF forms, Edit PDF Metadata, PDF-to-Text, Compare PDF text, PDF-to-Markdown (basic), PDF-to-Word (text-first), Page Numbers, text and image watermarks, basic Annotate PDF text markup for exact single-block phrases (not sticky notes or rectangles), and the photo tools. Grayscale renders colored pages at 150 DPI and may remove searchable text; the original is kept unchanged when the PDF is already grayscale. Image watermarks use temporary server processing after your choice.</p>
+             <p>Temporary server job files expire after the configured retention period (2 hours by default). Browser-saved Studio and AI Docs work remains on this device until you clear it. Browser-local processing is available for Merge, Split / extract, Remove pages, Rotate PDF, Page Organizer, Scan to PDF, JPG/PNG to PDF, PDF-to-JPG, Grayscale PDF, Crop PDF, Add Text & Stamps, Sign PDF, Fill PDF Forms, Flatten PDF forms, Edit PDF Metadata, PDF-to-Text, Compare PDF text, PDF-to-Markdown (basic), PDF-to-Word (text-first), Page Numbers, text and image watermarks, basic Annotate PDF text markup for exact single-block phrases (not sticky notes or rectangles), and the photo tools. Grayscale renders colored pages at 150 DPI and may remove searchable text; the original is kept unchanged when the PDF is already grayscale. Non-PNG/JPEG image watermarks use temporary server processing after your choice.</p>
              <div class="settings-privacy-toggle-row">
                <div>
                  <strong>Use browser processing</strong>
@@ -2543,7 +2543,7 @@ async function convertFileInBrowser(file, operation = 'compress') {
           <ul class="tier-features-list">
             <li><span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg></span> <strong>Batch up to 100 Files:</strong> High-speed multi-form queue.</li>
             <li><span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg></span> <strong>Document Stamps &amp; Watermarks:</strong> Center branding and seals.</li>
-            <li><span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg></span> <strong>Developer REST API Keys (<code>sk_live_...</code>):</strong> Full programmatic SDK access included.</li>
+            <li><span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg></span> <strong>Developer REST API Keys (<code>sk_live_...</code>):</strong> Programmatic REST API sandbox access (10 calls/day, 3 AI calls/day, 10 MB/request, 2 concurrent jobs).</li>
             <li><span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg></span> <strong>100% Ad-Free &amp; Priority Queue:</strong> Zero waiting time.</li>
           </ul>
           <div class="tier-actions">
@@ -3841,7 +3841,7 @@ async function convertFileInBrowser(file, operation = 'compress') {
   <!-- Phase 6 PDF Forms, Signing & Security Engine -->
   <script src="/assets/security_forms.js?v=6.3.0" defer></script>
   <!-- Phase 5 Professional PDF Conversion Engine -->
-  <script src="/assets/conversion_engine.js?v=5.2.4" defer></script>
+  <script src="/assets/conversion_engine.js?v=5.2.5" defer></script>
   <!-- Phase 4 Compression, Repair & OCR Engine -->
   <script src="/assets/optimization_engine.js?v=4.2.9" defer></script>
   <!-- Phase 3 Professional Page Management Engine -->
@@ -3849,7 +3849,7 @@ async function convertFileInBrowser(file, operation = 'compress') {
   <!-- Phase 2 Professional Editor Engine -->
 <script src="/assets/editor.js?v=23" defer></script>
   <!-- Application Controller -->
-  <script src="/assets/app.js?v=262" defer></script>
+  <script src="/assets/app.js?v=263" defer></script>
   <!-- Floating Customer Feedback Widget -->
   <script src="/assets/feedback.js?v=22" defer></script>
 </body>

@@ -2231,7 +2231,7 @@ function switchWorkspaceView(view, extra = 'privacy', updateHistory = true, pres
     }
   } else if (view === 'download') {
     if (crumbCat) crumbCat.textContent = 'Apps';
-    if (crumbTool) crumbTool.textContent = 'Native Apps Waitlist';
+    if (crumbTool) crumbTool.textContent = (updateHistory || window.location.pathname === '/download') ? 'Downloads' : 'Native Apps Waitlist';
     if (updateHistory && window.history.pushState) {
       if (window.location.pathname !== '/download') {
         window.history.pushState({ view: 'download' }, '', '/download');
@@ -2797,6 +2797,7 @@ async function syncSeoContent(operation) {
     section.dataset.operation = operation;
     section.removeAttribute('aria-busy');
     if (context.title) document.title = context.title;
+    if (typeof syncVisiblePageHeading === 'function') syncVisiblePageHeading();
   } catch (error) {
     if (!isCurrentRequest()) return;
     section.removeAttribute('aria-busy');
@@ -12835,11 +12836,40 @@ function syncVisiblePageHeading() {
   if (isPublicInfoView) promoteSeoContentHeading();
   else restoreSeoContentHeading();
 
+  // Keep exactly the active primary workspace heading promoted to <h1> so SSR
+  // heading demotion never leaves deep links or SPA routes without a primary <h1>.
+  const activeHeadings = [
+    { container: '#view-tool-desk-directory', heading: '#view-tool-desk-directory .tool-desk-directory-hero > h1, #view-tool-desk-directory .tool-desk-directory-hero > h2' },
+    { container: '#view-tool-desk', heading: '#tool-title' },
+    { container: '#view-pdf-studio', heading: '#studio-page-heading' },
+    { container: '#view-ai-studio', heading: '#ai-page-heading, #view-ai-studio > h1, #view-ai-studio > h2.workspace-fallback-heading' },
+    { container: '#view-legal', heading: '#legal-page-title, #view-legal .view-header-title h1, #view-legal .view-header-title h2' },
+    { container: '#view-api-docs', heading: '#view-api-docs .view-header-title h1, #view-api-docs .view-header-title h2' },
+    { container: '#view-pricing', heading: '#view-pricing > h1, #view-pricing > h2.workspace-fallback-heading' },
+    { container: '#view-settings', heading: '#view-settings > h1, #view-settings > h2.workspace-fallback-heading' },
+    { container: '#view-faq', heading: '#view-faq > h1, #view-faq > h2.workspace-fallback-heading' },
+    { container: '#view-feedback', heading: '#view-feedback > h1, #view-feedback > h2.workspace-fallback-heading' },
+    { container: '#view-history', heading: '#view-history > h1, #view-history > h2.workspace-fallback-heading' },
+  ];
+  for (const entry of activeHeadings) {
+    const box = $(entry.container);
+    const heading = $(entry.heading);
+    if (!heading || heading.dataset.demotedH1 === '1') continue;
+    const isActive = Boolean(box && !box.hidden);
+    if (isActive) {
+      if (entry.container === '#view-legal' && !heading.id) heading.id = 'legal-page-title';
+      syncHeadingTag(heading, 'h1');
+    } else if (heading.tagName.toLowerCase() === 'h1') {
+      heading.classList.add('workspace-fallback-heading');
+      syncHeadingTag(heading, 'h2');
+    }
+  }
+
   const downloadView = $('#view-download');
+  const appsHeading = $('#apps-waitlist-content .download-hero-text h1, #apps-waitlist-content .download-hero-text h3');
+  const webHeading = $('#web-download-content .download-hero-text h1, #web-download-content .download-hero-text h2');
   if (downloadView && !downloadView.hidden) {
     const showWeb = !$('#web-download-content')?.hidden;
-    const appsHeading = $('#apps-waitlist-content .download-hero-text h1, #apps-waitlist-content .download-hero-text h3');
-    const webHeading = $('#web-download-content .download-hero-text h1, #web-download-content .download-hero-text h2');
     if (showWeb) {
       if (appsHeading) syncHeadingTag(appsHeading, 'h3');
       if (webHeading) syncHeadingTag(webHeading, 'h1');
@@ -12847,6 +12877,9 @@ function syncVisiblePageHeading() {
       if (webHeading) syncHeadingTag(webHeading, 'h2');
       if (appsHeading) syncHeadingTag(appsHeading, 'h1');
     }
+  } else {
+    if (appsHeading && appsHeading.tagName.toLowerCase() === 'h1') syncHeadingTag(appsHeading, 'h3');
+    if (webHeading && webHeading.tagName.toLowerCase() === 'h1') syncHeadingTag(webHeading, 'h2');
   }
 }
 
@@ -12912,6 +12945,7 @@ function handleInitialRouting() {
     // heading out of the visible page while its modal form is open.
     if ($('#view-home')) $('#view-home').hidden = true;
     if ($('#view-tool-desk-directory')) $('#view-tool-desk-directory').hidden = true;
+    syncVisiblePageHeading();
   } else if (['login', 'signin', 'signup', 'register'].includes(pathSlug)) {
     setInitialView('tool-desk');
     openAuthModal(pathSlug === 'signup' || pathSlug === 'register' ? 'register' : 'login');
@@ -12945,6 +12979,7 @@ function handleInitialRouting() {
         : 'Compress PDF to under 200 KB Online';
     }
     syncSeoContent('compress');
+    syncVisiblePageHeading();
   } else if (pathSlug === 'studio' || urlParams.get('view') === 'studio') {
     setInitialView('studio');
   } else if (OPERATION_BY_SLUG[pathSlug]) {
@@ -13009,6 +13044,7 @@ window.addEventListener('popstate', e => {
         : 'Compress PDF to under 200 KB Online';
     }
     syncSeoContent('compress');
+    syncVisiblePageHeading();
   } else if (pathSlug === 'studio') {
     switchWorkspaceView('studio', null, false);
   } else if (OPERATION_BY_SLUG[pathSlug]) {
@@ -13107,7 +13143,7 @@ window.addEventListener('paperplane:operations-today', (event) => {
     usage_today: count,
     daily_limit: isPaidTierData(state.user) ? null : Number(state.planLimits.free_operations_per_day || 10),
     ai_ops_today: 0,
-    ai_daily_limit: 5,
+    ai_daily_limit: null,
   };
   if (typeof updateBillingUI === 'function') updateBillingUI(state.billing);
 });

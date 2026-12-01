@@ -1634,7 +1634,7 @@ def check_and_consume_developer_quota(user_id: str, is_ai: bool = False, file_si
     # 1. File size enforcement
     max_bytes = usage["max_file_size_mb"] * 1024 * 1024
     if file_size_bytes > max_bytes:
-        return False, f"File size exceeds free developer testing limit of {usage['max_file_size_mb']} MB.", usage
+        return False, f"File size exceeds the developer API sandbox limit of {usage['max_file_size_mb']} MB.", usage
 
     # 2. Concurrent jobs enforcement
     if usage["active_jobs"] >= usage["concurrent_jobs_limit"]:

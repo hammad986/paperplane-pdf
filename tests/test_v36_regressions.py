@@ -270,15 +270,63 @@ def test_v36_frontend_contracts_and_asset_sync():
 
     # Synchronized cache-busting versions
     assert 'href="/assets/styles.css?v=109"' in index_html
-    assert 'src="/assets/app.js?v=262"' in index_html
+    assert 'src="/assets/app.js?v=263"' in index_html
+    assert 'src="/assets/conversion_engine.js?v=5.2.5"' in index_html
     assert 'src="/assets/editor.js?v=23"' in index_html
     assert 'src="/assets/page_organizer.js?v=31"' in index_html
     assert 'src="/assets/optimization_engine.js?v=4.2.9"' in index_html
     assert 'src="/assets/security_forms.js?v=6.3.0"' in index_html
     assert 'src="/assets/pdf_runtime.js?v=33"' in index_html
     assert "local_pdf_worker.js?v=37" in runtime_js
-    assert "const CACHE_NAME = 'paperplane-shell-v265';" in sw_js
+    assert "const CACHE_NAME = 'paperplane-shell-v266';" in sw_js
+    assert "'/assets/app.js?v=263'" in sw_js
+    assert "'/assets/conversion_engine.js?v=5.2.5'" in sw_js
     assert "'/assets/local_pdf_worker.js?v=37'" in sw_js
+
+
+def test_forensic_pdfa_capability_and_copy_truthfulness(monkeypatch, tmp_path):
+    """Deep-audit fixes: Studio PDF/A capability, honest sandbox copy, watermark copy, and SPA headings."""
+    monkeypatch.setattr(persistence, "DATABASE", tmp_path / "forensic.db")
+    monkeypatch.setattr(server, "JOBS", tmp_path / "jobs")
+    persistence.init_db()
+    conv_js = (ROOT / "web" / "assets" / "conversion_engine.js").read_text(encoding="utf-8")
+    index_html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+    app_js = (ROOT / "web" / "assets" / "app.js").read_text(encoding="utf-8")
+    srv_py = (ROOT / "server.py").read_text(encoding="utf-8")
+
+    # 1. PDF/A Studio capability dynamically tracks Ghostscript presence
+    monkeypatch.setattr(converters, "pdfa_dependency_issue", lambda: "PDF/A conversion is unavailable because Ghostscript is not installed.")
+    caps_missing = TestClient(server.app).get("/api/studio/conversions/capabilities").json()
+    assert caps_missing["engines"]["ghostscript"]["available"] is False
+    assert caps_missing["conversions"]["pdf_to_pdfa"]["status"] == "UNAVAILABLE"
+    assert "Ghostscript" in caps_missing["conversions"]["pdf_to_pdfa"]["reason"]
+
+    monkeypatch.setattr(converters, "pdfa_dependency_issue", lambda: None)
+    caps_ok = TestClient(server.app).get("/api/studio/conversions/capabilities").json()
+    assert caps_ok["engines"]["ghostscript"]["available"] is True
+    assert caps_ok["conversions"]["pdf_to_pdfa"]["status"] == "FULL"
+
+    # 2. Honest developer sandbox & non-PNG/JPEG watermark copy
+    assert "API SANDBOX QUOTA" in index_html
+    assert "FREE SANDBOX TIER" not in index_html
+    assert "Non-PNG/JPEG image watermarks" in index_html
+    assert "Non-PNG/JPEG image watermarks" in srv_py
+    assert "ai_daily_limit: 5" not in app_js
+
+    # 3. File size error speaks accurately for paid API sandbox users
+    uid = persistence.create_user("dev_copy@example.com", "StrongPass!234")
+    persistence.set_user_tier(uid, "cyber_cafe", status="active")
+    ok, err, _usage = persistence.check_and_consume_developer_quota(uid, file_size_bytes=12 * 1024 * 1024)
+    assert ok is False
+    assert "developer api sandbox limit of 10 mb" in (err or "").lower()
+
+    # 4. Studio conversion icon & SPA heading synchronization contracts
+    assert "['md', 'txt']" not in conv_js
+    assert "else if (ext === 'md' || ext === 'markdown') iconEl.textContent = 'MD';" in conv_js
+    assert "else if (['doc', 'docx'].includes(ext)) iconEl.textContent = 'DOC';" in conv_js
+    assert 'id="ai-page-heading"' in index_html
+    assert 'id="legal-page-title"' in index_html
+    assert "const activeHeadings = [" in app_js
 
 
 def test_id525_deploy_script_blocks_dirty_tree_on_live_run(monkeypatch):
