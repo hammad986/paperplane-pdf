@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 
-from app import configured_port
+from app import build_uvicorn_kwargs, configured_port
 
 
 def test_host_platform_port_takes_precedence_over_docker_default():
@@ -19,6 +19,14 @@ def test_local_port_override_is_used_without_platform_port():
 
 def test_default_port_is_used_when_no_port_is_configured():
     assert configured_port({}) == 8501
+
+
+def test_build_uvicorn_kwargs_raises_worker_healthcheck_timeout():
+    opts = build_uvicorn_kwargs({"PAPERPLANE_PORT": "9001"})
+    assert opts["port"] == 9001
+    assert opts["timeout_worker_healthcheck"] == 60
+    custom = build_uvicorn_kwargs({"PAPERPLANE_WORKER_HEALTHCHECK_TIMEOUT": "90"})
+    assert custom["timeout_worker_healthcheck"] == 90
 
 
 def test_railway_healthcheck_host_is_allowed_only_in_railway_runtime():
