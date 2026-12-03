@@ -132,7 +132,7 @@ def _send_resend_api(to_email: str, subject: str, html_body: str, text_body: str
             headers={
                 "Authorization": f"Bearer {RESEND_API_KEY}",
                 "Content-Type": "application/json",
-                "User-Agent": "Paperplane-Email/2.0"
+                "User-Agent": "Paperplane-Email/1.0"
             },
             method="POST"
         )

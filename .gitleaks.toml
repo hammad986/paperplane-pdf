@@ -49,3 +49,17 @@ id = "generic-api-key"
     '''docs/TEST_EVIDENCE\.md$''',
     '''reports/launch-audit-v23/browser-id106-idempotent-submit-retry\.json$'''
   ]
+
+  [[rules.allowlists]]
+  description = "ID 582 synthetic unit-test placeholders in test suites (no live credentials)."
+  paths = [
+    '''tests/test_v37_regressions\.py$''',
+    '''tests/test_v35_regressions\.py$''',
+    '''tests/test_email_and_waitlist\.py$'''
+  ]
+  regexTarget = "match"
+  regexes = [
+    '''"RESEND_API_KEY":\s*"re_live_123456"''',
+    '''reset_token=valid_[^\s"']+''',
+    '''"SMTP_PASSWORD",\s*"abcd1234efgh5678"'''
+  ]

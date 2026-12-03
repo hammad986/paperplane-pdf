@@ -45,8 +45,6 @@ redact_test.pdf
 redact_test_done.pdf
 scratch/
 reports/
-!reports/launch-audit-v36/
-!reports/launch-audit-v36/FINAL-REPORT.md
 
 # IDE and Operating System Files
 .vscode/
