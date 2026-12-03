@@ -4557,6 +4557,60 @@ body.dark-mode .btn-secondary-action {
   color: #f9fafb !important;
 }
 
+.checkout-contact-bar {
+  margin-top: 16px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel-alt);
+}
+
+.checkout-contact-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 440px;
+  margin: 0 auto;
+  text-align: left;
+}
+
+.checkout-contact-field label {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-main);
+}
+
+.checkout-phone-input {
+  width: 100%;
+  min-height: 44px;
+  box-sizing: border-box;
+  font-size: 14px;
+  padding: 9px 12px;
+}
+
+.checkout-phone-hint {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.checkout-phone-error {
+  font-size: 12px;
+  font-weight: 600;
+  color: #b91c1c;
+}
+
+body.dark-mode .checkout-contact-bar,
+body.high-contrast .checkout-contact-bar {
+  background: rgba(15, 23, 42, 0.72);
+  border-color: rgba(148, 163, 184, 0.28);
+}
+
+body.dark-mode .checkout-phone-error,
+body.high-contrast .checkout-phone-error {
+  color: #fca5a5;
+}
+
 .cashfree-trust-footer {
   margin-top: 18px;
   text-align: center;

@@ -1374,6 +1374,22 @@ def _safe_provider_failure_label(error: BaseException) -> str:
     return type(error).__name__
 
 
+def _error_chain_text(error: BaseException, max_depth: int = 6) -> str:
+    """Collect messages across exception cause/context chain without failing on cycles."""
+    parts: list[str] = []
+    seen: set[int] = set()
+    cur: BaseException | None = error
+    for _ in range(max_depth):
+        if cur is None or id(cur) in seen:
+            break
+        seen.add(id(cur))
+        text = str(cur).strip()
+        if text:
+            parts.append(text)
+        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+    return " | ".join(parts)
+
+
 AI_BUSY_MESSAGE = "The AI is busy, try again in a minute."
 
 
@@ -2196,7 +2212,7 @@ def summarize_pdf(
             if is_safety_classifier_output(summary):
                 raise RuntimeError("Provider returned safety-classifier JSON instead of an executive brief.")
         except Exception as error:
-            err_lower = str(error).lower()
+            err_lower = _error_chain_text(error).lower()
             if ("429" in err_lower or "rate limit" in err_lower) and (deadline - time.monotonic()) > 25.0:
                 time.sleep(min(16.0, max(5.0, (deadline - time.monotonic()) * 0.08)))
                 try:
@@ -2251,14 +2267,19 @@ def summarize_pdf(
                 brief_cooldown_until = max(brief_cooldown_until, time.monotonic() + backoff_s)
 
         def _classify_brief_error(error: Exception) -> tuple[bool, bool, str]:
-            err_text = str(error)
+            err_text = _error_chain_text(error)
             err_lower = err_text.lower()
             status_match = re.search(r"\bHTTP\s+(\d{3})\b", err_text, re.IGNORECASE)
             status_code = int(status_match.group(1)) if status_match else 0
             hit_429 = status_code == 429 or "429" in err_lower or "rate limit" in err_lower
-            hit_transient = hit_429 or status_code in (408, 425, 500, 502, 503, 504) or any(
-                token in err_lower
-                for token in ("timeout", "timed out", "temporarily", "empty", "invalid response", "connection")
+            hit_transient = (
+                hit_429
+                or is_ai_busy_error(error)
+                or status_code in (408, 425, 500, 502, 503, 504)
+                or any(
+                    token in err_lower
+                    for token in ("timeout", "timed out", "temporarily", "empty", "invalid response", "connection")
+                )
             )
             label = f"HTTP {status_code}" if status_code else type(error).__name__
             return hit_429, hit_transient, label
@@ -3177,9 +3198,9 @@ def _call_llm_single_with_fast_retry(
         return call_llm(system_prompt, user_prompt, **kwargs)
     except Exception as exc:
         elapsed = time.monotonic() - started
-        err_lower = str(exc).lower()
+        err_lower = _error_chain_text(exc).lower()
         is_rate_limit = any(tok in err_lower for tok in ("429", "rate limit"))
-        is_transient = is_rate_limit or any(
+        is_transient = is_rate_limit or is_ai_busy_error(exc) or any(
             tok in err_lower for tok in ("502", "503", "temporarily", "empty", "invalid response")
         )
         remaining_budget = (deadline - time.monotonic()) if deadline is not None else float(timeout_seconds)
@@ -3329,11 +3350,14 @@ def _translate_text_batch(
             raise RuntimeError("Translation provider returned safety-classifier JSON instead of translations.")
     except Exception as error:
         # Preserve only the safe failure class/status; never expose provider bodies.
-        status_match = re.search(r"\bHTTP\s+(\d{3})\b", str(error), re.IGNORECASE)
+        err_chain = _error_chain_text(error)
+        status_match = re.search(r"\bHTTP\s+(\d{3})\b", err_chain, re.IGNORECASE)
         if status_match:
             failure_class = f"upstream HTTP {status_match.group(1)}"
-        elif re.search(r"timeout|timed out|could not be reached", str(error), re.IGNORECASE):
+        elif re.search(r"timeout|timed out|could not be reached", err_chain, re.IGNORECASE):
             failure_class = "network timeout or connection error"
+        elif is_ai_busy_error(error):
+            failure_class = "upstream HTTP 503"
         else:
             failure_class = type(error).__name__
         logger.warning(
@@ -3428,6 +3452,8 @@ _SCRIPT_FONT_PATHS = {
         Path("/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf"),
         Path("/usr/share/fonts/truetype/hosny-amiri/Amiri-Regular.ttf"),
         Path("/usr/share/fonts/opentype/fonts-hosny-amiri/Amiri-Regular.ttf"),
+        Path("/usr/share/fonts/truetype/amiri/Amiri-Regular.ttf"),
+        Path("/usr/share/fonts/opentype/amiri/Amiri-Regular.ttf"),
         Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
         Path("/usr/share/fonts/opentype/unifont/unifont.otf"),
         Path(r"C:\Windows\Fonts\arial.ttf"),

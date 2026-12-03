@@ -621,7 +621,7 @@ def test_global_ui_readiness_seo_dark_light_contrast_and_admin_select():
     assert 'name="twitter:image"' in html and "/assets/app-512.png" in html
     assert "One-time UPI payment" not in html
     assert "international Visa &amp; Mastercard accepted" in html
-    assert 'href="/assets/styles.css?v=111"' in html
+    assert 'href="/assets/styles.css?v=112"' in html
 
     styles = (ROOT / "web" / "assets" / "styles.css").read_text(encoding="utf-8")
     assert "body.light-mode .payment-method-badge {" in styles
@@ -633,5 +633,97 @@ def test_global_ui_readiness_seo_dark_light_contrast_and_admin_select():
     admin_html = client.get("/admin").text
     assert ".table-container select {" in admin_html
     sw_js = (ROOT / "web" / "assets" / "service-worker.js").read_text(encoding="utf-8")
-    assert "paperplane-shell-v268" in sw_js
-    assert "'/assets/styles.css?v=111'" in sw_js
+    assert "paperplane-shell-v269" in sw_js
+    assert "'/assets/styles.css?v=112'" in sw_js
+
+
+def test_v37_post_audit_fixes_cloud_multiworker_cashfree_phone_and_ai_429_chain(tmp_path, monkeypatch):
+    _setup_isolated_db(tmp_path, monkeypatch)
+    monkeypatch.setattr(server, "_CLOUD_ARTIFACTS_DIR", tmp_path / "cloud_artifacts")
+    monkeypatch.setattr(config, "CLOUD_SYNC_INLINE_DATA_URL_MAX_BYTES", 64)
+
+    small_pdf_path = _make_sample_pdf(tmp_path / "worker_sync.pdf", [["Multiworker Cloud PDF"]])
+    small_pdf_bytes = small_pdf_path.read_bytes()
+
+    def mock_stream(_url, write_chunk, max_size=0, timeout=0, response_metadata=None):
+        if response_metadata is not None:
+            response_metadata["final_url"] = "https://example.com/multi.pdf"
+        write_chunk(small_pdf_bytes)
+        return "application/pdf", len(small_pdf_bytes)
+
+    monkeypatch.setattr(converters, "_stream_safe_url", mock_stream)
+    user_a, _ = _login_user_client("worker-a@example.com")
+    user_b, _ = _login_user_client("worker-b@example.com")
+
+    sync_res = user_a.post("/api/cloud/sync", data={"file_url": "https://example.com/multi.pdf"})
+    assert sync_res.status_code == 200
+    dl_url = sync_res.json()["download_url"]
+
+    # Simulate a second Uvicorn worker process with an empty in-memory dictionary.
+    server._CLOUD_ARTIFACTS.clear()
+    assert user_b.get(dl_url).status_code == 404
+    assert user_a.get(dl_url).status_code == 200
+    assert user_a.get(dl_url).status_code == 404
+
+    # Cashfree 400 missing customer_phone becomes an actionable 422 message, while UI asks for phone.
+    monkeypatch.setattr(server, "CASHFREE_APP_ID", "cf_app")
+    monkeypatch.setattr(server, "CASHFREE_SECRET_KEY", "cf_secret")
+    monkeypatch.setattr(server, "CASHFREE_DEFAULT_CUSTOMER_PHONE", "")
+    monkeypatch.setattr(server, "_cashfree_checkout_issue", lambda: None)
+
+    def missing_phone_400(method, path, body=None):
+        import urllib.error
+
+        raise urllib.error.HTTPError(
+            "https://sandbox.cashfree.com/pg/orders",
+            400,
+            "Bad Request",
+            hdrs={},
+            fp=io.BytesIO(b'{"message":"customer_details.customer_phone is required"}'),
+        )
+
+    with patch("urllib.request.urlopen", side_effect=lambda req, timeout=15: missing_phone_400(req.get_method(), req.full_url)):
+        cf_missing = user_a.post(
+            "/api/billing/checkout-session",
+            json={"tier": "exam_pass"},
+            headers={"Origin": "http://testserver"},
+        )
+    assert cf_missing.status_code == 422
+    assert "mobile number" in cf_missing.json()["detail"].lower()
+
+    index_html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+    app_js = (ROOT / "web" / "assets" / "app.js").read_text(encoding="utf-8")
+    assert 'id="checkout-customer-phone"' in index_html
+    assert "customer_phone: phoneDigits" in app_js
+
+    # Cause chain under AI_BUSY_MESSAGE preserves 429 rate-limit awareness for translation and brief recovery.
+    monkeypatch.setattr(ai_engine, "AI_KILL_SWITCH", False)
+    monkeypatch.setattr(ai_engine, "_has_configured_ai_key", lambda: True)
+    monkeypatch.setattr(ai_engine, "TRANSLATION_CALL_TIMEOUT_SECONDS", 25.0)
+    monkeypatch.setattr(ai_engine, "_TRANSLATION_SINGLE_ATTEMPT", SimpleNamespace(active=True))
+
+    def busy_from_429(*_a, **_kw):
+        try:
+            raise RuntimeError("AI service returned HTTP 429. Please try again.")
+        except RuntimeError as inner:
+            raise RuntimeError(ai_engine.AI_BUSY_MESSAGE) from inner
+
+    monkeypatch.setattr(ai_engine, "call_llm", busy_from_429)
+    with pytest.raises(RuntimeError, match="upstream HTTP 429"):
+        ai_engine._translate_text_batch([(1, "Hello world")], "Spanish")
+
+    sleep_waits: list[float] = []
+    monkeypatch.setattr(ai_engine.time, "sleep", lambda s: sleep_waits.append(float(s)))
+    calls = {"n": 0}
+
+    def busy_429_once_then_ok(*_a, **_kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            busy_from_429()
+        return "Recovered summary"
+
+    monkeypatch.setattr(ai_engine, "call_llm", busy_429_once_then_ok)
+    res_fast = ai_engine._call_llm_single_with_fast_retry("sys", "user", timeout_seconds=30.0, deadline=time.monotonic() + 60.0)
+    assert res_fast == "Recovered summary"
+    assert calls["n"] == 2
+    assert sleep_waits and sleep_waits[0] >= 1.2

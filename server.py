@@ -2023,6 +2023,7 @@ def render_web_page(request: Request, operation: str | None = None, landing_slug
         "operations": OPERATIONS,
         "planLimits": plan_limits,
         "pricing": public_pricing_catalog(),
+        "billingGatewayActive": _cashfree_checkout_issue() is None,
     }, ensure_ascii=True).replace("<", r"\u003c")
     html = html.replace("<!-- WORKSPACE_BOOTSTRAP_SLOT -->",
                         '<script id="paperplane-bootstrap" type="application/json">' + bootstrap + "</script>")
@@ -4827,7 +4828,11 @@ def _cashfree_request(method: str, path: str, body: dict | None = None) -> dict:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as error:
         detail = error.read().decode("utf-8", errors="replace")
-        raise HTTPException(502, f"Cashfree API request failed ({error.code}).") from error
+        logging.getLogger("paperplane").warning("Cashfree HTTP %s on %s: %s", error.code, path, detail[:300])
+        exc = HTTPException(502, f"Cashfree API request failed ({error.code}).")
+        exc._cashfree_status = error.code  # type: ignore[attr-defined]
+        exc._cashfree_body = detail[:300]  # type: ignore[attr-defined]
+        raise exc from error
     except (urllib.error.URLError, TimeoutError) as error:
         raise HTTPException(502, "Cashfree API is temporarily unreachable.") from error
     except json.JSONDecodeError as error:
@@ -4918,6 +4923,7 @@ def billing_status(request: Request, user_id: str | None = Depends(current_user)
         "subscription_expires_at": subscription_expires_at,
         "subscription_validity_label": validity_label,
         "has_payment_customer": bool(user and user.get("payment_customer_id")),
+        "billing_gateway_active": _cashfree_checkout_issue() is None,
     }
 
 
@@ -5079,7 +5085,19 @@ def create_checkout_session(
         record_billing_event(order_id, "cashfree.demo_order_activated", user["id"], {"user_id": user_id, "tier": target_tier, "currency": currency, "amount": amount, "gateway_environment": "SIMULATION"})
         return {"status": "success", "mode": "demo_activated", "order_id": order_id, "environment": CASHFREE_ENV, "tier": target_tier}
 
-    data = _cashfree_request("POST", "/orders", order_payload)
+    try:
+        data = _cashfree_request("POST", "/orders", order_payload)
+    except HTTPException as cf_exc:
+        if (
+            getattr(cf_exc, "_cashfree_status", None) == 400
+            and "customer_phone" in str(getattr(cf_exc, "_cashfree_body", "") or "").lower()
+            and "customer_phone" not in customer_details
+        ):
+            raise HTTPException(
+                422,
+                "Enter a valid 10–15 digit mobile number to continue with Cashfree checkout.",
+            ) from cf_exc
+        raise
     payment_session_id = data.get("payment_session_id")
     if not payment_session_id:
         raise HTTPException(502, "Cashfree did not return a payment session.")
@@ -8055,6 +8073,19 @@ _CLOUD_ARTIFACT_LOCK = threading.Lock()
 _CLOUD_ARTIFACTS: dict[str, dict[str, Any]] = {}
 
 
+def _cloud_artifact_meta_path(artifact_id: str) -> Path:
+    return _CLOUD_ARTIFACTS_DIR / f"{artifact_id}.json"
+
+
+def _write_cloud_artifact_meta(artifact_id: str, entry: dict[str, Any]) -> None:
+    """Persist cloud import artifact metadata on shared disk for multi-worker Uvicorn."""
+    _CLOUD_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+    meta_path = _cloud_artifact_meta_path(artifact_id)
+    tmp_path = _CLOUD_ARTIFACTS_DIR / f".{artifact_id}.{uuid.uuid4().hex}.tmp"
+    tmp_path.write_text(json.dumps(entry), encoding="utf-8")
+    os.replace(tmp_path, meta_path)
+
+
 def _prune_cloud_artifacts(now: float | None = None) -> None:
     ts = time.time() if now is None else now
     expired_paths: list[Path] = []
@@ -8064,6 +8095,23 @@ def _prune_cloud_artifacts(now: float | None = None) -> None:
                 meta = _CLOUD_ARTIFACTS.pop(aid, None)
                 if meta and meta.get("path"):
                     expired_paths.append(Path(meta["path"]))
+                expired_paths.append(_cloud_artifact_meta_path(aid))
+        if _CLOUD_ARTIFACTS_DIR.is_dir():
+            for meta_file in _CLOUD_ARTIFACTS_DIR.glob("*.json"):
+                try:
+                    entry = json.loads(meta_file.read_text(encoding="utf-8"))
+                    if float(entry.get("expires_at", 0)) <= ts:
+                        expired_paths.append(meta_file)
+                        if entry.get("path"):
+                            expired_paths.append(Path(entry["path"]))
+                except Exception:
+                    expired_paths.append(meta_file)
+            for stale_claimed in _CLOUD_ARTIFACTS_DIR.glob("*.claimed"):
+                try:
+                    if (ts - stale_claimed.stat().st_mtime) > 60:
+                        expired_paths.append(stale_claimed)
+                except OSError:
+                    pass
     for p in expired_paths:
         p.unlink(missing_ok=True)
 
@@ -8079,14 +8127,36 @@ def download_cloud_sync_artifact(
         raise HTTPException(404, "Cloud import artifact not found.")
     _prune_cloud_artifacts()
     req_scope = f"user:{user_id}" if user_id else f"ip:{quota_client_identity(request)}"
+    meta_path = _cloud_artifact_meta_path(artifact_id)
+    path: Path | None = None
+    filename = "cloud_imported.pdf"
     with _CLOUD_ARTIFACT_LOCK:
-        entry = _CLOUD_ARTIFACTS.get(artifact_id)
-        if not entry or entry.get("scope") != req_scope:
+        entry: dict[str, Any] | None = None
+        from_disk = False
+        if meta_path.is_file():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    entry = loaded
+                    from_disk = True
+            except Exception:
+                entry = None
+        if entry is None:
+            entry = _CLOUD_ARTIFACTS.get(artifact_id)
+        if not entry or float(entry.get("expires_at", 0)) <= time.time() or entry.get("scope") != req_scope:
             raise HTTPException(404, "Cloud import artifact not found or expired.")
         path = Path(entry["path"])
         filename = str(entry.get("filename") or "cloud_imported.pdf")
+        if from_disk:
+            claimed_path = _CLOUD_ARTIFACTS_DIR / f"{artifact_id}.{uuid.uuid4().hex}.claimed"
+            try:
+                os.replace(meta_path, claimed_path)
+            except FileNotFoundError as exc:
+                raise HTTPException(404, "Cloud import artifact not found or expired.") from exc
+            finally:
+                claimed_path.unlink(missing_ok=True)
         _CLOUD_ARTIFACTS.pop(artifact_id, None)
-    if not path.is_file():
+    if not path or not path.is_file():
         raise HTTPException(404, "Cloud import artifact has expired.")
     return FileResponse(
         path,
@@ -8239,13 +8309,15 @@ def cloud_sync(
             artifact_path = _CLOUD_ARTIFACTS_DIR / f"{artifact_id}.pdf"
             shutil.move(str(temp_file), str(artifact_path))
             req_scope = f"user:{user_id}" if user_id else f"ip:{quota_client_identity(request)}"
+            entry = {
+                "path": str(artifact_path),
+                "filename": filename,
+                "scope": req_scope,
+                "expires_at": time.time() + 600,
+            }
             with _CLOUD_ARTIFACT_LOCK:
-                _CLOUD_ARTIFACTS[artifact_id] = {
-                    "path": str(artifact_path),
-                    "filename": filename,
-                    "scope": req_scope,
-                    "expires_at": time.time() + 600,
-                }
+                _write_cloud_artifact_meta(artifact_id, entry)
+                _CLOUD_ARTIFACTS[artifact_id] = entry
             keep_artifact = True
             return {
                 "status": "success",

@@ -12215,6 +12215,21 @@ function initBillingHandlers() {
 
   const cyberBtn = $('#cybercafe-cashfree-checkout-btn');
   if (cyberBtn) cyberBtn.onclick = () => initiateCheckout('cyber_cafe', cyberBtn);
+
+  const phoneInput = $('#checkout-customer-phone');
+  if (phoneInput) {
+    if (state.checkoutCustomerPhone && !phoneInput.value) {
+      phoneInput.value = state.checkoutCustomerPhone;
+    }
+    phoneInput.addEventListener('input', () => {
+      state.checkoutCustomerPhone = phoneInput.value;
+      const phoneError = $('#checkout-phone-error');
+      if (phoneError) {
+        phoneError.textContent = '';
+        phoneError.hidden = true;
+      }
+    });
+  }
 }
 
 async function initiateCheckout(tier, btnEl) {
@@ -12225,6 +12240,28 @@ async function initiateCheckout(tier, btnEl) {
     return;
   }
 
+  const phoneInput = $('#checkout-customer-phone');
+  const phoneError = $('#checkout-phone-error');
+  const rawPhone = String(phoneInput?.value || state.checkoutCustomerPhone || '').trim();
+  const phoneDigits = rawPhone.replace(/\D+/g, '');
+  const gatewayActive = state.billing?.billing_gateway_active ?? bootstrap?.billingGatewayActive ?? false;
+  if (gatewayActive && (!phoneDigits || phoneDigits === '9999999999' || phoneDigits.length < 10 || phoneDigits.length > 15)) {
+    const msg = 'Enter a valid 10–15 digit mobile number (e.g. +91 9876543210) so Cashfree can open checkout.';
+    if (phoneError) {
+      phoneError.textContent = msg;
+      phoneError.hidden = false;
+    }
+    phoneInput?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+    phoneInput?.focus?.();
+    showToast(msg, 'warning', 4500);
+    return;
+  }
+  if (phoneError) {
+    phoneError.textContent = '';
+    phoneError.hidden = true;
+  }
+  if (rawPhone) state.checkoutCustomerPhone = rawPhone;
+
   const originalText = btnEl.innerHTML;
   btnEl.disabled = true;
   btnEl.innerHTML = 'Connecting to Cashfree…';
@@ -12233,7 +12270,12 @@ async function initiateCheckout(tier, btnEl) {
     const res = await safeFetch('/api/billing/checkout-session', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tier: tier, currency: 'INR', mode: 'subscription' })
+      body: JSON.stringify({
+        tier: tier,
+        currency: 'INR',
+        mode: 'subscription',
+        ...(phoneDigits ? { customer_phone: phoneDigits } : {})
+      })
     });
 
     if (res.mode === 'demo_activated') {

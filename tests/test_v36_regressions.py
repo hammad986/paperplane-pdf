@@ -278,8 +278,8 @@ def test_v36_frontend_contracts_and_asset_sync():
     assert ".api-docs-tabs {" in styles_css and ".api-code-workbench-header {\n  display: flex;\n  flex-wrap: wrap;" in styles_css
 
     # Synchronized cache-busting versions
-    assert 'href="/assets/styles.css?v=111"' in index_html
-    assert 'src="/assets/app.js?v=264"' in index_html
+    assert 'href="/assets/styles.css?v=112"' in index_html
+    assert 'src="/assets/app.js?v=265"' in index_html
     assert 'src="/assets/conversion_engine.js?v=5.2.5"' in index_html
     assert 'src="/assets/editor.js?v=24"' in index_html
     assert 'src="/assets/page_organizer.js?v=31"' in index_html
@@ -287,8 +287,8 @@ def test_v36_frontend_contracts_and_asset_sync():
     assert 'src="/assets/security_forms.js?v=6.3.0"' in index_html
     assert 'src="/assets/pdf_runtime.js?v=33"' in index_html
     assert "local_pdf_worker.js?v=37" in runtime_js
-    assert "const CACHE_NAME = 'paperplane-shell-v268';" in sw_js
-    assert "'/assets/app.js?v=264'" in sw_js
+    assert "const CACHE_NAME = 'paperplane-shell-v269';" in sw_js
+    assert "'/assets/app.js?v=265'" in sw_js
     assert "'/assets/conversion_engine.js?v=5.2.5'" in sw_js
     assert "'/assets/local_pdf_worker.js?v=37'" in sw_js
 
