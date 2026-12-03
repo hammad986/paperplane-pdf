@@ -3811,6 +3811,23 @@ body.dark-mode .btn-cancel:hover {
   text-underline-offset: 3px;
 }
 
+body.dark-mode .tool-desk-ai-workspace-note a,
+body.high-contrast .tool-desk-ai-workspace-note a {
+  color: #fda4af;
+}
+
+:is(.workspace-page, .seo-content, .legal-article, .legal-doc-pane, .option-help, .tier-features-list) a:not([class]) {
+  color: #c2410c;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+}
+
+body.dark-mode :is(.workspace-page, .seo-content, .legal-article, .legal-doc-pane, .option-help, .tier-features-list) a:not([class]),
+body.high-contrast :is(.workspace-page, .seo-content, .legal-article, .legal-doc-pane, .option-help, .tier-features-list) a:not([class]) {
+  color: #ff8a65;
+}
+
 .api-info-icon {
   font-size: 20px;
   line-height: 1;
@@ -4544,7 +4561,7 @@ body.dark-mode .btn-secondary-action {
   margin-top: 18px;
   text-align: center;
   font-size: 11.5px;
-  color: #9ca3af !important;
+  color: var(--text-muted);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -4552,16 +4569,34 @@ body.dark-mode .btn-secondary-action {
   gap: 6px;
 }
 
+body.dark-mode .cashfree-trust-footer,
+body.high-contrast .cashfree-trust-footer {
+  color: #cbd5e1;
+}
+
 .payment-method-badge {
   display: inline-flex;
   align-items: center;
-  border: 1px solid rgba(255, 255, 255, 0.18);
+  border: 1px solid var(--border-subtle);
   border-radius: 999px;
   padding: 3px 7px;
-  color: #e5e7eb;
-  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-main);
+  background: var(--bg-panel-alt);
   font-size: 10px;
   font-weight: 700;
+}
+
+body.light-mode .payment-method-badge {
+  border-color: #cbd5e1;
+  color: #0f172a;
+  background: #f1f5f9;
+}
+
+body.dark-mode .payment-method-badge,
+body.high-contrast .payment-method-badge {
+  border-color: rgba(255, 255, 255, 0.22);
+  color: #f1f5f9;
+  background: rgba(255, 255, 255, 0.08);
 }
 
 .cashfree-trust-note {
@@ -5151,8 +5186,8 @@ body.dark-mode .btn-secondary-action {
 }
 
 .api-docs-meta-grid .meta-val {
-  overflow-wrap: anywhere;
-  word-break: break-word;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 .api-code-workbench-card {
@@ -7952,6 +7987,66 @@ body.light-mode .modal-card [style*="color:#fff"],
 body.light-mode .modal-card [style*="color: #f9fafb"],
 body.light-mode .modal-card [style*="color:#f9fafb"] {
   color: #142023 !important;
+}
+
+body.light-mode #compress-stat-opp,
+body.light-mode #ocr-scope-hint,
+body.light-mode #ocr-progress-pct {
+  color: #0369a1 !important;
+}
+
+body.light-mode #repair-report-msg,
+body.light-mode #compress-analysis-stats,
+body.light-mode #convert-result-stats,
+body.light-mode #convert-format-selection-area > label {
+  color: #1e293b !important;
+}
+
+body.light-mode #convert-options-area,
+body.light-mode #convert-source-box {
+  background: #f4f6f3 !important;
+  border-color: #cbd5e1 !important;
+  color: #142023 !important;
+}
+
+body.light-mode #convert-options-area label,
+body.light-mode #convert-result-time {
+  color: #475569 !important;
+}
+
+body.light-mode #convert-source-filename,
+body.light-mode #convert-result-name {
+  color: #0f172a !important;
+}
+
+body.light-mode .convert-dir-btn:not(.active) {
+  background: #f1f5f9 !important;
+  border-color: #cbd5e1 !important;
+  color: #334155 !important;
+}
+
+body.light-mode .convert-dir-btn:not(.active):hover {
+  background: #e2e8f0 !important;
+  color: #0f172a !important;
+}
+
+body.light-mode #compress-error-box {
+  background: #fef2f2 !important;
+  color: #991b1b !important;
+  border-color: #dc2626 !important;
+}
+
+body.light-mode #repair-report-badge {
+  color: #065f46 !important;
+}
+
+body.light-mode .thumb-mini-btn {
+  color: #334155 !important;
+}
+
+body.light-mode #settings-user-badge,
+body.light-mode .settings-card .profile-badge {
+  color: #475569;
 }
 
 body.dark-mode .modal-card,

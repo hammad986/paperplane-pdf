@@ -2065,9 +2065,11 @@ def render_web_page(request: Request, operation: str | None = None, landing_slug
   <meta property="og:description" content="{description}" />
   <meta property="og:url" content="{html_escape(canonical_url, quote=True)}" />
   <meta property="og:site_name" content="Paperplane PDF" />
+  <meta property="og:image" content="{html_escape(site_url.rstrip('/') + '/assets/app-512.png', quote=True)}" />
   <meta name="twitter:card" content="summary" />
   <meta name="twitter:title" content="{title}" />
   <meta name="twitter:description" content="{description}" />
+  <meta name="twitter:image" content="{html_escape(site_url.rstrip('/') + '/assets/app-512.png', quote=True)}" />
   <script type="application/ld+json">{json_ld}</script>
   """
     html = html.replace("<!-- SEO_META_SLOT -->", meta)
@@ -10231,6 +10233,14 @@ def admin_portal_page():
     }
     tr:last-child td { border-bottom: none; }
     tr:hover td { background: rgba(255,255,255,0.02); }
+    .table-container select {
+      background: #0f1618;
+      border: 1px solid var(--card-border);
+      border-radius: 6px;
+      color: var(--text);
+      padding: 4px 8px;
+      font-size: 12px;
+    }
 
     .badge {
       display: inline-block;

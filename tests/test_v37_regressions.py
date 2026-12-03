@@ -609,3 +609,29 @@ def test_v37_id568_to_id572_photo_stems_hyphen_search_grace_delete_and_register(
     del_ok = del_client.request("DELETE", "/api/auth/account", json={"otp": otp_req.json()["dev_otp"]})
     assert del_ok.status_code == 200
     assert persistence.get_user_by_email("del-me@example.com") is None
+
+
+def test_global_ui_readiness_seo_dark_light_contrast_and_admin_select():
+    client = TestClient(server.app)
+    res = client.get("/pricing")
+    assert res.status_code == 200
+    html = res.text
+    assert 'rel="apple-touch-icon" href="/assets/app-192.png"' in html
+    assert 'property="og:image"' in html and "/assets/app-512.png" in html
+    assert 'name="twitter:image"' in html and "/assets/app-512.png" in html
+    assert "One-time UPI payment" not in html
+    assert "international Visa &amp; Mastercard accepted" in html
+    assert 'href="/assets/styles.css?v=111"' in html
+
+    styles = (ROOT / "web" / "assets" / "styles.css").read_text(encoding="utf-8")
+    assert "body.light-mode .payment-method-badge {" in styles
+    assert "body.dark-mode :is(.workspace-page, .seo-content, .legal-article" in styles
+    assert "body.light-mode #compress-stat-opp," in styles
+    assert "body.light-mode .convert-dir-btn:not(.active) {" in styles
+    assert "body.light-mode #settings-user-badge," in styles
+
+    admin_html = client.get("/admin").text
+    assert ".table-container select {" in admin_html
+    sw_js = (ROOT / "web" / "assets" / "service-worker.js").read_text(encoding="utf-8")
+    assert "paperplane-shell-v268" in sw_js
+    assert "'/assets/styles.css?v=111'" in sw_js
