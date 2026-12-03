@@ -224,6 +224,7 @@ def test_admin_step_one_fails_closed_when_otp_delivery_fails(admin_audit_db, mon
 def test_otp_codes_are_absent_from_subjects_and_delivery_logs(monkeypatch):
     monkeypatch.setattr(email_service, "SMTP_ENABLED", False)
     monkeypatch.setattr(email_service, "SMTP_HOST", "")
+    monkeypatch.setattr(email_service, "SMTP_FROM_EMAIL", "noreply@example.test")
     monkeypatch.setattr(email_service, "RESEND_API_KEY", _credential())
     code = f"{secrets.randbelow(1_000_000):06d}"
     sent_payloads = []

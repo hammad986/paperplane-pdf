@@ -95,6 +95,12 @@ def test_job_access_is_owner_scoped_and_guest_capabilities_are_single_use(isolat
     assert guest_status.status_code == 200
     assert "guest_token" not in guest_status.json()
     assert guest.get(f"/api/jobs/{guest_job_id}/download").content == b"guest-result"
+    # Retry within the 10-minute grace window still succeeds (ID 570).
+    assert guest.get(f"/api/jobs/{guest_job_id}/download").content == b"guest-result"
+    # Once past the 10-minute post-download grace window, token expires cleanly.
+    with persistence.connect() as conn:
+        conn.execute("UPDATE jobs SET first_downloaded_at = ? WHERE id = ?", (0.0, guest_job_id))
+        conn.commit()
     assert guest.get(f"/api/jobs/{guest_job_id}/download").status_code == 404
 
     query_only = TestClient(server.app)

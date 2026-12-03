@@ -22,10 +22,46 @@ SMTP_HOST = os.getenv("SMTP_HOST", "")
 SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
 SMTP_USER = os.getenv("SMTP_USER", "")
 SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "").replace(" ", "").strip()
-SMTP_FROM_EMAIL = os.getenv("SMTP_FROM_EMAIL", "").strip() or os.getenv("SMTP_USER", "").strip() or "noreply@paperplane-pdf.com"
+SMTP_FROM_EMAIL = os.getenv("SMTP_FROM_EMAIL", "").strip() or os.getenv("SMTP_FROM", "").strip()
 SMTP_FROM_NAME = os.getenv("SMTP_FROM_NAME", "Paperplane PDF Security")
 SMTP_ENABLED = os.getenv("SMTP_ENABLED", "false").lower() in ("true", "1", "yes")
+SUPPORT_EMAIL = os.getenv("SUPPORT_EMAIL", "").strip()
 PAPERPLANE_PUBLIC_URL = os.getenv("PAPERPLANE_PUBLIC_URL", "http://localhost:8000").rstrip("/")
+
+
+def validate_production_sender() -> None:
+    """Fail fast in production when outbound email is enabled without a valid From address."""
+    env_mode = os.getenv("PAPERPLANE_ENV", "development").strip().lower()
+    if env_mode != "production" or os.getenv("TESTING"):
+        return
+    if "pytest" in __import__("sys").modules:
+        return
+    has_provider = bool(RESEND_API_KEY or (SMTP_ENABLED and SMTP_HOST))
+    if has_provider and not (_has_transactional_sender() or _has_authenticated_mailbox_smtp()):
+        raise RuntimeError(
+            "Production email delivery requires SMTP_FROM_EMAIL set to a verified non-consumer sending domain "
+            "(or a matching authenticated SMTP_USER mailbox)."
+        )
+
+
+def _resolved_support_email() -> str:
+    return (os.getenv("SUPPORT_EMAIL", "") or SUPPORT_EMAIL or "").strip()
+
+
+def _support_footer_text() -> str:
+    sup = _resolved_support_email()
+    return f"\nSupport: {sup}" if sup else ""
+
+
+def _support_footer_html() -> str:
+    sup = _resolved_support_email()
+    if not sup:
+        return ""
+    safe_sup = escape(sup, quote=True)
+    return (
+        f' <span style="margin:0 6px;">&middot;</span> '
+        f'Support: <a href="mailto:{safe_sup}" style="color:#8da5a3;text-decoration:none;">{safe_sup}</a>'
+    )
 
 # Consumer mailbox domains are unsuitable when unauthenticated or paired with a
 # separate API relay, because third-party relays cannot align SPF/DKIM/DMARC.
@@ -73,7 +109,10 @@ def _send_resend_api(to_email: str, subject: str, html_body: str, text_body: str
         logger.error("Transactional email refused: From address must use a controlled sending domain, not a consumer mailbox.")
         return False
     try:
-        from_email = SMTP_FROM_EMAIL or "onboarding@resend.dev"
+        from_email = SMTP_FROM_EMAIL.strip()
+        if not from_email:
+            logger.error("Transactional email refused: SMTP_FROM_EMAIL is not configured.")
+            return False
         sender_header = f"{SMTP_FROM_NAME} <{from_email}>" if SMTP_FROM_NAME else from_email
         _date_hdr, message_id, entity_ref = _build_email_headers(from_email)
         payload = {
@@ -240,16 +279,33 @@ def _dispatch_email(to_email: str, subject: str, html_body: str, text_body: str,
 
 def send_otp_email(to_email: str, otp_code: str, purpose: str = "login") -> bool:
     """Sends a 6-digit one-time password (OTP) verification email for signup or login."""
-    is_signup = purpose.lower().strip() == "signup"
-    action_name = "Confirm Your Account" if is_signup else "Sign-In Verification"
+    norm_purpose = purpose.lower().strip()
+    is_signup = norm_purpose == "signup"
+    is_delete = norm_purpose == "delete_account"
+    action_name = (
+        "Confirm Your Account"
+        if is_signup
+        else "Confirm Account Deletion"
+        if is_delete
+        else "Sign-In Verification"
+    )
     safe_to_email = escape(str(to_email), quote=True)
     subject = f"Paperplane PDF {action_name} verification"
 
-    headline = "Confirm Your Paperplane PDF Account" if is_signup else "Two-Factor Sign-In Verification"
+    headline = (
+        "Confirm Your Paperplane PDF Account"
+        if is_signup
+        else "Confirm Permanent Account Deletion"
+        if is_delete
+        else "Two-Factor Sign-In Verification"
+    )
     explanation = (
         f"Thank you for creating an account with <strong style='color: #ffffff;'>{safe_to_email}</strong>. "
         f"Please enter the 6-digit one-time code below to verify your email and activate your account:"
         if is_signup
+        else f"We received a request to permanently delete your Paperplane PDF account (<strong style='color: #ffffff;'>{safe_to_email}</strong>). "
+        f"Enter the 6-digit confirmation code below inside Settings to complete account removal:"
+        if is_delete
         else f"A sign-in request was initiated for your Paperplane PDF account (<strong style='color: #ffffff;'>{safe_to_email}</strong>). "
         f"Enter the 6-digit one-time verification code below to complete your login:"
     )
@@ -260,7 +316,7 @@ def send_otp_email(to_email: str, otp_code: str, purpose: str = "login") -> bool
         f"Your 6-digit one-time code is: {otp_code}\n\n"
         f"This code will expire in 10 minutes. If you do not see it right away, check Spam or All Mail.\n"
         f"If you did not initiate this request, you can safely disregard this message. Never share this code with anyone.\n\n"
-        f"The Paperplane PDF Security Team\n{PAPERPLANE_PUBLIC_URL}"
+        f"The Paperplane PDF Security Team\n{PAPERPLANE_PUBLIC_URL}{_support_footer_text()}"
     )
 
     html_body = f"""<!DOCTYPE html>
@@ -288,7 +344,7 @@ def send_otp_email(to_email: str, otp_code: str, purpose: str = "login") -> bool
       If you did not initiate this request, you can safely ignore this email.
     </p>
     <div style="border-top: 1px solid #28393d; padding-top: 18px; font-size: 12px; color: #708684; text-align: center;">
-      Ephemeral Local Document Processing &middot; Privacy-First Security
+      Ephemeral Local Document Processing &middot; Privacy-First Security{_support_footer_html()}
     </div>
   </div>
 </body>
@@ -312,7 +368,7 @@ def send_login_notification(to_email: str, client_ip: str = "Unknown", user_agen
         f"IP Address: {client_ip}{agent_info}\n\n"
         f"If this was you, you can safely ignore this alert.\n"
         f"If you did not sign in, please secure your account immediately by resetting your password.\n\n"
-        f"The Paperplane PDF Security Team\n{PAPERPLANE_PUBLIC_URL}"
+        f"The Paperplane PDF Security Team\n{PAPERPLANE_PUBLIC_URL}{_support_footer_text()}"
     )
 
     ua_row = f'<div><strong style="color: #a3b8b6;">Device:</strong> <span style="color: #f0f5f4;">{safe_user_agent}</span></div>' if user_agent else ""
@@ -339,7 +395,7 @@ def send_login_notification(to_email: str, client_ip: str = "Unknown", user_agen
       If this was you, no action is needed. If you did not sign in or suspect unauthorized access, reset your password right away.
     </p>
     <div style="border-top: 1px solid #28393d; padding-top: 18px; font-size: 12px; color: #708684; text-align: center;">
-      Ephemeral Local Document Processing &middot; Privacy-First Security
+      Ephemeral Local Document Processing &middot; Privacy-First Security{_support_footer_html()}
     </div>
   </div>
 </body>
@@ -553,8 +609,11 @@ def send_support_ticket_alert(
     page_context: dict | None = None,
     ip_address: str = "",
 ) -> bool:
-    """Forward a solo-founder customer support ticket summary cleanly to the configured owner mailbox."""
-    admin_email = os.getenv("ADMIN_ALERT_EMAIL", "").strip() or "mdhammad2906@gmail.com"
+    """Forward a customer support ticket summary cleanly to the configured owner alert mailbox."""
+    admin_email = os.getenv("ADMIN_ALERT_EMAIL", "").strip() or os.getenv("SUPPORT_EMAIL", "").strip()
+    if not admin_email:
+        logger.warning("Support ticket %s email alert skipped because ADMIN_ALERT_EMAIL is not configured.", ticket_ref)
+        return False
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     safe_subject = re.sub(r"[\r\n\x00-\x1f\x7f]", "", str(subject))[:120]
     safe_cat = re.sub(r"[\r\n\x00-\x1f\x7f]", "", str(category))[:40]
@@ -610,7 +669,7 @@ def send_password_reset_email(to_email: str, reset_token: str, base_url: str | N
         f"To reset your password, click the link below (valid for 30 minutes):\n\n"
         f"{reset_url}\n\n"
         f"If you did not request a password reset, please ignore this email.\n\n"
-        f"The Paperplane PDF Team"
+        f"The Paperplane PDF Team{_support_footer_text()}"
     )
 
     html_body = f"""<!DOCTYPE html>
@@ -639,7 +698,7 @@ def send_password_reset_email(to_email: str, reset_token: str, base_url: str | N
       If you did not request this password reset, no action is needed and your account remains secure.
     </p>
     <div style="border-top: 1px solid #28393d; padding-top: 18px; font-size: 12px; color: #708684; text-align: center; margin-top: 24px;">
-      Paperplane PDF &middot; Zero-Knowledge Document Privacy
+      Paperplane PDF &middot; Zero-Knowledge Document Privacy{_support_footer_html()}
     </div>
   </div>
 </body>
@@ -661,7 +720,7 @@ def send_password_changed_notification(to_email: str, client_ip: str = "Unknown"
         f"IP Address: {client_ip}\n\n"
         f"If you initiated this change, no further action is required.\n"
         f"If you did NOT change your password, please contact support and reset your password immediately.\n\n"
-        f"The Paperplane PDF Security Team\n{PAPERPLANE_PUBLIC_URL}"
+        f"The Paperplane PDF Security Team\n{PAPERPLANE_PUBLIC_URL}{_support_footer_text()}"
     )
 
     html_body = f"""<!DOCTYPE html>
@@ -685,7 +744,40 @@ def send_password_changed_notification(to_email: str, client_ip: str = "Unknown"
       If you performed this action, you can safely disregard this message. If you did not authorize this change, please recover your account immediately.
     </p>
     <div style="border-top: 1px solid #28393d; padding-top: 18px; font-size: 12px; color: #708684; text-align: center; margin-top: 24px;">
-      Paperplane PDF &middot; Ephemeral Document Infrastructure
+      Paperplane PDF &middot; Ephemeral Document Infrastructure{_support_footer_html()}
+    </div>
+  </div>
+</body>
+</html>"""
+    return _dispatch_email(to_email, subject, html_body, text_body, allow_simulated=False)
+
+
+def send_support_reply_email(
+    to_email: str,
+    ticket_ref: str,
+    original_subject: str,
+    reply_message: str,
+) -> bool:
+    """Send an administrator reply directly to a user's support ticket email address."""
+    safe_ref = re.sub(r"[\r\n\x00-\x1f\x7f]", "", str(ticket_ref))[:40]
+    safe_subj = re.sub(r"[\r\n\x00-\x1f\x7f]", "", str(original_subject))[:120]
+    subject = f"Re: [{safe_ref}] {safe_subj}"
+    text_body = (
+        f"Hello,\n\n"
+        f"Update on your Paperplane PDF support ticket ({safe_ref}):\n\n"
+        f"{reply_message}\n\n"
+        f"The Paperplane PDF Support Team\n{PAPERPLANE_PUBLIC_URL}{_support_footer_text()}"
+    )
+    html_body = f"""<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #0d1416; color: #f0f5f4; margin: 0; padding: 32px 16px;">
+  <div style="max-width: 560px; margin: 0 auto; background-color: #141e21; border: 1px solid #28393d; border-radius: 12px; padding: 28px;">
+    <h2 style="font-size: 18px; color: #ff4b26; margin: 0 0 12px;">Support Update &middot; {escape(safe_ref)}</h2>
+    <p style="font-size: 13px; color: #a3b8b6; margin: 0 0 14px;">Re: <strong style="color: #f0f5f4;">{escape(safe_subj)}</strong></p>
+    <div style="background: #1a2528; border: 1px solid #33484c; border-radius: 8px; padding: 16px; white-space: pre-wrap; line-height: 1.55; color: #f0f5f4; font-size: 14px;">{escape(reply_message)}</div>
+    <div style="border-top: 1px solid #28393d; padding-top: 16px; font-size: 12px; color: #708684; text-align: center; margin-top: 22px;">
+      Paperplane PDF Support{_support_footer_html()}
     </div>
   </div>
 </body>

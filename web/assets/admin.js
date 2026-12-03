@@ -41,6 +41,10 @@
   let supportData = [];
   let activeSupportFilter = "all";
   let aiConfigData = null;
+  let step2Submitting = false;
+  let activeReplyTicketId = "";
+  let launchResetChallenge = "";
+  let launchResetPreviewData = null;
 
   let currentTab = "users";
   let activeTierFilter = "all";
@@ -111,6 +115,13 @@
     if (btnRefresh) btnRefresh.addEventListener("click", fetchDashboardData);
     if (btnLogout) btnLogout.addEventListener("click", handleLogout);
     if (btnCleanProbes) btnCleanProbes.addEventListener("click", handleCleanProbes);
+    document.getElementById("btn-launch-reset")?.addEventListener("click", openLaunchResetModal);
+    document.getElementById("btn-reconcile-unknown")?.addEventListener("click", handleReconcileUnknownOrders);
+    document.getElementById("btn-cancel-support-reply")?.addEventListener("click", closeSupportReplyModal);
+    document.getElementById("btn-send-support-reply")?.addEventListener("click", handleSendSupportReply);
+    document.getElementById("btn-cancel-launch-reset")?.addEventListener("click", closeLaunchResetModal);
+    document.getElementById("btn-send-launch-reset-otp")?.addEventListener("click", handleSendLaunchResetOtp);
+    document.getElementById("btn-confirm-launch-reset")?.addEventListener("click", handleConfirmLaunchReset);
     if (btnSaveAi) btnSaveAi.addEventListener("click", handleSaveAiConfig);
     if (btnTestAi) btnTestAi.addEventListener("click", handleTestAiConnection);
 
@@ -194,6 +205,11 @@
       });
     });
     document.getElementById("support-tbody")?.addEventListener("click", (e) => {
+      const replyBtn = e.target.closest(".btn-support-reply");
+      if (replyBtn) {
+        openSupportReplyModal(replyBtn.getAttribute("data-ticket-id"));
+        return;
+      }
       const statusBtn = e.target.closest(".btn-support-status");
       if (statusBtn) {
         const ticketId = statusBtn.getAttribute("data-ticket-id");
@@ -421,8 +437,9 @@
     }
   }
 
-  // --- Step 2 Submit (OTP -> Secret Code Step 3) ---
+  // --- Step 2 Submit (OTP -> Secret Code Step 3, ID 565) ---
   async function handleStep2Submit() {
+    if (step2Submitting) return;
     const otpInput = document.getElementById("admin-otp-input");
     const errBox = document.getElementById("otp-error");
     const btn = document.getElementById("btn-submit-step2");
@@ -438,15 +455,22 @@
       return;
     }
 
-    btn.disabled = true;
-    btn.textContent = "Verifying OTP...";
+    step2Submitting = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Verifying, up to 30 s";
+    }
     hideError(errBox);
+
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 20000) : null;
 
     try {
       const resp = await fetch("/api/admin/auth/step2", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ otp, challenge: challengeToUse })
+        body: JSON.stringify({ otp, challenge: challengeToUse }),
+        signal: controller ? controller.signal : undefined
       });
 
       const data = await resp.json().catch(() => ({}));
@@ -469,10 +493,18 @@
         showError(errBox, data.detail || "Invalid or expired OTP code.");
       }
     } catch (err) {
-      showError(errBox, "Network error: unable to verify OTP.");
+      if (err && err.name === "AbortError") {
+        showError(errBox, "Verification timed out after 20 s without consuming an attempt. Retry now.");
+      } else {
+        showError(errBox, "Network error: unable to verify OTP. Try again cleanly.");
+      }
     } finally {
-      btn.disabled = false;
-      btn.textContent = "Verify Code & Continue →";
+      if (timeoutId) clearTimeout(timeoutId);
+      step2Submitting = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Verify Code & Continue →";
+      }
     }
   }
 
@@ -1073,6 +1105,10 @@
     setElText("rev-revenue-basis", (rev.revenue_basis || "") + " Sandbox: ₹"
       + (rev.sandbox_gross_inr ?? 0).toLocaleString("en-IN") + ". Unclassified: ₹"
       + (rev.unclassified_gross_inr ?? 0).toLocaleString("en-IN") + ".");
+    setElText(
+      "rev-unknown-summary",
+      `UNKNOWN/pending orders: ${Number(rev.unknown_orders_count ?? 0)} (${Number(rev.unknown_orders_over_24h_count ?? 0)} > 24h)`
+    );
 
     const tbody = document.getElementById("revenue-tbody");
     if (!tbody) return;
@@ -1439,19 +1475,216 @@
       const statusBadge = isResolved ? "badge-pro" : "badge-dev";
       const nextStatus = isResolved ? "open" : "resolved";
       const nextLabel = isResolved ? "Reopen" : "Resolve";
+      const replyPreview = t.last_reply
+        ? `<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:rgba(16,185,129,0.1);border:1px solid rgba(16,185,129,0.3);font-size:11.5px;"><strong>Replied:</strong> ${escapeHtml(String(t.last_reply).slice(0, 140))}</div>`
+        : "";
       return `<tr>
         <td><code>${escapeHtml(t.ticket_ref || t.id)}</code></td>
         <td><span class="badge ${statusBadge}">${escapeHtml((t.status || "open").toUpperCase())}</span></td>
         <td>${escapeHtml(t.category || "general")}</td>
-        <td style="max-width: 340px; line-height: 1.4;"><strong>${escapeHtml(t.subject)}</strong><br><span style="color:var(--text-muted);font-size:12px;">${escapeHtml(t.message)}</span></td>
+        <td style="max-width: 340px; line-height: 1.4;"><strong>${escapeHtml(t.subject)}</strong><br><span style="color:var(--text-muted);font-size:12px;">${escapeHtml(t.message)}</span>${replyPreview}</td>
         <td>${escapeHtml(t.email)}${t.order_id ? `<br><small style="color:var(--text-muted);">Order: ${escapeHtml(t.order_id)}</small>` : ""}</td>
         <td>${dateStr}</td>
         <td style="white-space: nowrap;">
+          <button type="button" class="btn btn-xs btn-support-reply" data-ticket-id="${escapeHtml(t.id)}">Reply</button>
           <button type="button" class="btn btn-xs btn-support-status" data-ticket-id="${escapeHtml(t.id)}" data-next-status="${nextStatus}">${nextLabel}</button>
           <button type="button" class="btn btn-danger btn-xs btn-delete-support" data-ticket-id="${escapeHtml(t.id)}" title="Delete ticket">🗑️</button>
         </td>
       </tr>`;
     }).join("");
+  }
+
+  function openSupportReplyModal(ticketId) {
+    const ticket = supportData.find(t => String(t.id) === String(ticketId));
+    const modal = document.getElementById("support-reply-modal");
+    const meta = document.getElementById("support-reply-meta");
+    const txt = document.getElementById("support-reply-text");
+    const err = document.getElementById("support-reply-error");
+    if (!ticket || !modal) return;
+    activeReplyTicketId = ticket.id;
+    if (meta) meta.textContent = `${ticket.ticket_ref || ticket.id} · To: ${ticket.email} · Subject: ${ticket.subject}`;
+    if (txt) txt.value = ticket.last_reply || "";
+    hideError(err);
+    modal.style.display = "flex";
+    if (txt) txt.focus();
+  }
+
+  function closeSupportReplyModal() {
+    const modal = document.getElementById("support-reply-modal");
+    if (modal) modal.style.display = "none";
+    activeReplyTicketId = "";
+  }
+
+  async function handleSendSupportReply() {
+    if (!activeReplyTicketId) return;
+    const txt = document.getElementById("support-reply-text");
+    const resolveBox = document.getElementById("support-reply-resolve");
+    const err = document.getElementById("support-reply-error");
+    const btn = document.getElementById("btn-send-support-reply");
+    const message = String(txt ? txt.value : "").trim();
+    if (message.length < 2) {
+      showError(err, "Enter a reply message to email the user.");
+      return;
+    }
+    if (btn) { btn.disabled = true; btn.textContent = "Sending..."; }
+    hideError(err);
+    try {
+      const resp = await fetch(`/api/admin/support/${encodeURIComponent(activeReplyTicketId)}/reply`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Admin-Session": sessionToken },
+        body: JSON.stringify({ reply_message: message, mark_resolved: Boolean(resolveBox?.checked) })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        showError(err, data.detail || "Failed to send support reply.");
+        return;
+      }
+      closeSupportReplyModal();
+      await refreshSupport();
+      alert(data.message || "Reply sent.");
+    } catch {
+      showError(err, "Network error sending reply email.");
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = "Send Reply Email"; }
+    }
+  }
+
+  async function handleReconcileUnknownOrders() {
+    const btn = document.getElementById("btn-reconcile-unknown");
+    if (!confirm("Query Cashfree now for every UNKNOWN or unresolved billing order and classify PAID, FAILED, or EXPIRED (live PROD PAID orders are untouched)?")) return;
+    if (btn) { btn.disabled = true; btn.textContent = "Reconciling..."; }
+    try {
+      const resp = await fetch("/api/admin/billing/reconcile-unknown", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Admin-Session": sessionToken },
+        body: JSON.stringify({ confirm: true, min_age_hours: 0 })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        alert(data.detail || "Reconciliation failed.");
+        return;
+      }
+      alert(`Reconciled ${data.reconciled_count || 0} order(s). Remaining UNKNOWN/pending: ${data.remaining_unknown_count ?? 0}. Errors: ${(data.errors || []).length}.`);
+      fetchDashboardData();
+    } catch {
+      alert("Network error while reconciling UNKNOWN orders.");
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = "🔄 Reconcile UNKNOWN Orders"; }
+    }
+  }
+
+  async function openLaunchResetModal() {
+    const modal = document.getElementById("launch-reset-modal");
+    const box = document.getElementById("launch-reset-preview-box");
+    const err = document.getElementById("launch-reset-error");
+    const confirmInput = document.getElementById("launch-reset-confirm-input");
+    const otpInput = document.getElementById("launch-reset-otp-input");
+    if (!modal) return;
+    launchResetChallenge = "";
+    launchResetPreviewData = null;
+    if (confirmInput) confirmInput.value = "";
+    if (otpInput) otpInput.value = "";
+    hideError(err);
+    if (box) box.textContent = "Loading launch reset preview...";
+    modal.style.display = "flex";
+    try {
+      const resp = await fetch("/api/admin/launch-reset/preview", {
+        headers: { "X-Admin-Session": sessionToken },
+        cache: "no-store"
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        if (box) box.textContent = data.detail || "Could not load launch reset preview.";
+        return;
+      }
+      launchResetPreviewData = data;
+      const s = data.summary || {};
+      const userPreview = (data.test_users || []).slice(0, 8).map(u => escapeHtml(u.email)).join(", ");
+      if (box) {
+        box.innerHTML =
+          `<strong>Ready for owner review:</strong><br>` +
+          `• Test users: <strong>${s.test_users_count || 0}</strong>${userPreview ? ` (${userPreview}${(data.test_users || []).length > 8 ? ", …" : ""})` : ""}<br>` +
+          `• Test feedback rows: <strong>${s.test_feedback_count || 0}</strong><br>` +
+          `• TEST / SIMULATION orders: <strong>${s.test_orders_count || 0}</strong><br>` +
+          `• UNKNOWN / pending orders: <strong>${s.unknown_orders_count || 0}</strong> (use Reconcile UNKNOWN Orders to classify)<br>` +
+          `• Live PROD PAID orders preserved untouched: <strong>${s.preserved_prod_paid_count || 0}</strong>`;
+      }
+    } catch {
+      if (box) box.textContent = "Network error loading launch reset preview.";
+    }
+  }
+
+  function closeLaunchResetModal() {
+    const modal = document.getElementById("launch-reset-modal");
+    if (modal) modal.style.display = "none";
+  }
+
+  async function handleSendLaunchResetOtp() {
+    const btn = document.getElementById("btn-send-launch-reset-otp");
+    const err = document.getElementById("launch-reset-error");
+    hideError(err);
+    if (btn) { btn.disabled = true; btn.textContent = "Sending..."; }
+    try {
+      const resp = await fetch("/api/admin/launch-reset/challenge", {
+        method: "POST",
+        headers: { "X-Admin-Session": sessionToken }
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        showError(err, data.detail || "Could not send launch reset OTP.");
+        return;
+      }
+      launchResetChallenge = data.challenge || "";
+      alert(`Admin verification OTP sent to ${data.sent_to || "owner email"}.`);
+    } catch {
+      showError(err, "Network error requesting launch reset OTP.");
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = "📬 Send Admin OTP"; }
+    }
+  }
+
+  async function handleConfirmLaunchReset() {
+    const err = document.getElementById("launch-reset-error");
+    const btn = document.getElementById("btn-confirm-launch-reset");
+    const confirmText = String(document.getElementById("launch-reset-confirm-input")?.value || "").trim();
+    const otp = String(document.getElementById("launch-reset-otp-input")?.value || "").replace(/[\s\-]+/g, "").trim();
+    hideError(err);
+    if (confirmText !== "LAUNCH") {
+      showError(err, "Type LAUNCH exactly to confirm.");
+      return;
+    }
+    if (!launchResetChallenge || otp.length !== 6) {
+      showError(err, "Send and enter the 6-digit admin email OTP first.");
+      return;
+    }
+    if (btn) { btn.disabled = true; btn.textContent = "Executing..."; }
+    try {
+      const p = launchResetPreviewData || {};
+      const resp = await fetch("/api/admin/launch-reset", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Admin-Session": sessionToken },
+        body: JSON.stringify({
+          confirm_text: confirmText,
+          challenge: launchResetChallenge,
+          otp,
+          user_ids: (p.test_users || []).map(u => u.id),
+          feedback_ids: (p.test_feedback || []).map(f => f.id),
+          test_order_ids: (p.test_orders || []).map(o => o.order_id)
+        })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        showError(err, data.detail || "Launch reset failed.");
+        return;
+      }
+      closeLaunchResetModal();
+      alert(`Launch reset complete! Removed ${data.deleted_users_count || 0} test user(s), ${data.deleted_feedback_count || 0} feedback row(s), and ${data.deleted_test_orders_count || 0} TEST order(s). Live PROD PAID preserved: ${data.preserved_prod_paid_count || 0}.`);
+      fetchDashboardData();
+    } catch {
+      showError(err, "Network error executing launch reset.");
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = "Confirm & Execute Reset"; }
+    }
   }
 
   async function handleSupportStatus(ticketId, nextStatus) {

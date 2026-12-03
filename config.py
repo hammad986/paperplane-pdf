@@ -69,11 +69,12 @@ SMTP_HOST = os.getenv("SMTP_HOST", "")
 SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
 SMTP_USER = os.getenv("SMTP_USER", "")
 SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
-SMTP_FROM = os.getenv("SMTP_FROM", "noreply@paperplanepdf.com")
-SMTP_FROM_EMAIL = os.getenv("SMTP_FROM_EMAIL", os.getenv("SMTP_USER", "noreply@paperplane-pdf.com"))
+SMTP_FROM = os.getenv("SMTP_FROM", "").strip()
+SMTP_FROM_EMAIL = os.getenv("SMTP_FROM_EMAIL", "").strip() or SMTP_FROM
 SMTP_FROM_NAME = os.getenv("SMTP_FROM_NAME", "Paperplane PDF Security")
 SMTP_ENABLED = os.getenv("SMTP_ENABLED", "false").lower() in ("true", "1", "yes")
 SMTP_USE_TLS = os.getenv("SMTP_USE_TLS", "true").lower() in ("true", "1", "yes")
+SUPPORT_EMAIL = os.getenv("SUPPORT_EMAIL", "").strip()
 
 # Production-safe CORS & Host whitelisting (wildcard '*' strictly excluded)
 raw_origins = os.getenv(
@@ -100,10 +101,26 @@ TRUSTED_HOSTS = [
 for h in ["127.0.0.1", "localhost", "testserver"]:
     if h not in TRUSTED_HOSTS:
         TRUSTED_HOSTS.append(h)
+# Optional healthcheck Host headers (e.g., internal LB or probe hostnames).
+for h in os.getenv("PAPERPLANE_HEALTHCHECK_HOSTS", "").split(","):
+    clean_hc = h.strip().lower().rstrip(".")
+    if clean_hc and clean_hc != "*" and clean_hc not in TRUSTED_HOSTS:
+        TRUSTED_HOSTS.append(clean_hc)
 # Railway sends deploy health checks with this host even when the public
 # service domain is different. Accept it only in an actual Railway runtime.
 if os.getenv("RAILWAY_SERVICE_ID") and "healthcheck.railway.app" not in TRUSTED_HOSTS:
     TRUSTED_HOSTS.append("healthcheck.railway.app")
+
+# Automatically trust the configured PAPERPLANE_PUBLIC_URL hostname/origin (ID 561).
+_parsed_public_url = urlsplit(PAPERPLANE_PUBLIC_URL) if PAPERPLANE_PUBLIC_URL else None
+if _parsed_public_url and _parsed_public_url.hostname:
+    _public_host = _parsed_public_url.hostname.lower().rstrip(".")
+    if _public_host and _public_host not in TRUSTED_HOSTS:
+        TRUSTED_HOSTS.append(_public_host)
+    if _parsed_public_url.scheme in {"http", "https"} and _parsed_public_url.netloc:
+        _public_origin = f"{_parsed_public_url.scheme}://{_parsed_public_url.netloc}"
+        if _public_origin not in ALLOWED_ORIGINS:
+            ALLOWED_ORIGINS.append(_public_origin)
 
 # Cryptographic Session & JWT Secrets with safe random fallback
 _configured_session_secret = (
@@ -167,13 +184,19 @@ CASHFREE_BASE_URL = (
     if CASHFREE_ENV == "TEST"
     else "https://api.cashfree.com/pg" if CASHFREE_ENV == "PROD" else ""
 )
-CASHFREE_DEFAULT_CUSTOMER_PHONE = os.getenv("CASHFREE_DEFAULT_CUSTOMER_PHONE", "9999999999")
+CASHFREE_DEFAULT_CUSTOMER_PHONE = os.getenv("CASHFREE_DEFAULT_CUSTOMER_PHONE", "").strip()
 
 # Freemium Tier Quotas & Multi-Tier Pricing Architecture.
 # All customer-facing checkout is INR-only. There is no alternate currency path.
 FREE_TIER_DAILY_LIMIT = int(os.getenv("PAPERPLANE_FREE_TIER_DAILY_LIMIT", "10"))
 # App workflow upload caps, shared with /api/auth/me for UI copy.
 FREE_TIER_MAX_FILE_SIZE_MB = int(os.getenv("PAPERPLANE_FREE_TIER_MAX_FILE_SIZE_MB", "50"))
+CLOUD_SYNC_MAX_MB = max(1, int(os.getenv("PAPERPLANE_CLOUD_SYNC_MAX_MB", "50")))
+CLOUD_SYNC_MAX_BYTES = CLOUD_SYNC_MAX_MB * 1024 * 1024
+CLOUD_SYNC_INLINE_DATA_URL_MAX_BYTES = min(
+    CLOUD_SYNC_MAX_BYTES,
+    max(1, int(os.getenv("PAPERPLANE_CLOUD_SYNC_INLINE_MB", "16"))) * 1024 * 1024,
+)
 PRO_TIER_PRICE_INR = int(os.getenv("PAPERPLANE_PRO_PRICE_INR", "250"))
 DEV_TIER_PRICE_INR = int(os.getenv("PAPERPLANE_DEV_PRICE_INR", "299"))
 EXAM_PASS_PRICE_INR = int(os.getenv("PAPERPLANE_EXAM_PASS_PRICE_INR", "19"))
@@ -181,7 +204,12 @@ STUDENT_PRO_PRICE_INR = int(os.getenv("PAPERPLANE_STUDENT_PRO_PRICE_INR", "49"))
 STUDENT_ANNUAL_PRICE_INR = int(os.getenv("PAPERPLANE_STUDENT_ANNUAL_PRICE_INR", "399"))
 CYBER_CAFE_PRICE_INR = int(os.getenv("PAPERPLANE_CYBER_CAFE_PRICE_INR", "299"))
 
-S3_BUCKET = os.getenv("PAPERPLANE_S3_BUCKET", "")
+S3_BUCKET = os.getenv("PAPERPLANE_S3_BUCKET", "").strip()
+S3_ENDPOINT_URL = os.getenv("S3_ENDPOINT_URL", os.getenv("PAPERPLANE_S3_ENDPOINT_URL", "")).strip()
+AWS_REGION = os.getenv("AWS_REGION", os.getenv("AWS_DEFAULT_REGION", "us-east-1")).strip() or "us-east-1"
+BACKUP_S3_BUCKET = os.getenv("PAPERPLANE_BACKUP_S3_BUCKET", S3_BUCKET).strip()
+BACKUP_S3_PREFIX = os.getenv("PAPERPLANE_BACKUP_S3_PREFIX", "paperplane-backups/").strip() or "paperplane-backups/"
+BACKUP_OFFSITE_DIR = os.getenv("PAPERPLANE_BACKUP_OFFSITE_DIR", "").strip()
 
 # Bluesminds AI Provider Configuration
 BLUESMINDS_API_KEY = os.getenv("BLUESMINDS_API_KEY", "").strip()

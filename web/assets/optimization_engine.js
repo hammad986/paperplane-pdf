@@ -22,10 +22,12 @@
     const err = await response.json().catch(() => ({}));
     const detail = err?.detail;
     const message = (typeof detail === 'string' ? detail : detail?.message) || err?.message || `${action} failed (${response.status})`;
+    const errorObj = new Error(String(message));
     if (response.status === 402 && typeof window.openUpgradeModal === 'function') {
       window.openUpgradeModal(message);
+      errorObj.quotaModalOpened = true;
     }
-    return new Error(String(message));
+    return errorObj;
   }
 
   async function preflightStudioQuotaIfNeeded(url) {
@@ -46,11 +48,13 @@
         if (Number.isFinite(usage) && limit >= 0 && usage >= limit) {
           const msg = 'Daily operation limit reached on Free Tier.';
           window.openUpgradeModal?.(msg);
-          throw new Error(msg);
+          const quotaErr = new Error(msg);
+          quotaErr.quotaModalOpened = true;
+          throw quotaErr;
         }
       }
     } catch (err) {
-      if (err?.message && /daily operation limit/i.test(err.message)) throw err;
+      if (err?.quotaModalOpened || (err?.message && /daily operation limit/i.test(err.message))) throw err;
     }
   }
 
@@ -108,6 +112,10 @@
     } finally {
       if (timer !== null) clearTimeout(timer);
       if (signal && onExternalAbort) signal.removeEventListener('abort', onExternalAbort);
+    }
+    const opsHeader = resp.headers?.get?.('X-Paperplane-Operations-Today');
+    if (opsHeader !== null && opsHeader !== undefined && opsHeader !== '') {
+      window.applyPaperplaneOperationsTodayHeader?.(opsHeader);
     }
     if (!resp.ok) {
       throw await studioRequestError(resp, action);
@@ -361,7 +369,9 @@
               errorBox.hidden = false;
             }
             applyBtn.textContent = 'Retry Compression →';
-            window.showToast(`Compression error: ${cleanErrMsg}`, 'error');
+            if (!err?.quotaModalOpened) {
+              window.showToast(`Compression error: ${cleanErrMsg}`, 'error');
+            }
           } finally {
             applyBtn.disabled = false;
             if (applyBtn.textContent === 'Compressing…') applyBtn.textContent = applyLabel;
@@ -385,9 +395,29 @@
       const orgSelected = orgState?.getSelectedSorted
         ? orgState.getSelectedSorted()
         : (orgState?.getSelectedArray ? orgState.getSelectedArray() : []);
-      this.selectedOcrPages = Array.isArray(selectedPages) && selectedPages.length
+      let resolvedSelected = Array.isArray(selectedPages) && selectedPages.length
         ? [...selectedPages]
         : (Array.isArray(orgSelected) ? [...orgSelected] : []);
+      if (!resolvedSelected.length) {
+        const domSelected = new Set();
+        document.querySelectorAll(
+          '#studio-thumbnails-container .organizer-thumb-card.selected, #organizer-grid .organizer-thumb-card.selected, #studio-thumbnails-container .studio-thumb-card.selected'
+        ).forEach(el => {
+          const p = Number(el.dataset?.page || el.getAttribute?.('data-page'));
+          if (Number.isInteger(p) && p > 0) domSelected.add(p);
+        });
+        document.querySelectorAll(
+          '#studio-thumbnails-container .thumb-checkbox:checked, #organizer-grid .thumb-checkbox:checked'
+        ).forEach(cb => {
+          const card = cb.closest?.('[data-page]');
+          const p = Number(cb.dataset?.page || card?.dataset?.page);
+          if (Number.isInteger(p) && p > 0) domSelected.add(p);
+        });
+        resolvedSelected = [...domSelected].sort((a, b) => a - b);
+      } else {
+        resolvedSelected = [...new Set(resolvedSelected.map(n => Number(n)).filter(n => Number.isInteger(n) && n > 0))].sort((a, b) => a - b);
+      }
+      this.selectedOcrPages = resolvedSelected;
 
       const modal = document.getElementById('ocr-modal');
       if (!modal) return;
@@ -403,7 +433,7 @@
         }
       }
       this._applyOcrScopeSelection?.(
-        Array.isArray(selectedPages) && selectedPages.length > 0 ? 'selected' : 'scanned_only'
+        this.selectedOcrPages.length > 0 ? 'selected' : 'scanned_only'
       );
 
       const progressBox = document.getElementById('ocr-progress-box');
@@ -547,7 +577,9 @@
             if (progressPct) progressPct.textContent = 'Failed';
             if (progressBar) progressBar.style.width = '0%';
             applyBtn.textContent = 'Retry OCR →';
-            window.showToast(`OCR error: ${cleanErrMsg}`, 'error');
+            if (!err?.quotaModalOpened) {
+              window.showToast(`OCR error: ${cleanErrMsg}`, 'error');
+            }
           } finally {
             if (ocrProgressTimer) {
               window.clearInterval(ocrProgressTimer);
@@ -665,7 +697,10 @@
               window.showToast(`Document repaired! ${recovered} page(s) salvaged and restored.`, 'success');
             }
           } catch (err) {
-            window.showToast(`Repair error: ${err.message}`, 'error');
+            const cleanErrMsg = String(err?.message || 'Unknown error').replace(/\.+\s*$/, '');
+            if (!err?.quotaModalOpened) {
+              window.showToast(`Repair error: ${cleanErrMsg}`, 'error');
+            }
           } finally {
             applyBtn.disabled = false;
           }

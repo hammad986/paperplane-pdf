@@ -126,7 +126,8 @@ def test_plan_limits_and_photo_resizer_names_are_explicit_and_consistent():
     backend = (root / "server.py").read_text(encoding="utf-8")
 
     assert "Guests: files up to %%GUEST_MB%% MB." in html
-    assert "Signed-in Free accounts and recurring paid plans have no plan-specific per-file cap" in html
+    assert "Signed-in Free accounts and one-time paid plans have no plan-specific per-file cap within the %%FREE_MB%% MB service maximum" in html
+    assert "recurring" not in html.lower()
     assert "Paid web tools: no daily operation cap" in html
     assert "Developer API quotas are separate." not in javascript
     assert "Compare accepts 2 files; other tools accept 1 file per run." in html

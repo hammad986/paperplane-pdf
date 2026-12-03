@@ -1,6 +1,6 @@
 # Paperplane PDF Developer REST API (v1) Guide
 **Target Release: October 31, 2026**
-**API Version: 2.0.0 (REST API v1)**
+**API Version: 1.0.0 (REST API v1)**
 **Base URL:** `http://127.0.0.1:8501/api/v1` (Local) / `https://api.paperplanepdf.com/api/v1` (Production)
 
 ---

@@ -521,6 +521,9 @@ window.persistPaperplaneStudioEdits = ({ immediate = false, suppressWarning = fa
 window.clearPaperplaneStudioUnsavedState = async () => {
   clearTimeout(studioEditPersistTimer);
   studioEditPersistTimer = null;
+  if (studioEditFlushInFlight) {
+    try { await studioEditFlushInFlight; } catch { /* ignore in-flight storage errors */ }
+  }
   try { sessionStorage.removeItem(studioEditsSessionKey()); } catch { /* ignore */ }
   try { sessionStorage.removeItem(studioUnsavedSessionKey()); } catch { /* ignore */ }
   const srcFile = state.studio.srcFile;
@@ -1012,7 +1015,12 @@ function restoreToolFormValues(values = {}) {
     const control = document.getElementById(id);
     if (!control) return;
     if (typeof saved.checked === 'boolean') control.checked = saved.checked;
-    else if (saved.value !== undefined) control.value = saved.value;
+    else if (saved.value !== undefined) {
+      if (id === 'fields' && !String(saved.value || '').trim() && String(control.value || '').trim()) {
+        return;
+      }
+      control.value = saved.value;
+    }
     if (id === 'split_mode' || id === 'preset') {
       control.dispatchEvent(new Event('change', { bubbles: false }));
     }
@@ -1448,10 +1456,13 @@ function broadcastQuotaOperationsToday(usageToday, { emitStorage = true } = {}) 
   if (!Number.isFinite(parsedOps) || parsedOps < 0) return;
   if (isPaidTierData(state.user) || isPaidTierData(state.billing)) return;
   state.dailyUsage = parsedOps;
-  if (state.billing && typeof state.billing === 'object') {
-    state.billing.usage_today = parsedOps;
-    if (typeof updateBillingUI === 'function') updateBillingUI(state.billing);
-  }
+  state.billing = {
+    ...(state.billing && typeof state.billing === 'object'
+      ? state.billing
+      : { authenticated: Boolean(state.user?.authenticated), tier: state.user?.tier || 'free' }),
+    usage_today: parsedOps,
+  };
+  if (typeof updateBillingUI === 'function') updateBillingUI(state.billing);
   window.dispatchEvent(new CustomEvent('paperplane:operations-today', { detail: { usageToday: parsedOps } }));
   if (emitStorage) {
     const payload = {
@@ -2959,7 +2970,7 @@ function selectOperation(op, switchToDesk = true, preserveOpenCloudModal = false
       hint.textContent = 'Public HTTP or HTTPS website URL · No file upload required';
     } else {
       const fileType = ({ image: 'Images', office: 'Office documents', pdf_or_image: 'PDFs and images' })[item.accept] || 'PDF files';
-      hint.textContent = `Guests up to ${state.planLimits.guest_max_file_size_mb} MB/file · signed-in Free and recurring paid plans have no plan-specific per-file cap (service max ${state.planLimits.platform_max_file_size_mb} MB) · Exam Pass up to ${state.planLimits.exam_pass_max_file_size_mb} MB/file · ${getOperationBatchGuidance(op)}`;
+      hint.textContent = `Guests up to ${state.planLimits.guest_max_file_size_mb} MB/file · signed-in Free and one-time paid plans have no plan-specific per-file cap (service max ${state.planLimits.platform_max_file_size_mb} MB) · Exam Pass up to ${state.planLimits.exam_pass_max_file_size_mb} MB/file · ${getOperationBatchGuidance(op)}`;
     }
   }
 
@@ -3128,13 +3139,13 @@ function updateBillingUI(data) {
 
   const batchLimits = `Your plan: up to ${maxBatchFiles} files for Merge, JPG/PNG to PDF, and Scan to PDF. Free, Student & Educator, and Exam Pass are capped at 10; All-In-One Pro & Developer plans allow 100. Compare takes two PDFs. Photo Merge takes 2–${Math.min(MAX_PHOTO_BATCH, Number(maxBatchFiles) || 10)} images.`;
   const quotaDescription = $('#settings-quota-description');
-  if (quotaDescription) quotaDescription.textContent = `Guests upload up to ${state.planLimits.guest_max_file_size_mb} MB per file; signed-in Free accounts have no plan-specific file cap within the ${freeFileMb} MB service maximum. Exam Pass uploads are limited to ${state.planLimits.exam_pass_max_file_size_mb} MB. Recurring paid plans have no plan-specific file cap within the ${proFileMb} MB service maximum. Free and guest accounts: up to ${state.planLimits.free_operations_per_day} accepted server operations per day. AI Chat questions are limited to ${state.planLimits.ai_chat_question_max_chars} characters; AI PDF workflows accept documents up to ${state.planLimits.ai_document_page_limit} pages. One multi-file batch counts once. Browser-local processing and requests rejected before acceptance do not count. A queued PDF/photo job still counts if processing later fails; failed AI or Studio requests refund their reservation when the failure is reported. Paid web tools: no daily operation cap. ${batchLimits}`;
+  if (quotaDescription) quotaDescription.textContent = `Guests upload up to ${state.planLimits.guest_max_file_size_mb} MB per file; signed-in Free accounts have no plan-specific file cap within the ${freeFileMb} MB service maximum. Exam Pass uploads are limited to ${state.planLimits.exam_pass_max_file_size_mb} MB. One-time paid plans have no plan-specific file cap within the ${proFileMb} MB service maximum. Free and guest accounts: up to ${state.planLimits.free_operations_per_day} accepted server operations per day. AI Chat questions are limited to ${state.planLimits.ai_chat_question_max_chars} characters; AI PDF workflows accept documents up to ${state.planLimits.ai_document_page_limit} pages. One multi-file batch counts once. Browser-local processing and requests rejected before acceptance do not count. A queued PDF/photo job still counts if processing later fails; failed AI or Studio requests refund their reservation when the failure is reported. Paid web tools: no daily operation cap. ${batchLimits}`;
   const fileHint = $('#file-hint');
   if (fileHint) {
     const fileType = ({ image: 'Images', office: 'Office documents', pdf_or_image: 'PDFs and images' })[state.operations[state.operation]?.accept] || 'PDF files';
     fileHint.textContent = state.operations[state.operation]?.accept === 'url'
       ? 'Public HTTP or HTTPS website URL · No file upload required'
-      : `Guests up to ${state.planLimits.guest_max_file_size_mb} MB/file · signed-in Free and recurring paid plans have no plan-specific file cap (service max ${state.planLimits.platform_max_file_size_mb} MB) · Exam Pass up to ${state.planLimits.exam_pass_max_file_size_mb} MB/file · ${getOperationBatchGuidance(state.operation)}`;
+      : `Guests up to ${state.planLimits.guest_max_file_size_mb} MB/file · signed-in Free and one-time paid plans have no plan-specific file cap (service max ${state.planLimits.platform_max_file_size_mb} MB) · Exam Pass up to ${state.planLimits.exam_pass_max_file_size_mb} MB/file · ${getOperationBatchGuidance(state.operation)}`;
   }
 
   const quotaText = $('#quota-text');
@@ -3361,9 +3372,10 @@ async function loadOrderHistory() {
       const amtText = ord.amount != null ? ` · ₹${Number(ord.amount).toLocaleString('en-IN')}` : '';
       title.textContent = `${ord.tier_label || 'Paperplane Plan'}${amtText}`;
       const badge = document.createElement('span');
-      const isPaidOrder = String(ord.status || '').toLowerCase() === 'paid';
-      badge.className = `support-status-pill ${isPaidOrder ? 'is-paid' : 'is-open'}`;
-      badge.textContent = String(ord.status || 'pending').toUpperCase();
+      const ordStatus = String(ord.status || 'pending').toLowerCase();
+      const badgeTone = ordStatus === 'paid' ? 'is-paid' : ordStatus === 'refunded' ? 'is-refunded' : 'is-open';
+      badge.className = `support-status-pill ${badgeTone}`;
+      badge.textContent = ordStatus.toUpperCase();
       top.append(title, badge);
       const meta = document.createElement('div');
       meta.className = 'order-history-meta';
@@ -3436,6 +3448,13 @@ async function checkAuthStatus({ explicitAuthTransition = false, fromOtherTab = 
   let data = null;
   let hadError = false;
   let explicitUnauthenticated = false;
+  let authSettled = false;
+  const coldBootQuotaWatchdog = window.setTimeout(() => {
+    if (authSettled || requestVersion !== authRequestVersion || state.user?.authenticated) return;
+    if ($('#quota-text')?.textContent.trim() === 'Checking usage…') {
+      renderAuthShell({ authenticated: false, usage_today: state.dailyUsage || 0 });
+    }
+  }, 3000);
   try {
     let meResult;
     let billingResult;
@@ -3505,6 +3524,8 @@ async function checkAuthStatus({ explicitAuthTransition = false, fromOtherTab = 
       renderAuthShell(data);
     }
   } finally {
+    authSettled = true;
+    window.clearTimeout(coldBootQuotaWatchdog);
     if (requestVersion === authRequestVersion) {
       if (hadError && !data && !state.user?.authenticated) setQuotaUnavailable();
       document.body.classList.remove('auth-pending', 'auth-restoring');
@@ -6425,36 +6446,56 @@ async function prefillFormFieldsPanel(targetFile) {
       for (const field of form.getFields()) {
         const name = field.getName?.() || '';
         const ctor = field.constructor?.name || '';
-        let ftName = '';
-        try {
-          const ftObj = field.acroField?.dict?.get?.(PDFLib.PDFName.of('FT'))
-            || field.acroField?.dict?.lookup?.(PDFLib.PDFName.of('FT'));
-          ftName = String(ftObj?.asString?.() || ftObj?.toString?.() || '').toUpperCase();
-        } catch { ftName = ''; }
+        const lookupInheritable = (keyName) => {
+          try {
+            let dict = field.acroField?.dict;
+            const visited = new Set();
+            while (dict && !visited.has(dict)) {
+              visited.add(dict);
+              const val = dict.get?.(PDFLib.PDFName.of(keyName)) || dict.lookup?.(PDFLib.PDFName.of(keyName));
+              if (val !== undefined && val !== null) return val;
+              const parentRef = dict.get?.(PDFLib.PDFName.of('Parent'));
+              dict = parentRef ? (pdfDoc.context?.lookup?.(parentRef) || dict.lookup?.(PDFLib.PDFName.of('Parent'))) : null;
+            }
+          } catch { /* ignore dictionary lookup error */ }
+          return null;
+        };
+        const ftObj = lookupInheritable('FT');
+        const ftName = String(ftObj?.asString?.() || ftObj?.toString?.() || '').toUpperCase();
+        const ffObj = lookupInheritable('Ff');
+        const ffVal = Number(ffObj?.asNumber?.() ?? ffObj?.numberValue ?? 0) || 0;
+        const isPushButton = (ftName === '/BTN' || /Button/i.test(ctor)) && Boolean(ffVal & 65536);
+        if (isPushButton) continue;
+        const hasRadioFlag = ftName === '/BTN' && Boolean(ffVal & 32768);
+        const hasComboFlag = ftName === '/CH' && Boolean(ffVal & 131072);
         const isCheck = Boolean(
           (PDFLib.PDFCheckBox && field instanceof PDFLib.PDFCheckBox)
           || typeof field.isChecked === 'function'
           || /CheckBox/i.test(ctor)
+          || (ftName === '/BTN' && !hasRadioFlag && typeof field.getOptions !== 'function')
         );
         const isRadio = !isCheck && Boolean(
           (PDFLib.PDFRadioGroup && field instanceof PDFLib.PDFRadioGroup)
           || /RadioGroup/i.test(ctor)
+          || hasRadioFlag
           || (ftName === '/BTN' && typeof field.getOptions === 'function' && typeof field.getSelected === 'function')
         );
         const isDropdown = !isCheck && !isRadio && Boolean(
           (PDFLib.PDFDropdown && field instanceof PDFLib.PDFDropdown)
           || /Dropdown/i.test(ctor)
+          || (ftName === '/CH' && hasComboFlag)
           || (ftName === '/CH' && !/OptionList/i.test(ctor))
         );
         const isOptionList = !isCheck && !isRadio && !isDropdown && Boolean(
           (PDFLib.PDFOptionList && field instanceof PDFLib.PDFOptionList)
           || /OptionList/i.test(ctor)
+          || (ftName === '/CH' && !hasComboFlag)
         );
         let typeLabel = 'TEXT';
         let sample = '';
         if (isCheck) {
           typeLabel = 'CHECKBOX';
-          try { sample = Boolean(field.isChecked?.()); } catch { sample = false; }
+          try { sample = typeof field.isChecked === 'function' ? Boolean(field.isChecked()) : false; } catch { sample = false; }
         } else if (isDropdown) {
           typeLabel = 'DROPDOWN';
           try {
@@ -6467,7 +6508,7 @@ async function prefillFormFieldsPanel(targetFile) {
           try {
             const sel = field.getSelected?.();
             const opts = field.getOptions?.();
-            sample = sel || (Array.isArray(opts) && opts[0]) || '';
+            sample = (Array.isArray(sel) ? sel[0] : sel) || (Array.isArray(opts) && opts[0]) || '';
           } catch { sample = ''; }
         } else if (isOptionList) {
           typeLabel = 'LIST';
@@ -6556,8 +6597,13 @@ async function prefillFormFieldsPanel(targetFile) {
     }
     if (textarea) {
       textarea.placeholder = templateJson;
-      if (!textarea.value.trim() && textarea.dataset.userEdited !== 'true') {
+      if (textarea.dataset.userEdited !== 'true' && (!textarea.value.trim() || textarea.dataset.prefillAuto === 'true')) {
         textarea.value = templateJson;
+        textarea.dataset.prefillAuto = 'true';
+        textarea.setAttribute('aria-invalid', 'false');
+        textarea.style.height = 'auto';
+        textarea.style.height = `${Math.min(320, Math.max(96, textarea.scrollHeight + 4))}px`;
+        updateButton?.();
       }
     }
   } catch {
@@ -7032,8 +7078,16 @@ $('#cloud-form').onsubmit = async e => {
     const formData = new FormData();
     formData.append('file_url', fileUrl);
     const res = await safeFetch('/api/cloud/sync', { method: 'POST', body: formData });
-    if (res.data_url) {
-      const file = dataUrlToFile(res.data_url, res.filename);
+    let file = null;
+    if (res.download_url) {
+      const artifactResp = await paperplaneNativeFetch(res.download_url, { credentials: 'include' });
+      if (!artifactResp.ok) throw new Error('Imported PDF download expired. Retry fetching from the URL.');
+      const artifactBlob = await artifactResp.blob();
+      file = new File([artifactBlob], res.filename || 'cloud_imported.pdf', { type: 'application/pdf' });
+    } else if (res.data_url) {
+      file = dataUrlToFile(res.data_url, res.filename);
+    }
+    if (file) {
       const signature = await file.slice(0, 5).text();
       if (file.type !== 'application/pdf' || signature !== '%PDF-') {
         throw new Error('This tool currently imports PDF files only. Choose a direct PDF link; images and Office files must use their matching converter.');
@@ -7083,7 +7137,7 @@ function revealDeskProgressCard() {
   $('#progress-card').hidden = false;
   if (wasHidden) {
     requestAnimationFrame(() => {
-      card.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+      card.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
     });
   }
   return card;
@@ -7308,10 +7362,15 @@ $('#job-form').onsubmit = async e => {
               ownerOnlyRestricted = false;
             }
           }
-          if (ownerOnlyRestricted && sameLocalRequest()) {
+          const autoRouteCompare = localOperation === 'compare'
+            && /choose server processing|too large for the browser|timed out after/i.test(message);
+          if ((ownerOnlyRestricted || autoRouteCompare) && sameLocalRequest()) {
             state.serverFallbackForCurrentRun = true;
             retryWithServer = true;
             syncClientSideControls();
+            if (autoRouteCompare) {
+              showToast('Large comparison detected — routing automatically to Server Processing…', 'info', 4500);
+            }
           } else {
             const confirmed = await window.confirmAction(`${message} To retry, upload the selected files for temporary server processing? This uses your daily server allowance.`, { confirmLabel: 'Upload and retry' });
             if (confirmed && sameLocalRequest()) {
@@ -8430,13 +8489,26 @@ function fitPhoto(image, width, height) {
   return canvas;
 }
 
-async function encodePhoto(canvas, targetBytes, maxQuality = 0.95) {
+function photoOutputFormat(file) {
+  const name = String(file?.name || '');
+  const dotIdx = name.lastIndexOf('.');
+  const rawExt = dotIdx > 0 ? name.slice(dotIdx).toLowerCase() : '.jpg';
+  const stem = (dotIdx > 0 ? name.slice(0, dotIdx) : name)
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .replace(/^[._-]+|[._-]+$/g, '') || 'photo';
+  if (rawExt === '.png') return { stem, ext: '.png', mimeType: 'image/png' };
+  if (rawExt === '.webp') return { stem, ext: '.webp', mimeType: 'image/webp' };
+  if (rawExt === '.jpeg') return { stem, ext: '.jpeg', mimeType: 'image/jpeg' };
+  return { stem, ext: '.jpg', mimeType: 'image/jpeg' };
+}
+
+async function encodePhoto(canvas, targetBytes, maxQuality = 0.95, mimeType = 'image/jpeg') {
   const encode = quality => new Promise((resolve, reject) => canvas.toBlob(
     blob => blob ? resolve(blob) : reject(new Error('The browser could not encode this image.')),
-    'image/jpeg', quality
+    mimeType, mimeType === 'image/png' ? undefined : quality
   ));
   const highest = await encode(maxQuality);
-  if (!targetBytes || highest.size <= targetBytes) return highest;
+  if (!targetBytes || highest.size <= targetBytes || mimeType === 'image/png') return highest;
   let low = 0.08;
   let high = maxQuality;
   let best = await encode(low);
@@ -8966,6 +9038,7 @@ async function processClientSide(isCurrent = () => true) {
 
   if (state.operation === 'photo_compress') {
     const file = selectedFiles[0];
+    const fmt = photoOutputFormat(file);
     const target = Number($('#target_kb')?.value || 0) * 1024;
     const maxQuality = Number($('#quality')?.value || 75) / 100;
     const image = await loadImageFromFile(file);
@@ -8976,7 +9049,7 @@ async function processClientSide(isCurrent = () => true) {
     for (let step = 0; step < 8; step++) {
       canvas = drawPhoto(image, Math.max(1, Math.floor(image.width * scale)),
         Math.max(1, Math.floor(image.height * scale)));
-      blob = await encodePhoto(canvas, target, maxQuality);
+      blob = await encodePhoto(canvas, target, maxQuality, fmt.mimeType);
       if (!target || blob.size <= target || Math.min(canvas.width, canvas.height) <= 96 || step === 7) break;
       canvas.width = canvas.height = 1;
       scale *= 0.8;
@@ -8984,13 +9057,14 @@ async function processClientSide(isCurrent = () => true) {
     const warning = target && blob.size > target
       ? 'Could only reach ' + (blob.size / 1024).toFixed(1) + ' KB at minimum quality.'
       : '';
-    showLocalPhotoResult(blob, file.name.replace(/\.[^.]+$/, '') + '_compressed.jpg', canvas, warning);
+    showLocalPhotoResult(blob, `${fmt.stem}_compress${fmt.ext}`, canvas, warning);
     return;
   }
 
   if (state.operation === 'photo_resize') {
     if (!selectedFiles.length) throw new Error('Please select an image to resize.');
     const file = selectedFiles[0];
+    const fmt = photoOutputFormat(file);
     const preset = $('#preset')?.value || 'custom';
     let targetW = Number($('#width')?.value || 0);
     let targetH = Number($('#height')?.value || 0);
@@ -9023,8 +9097,8 @@ async function processClientSide(isCurrent = () => true) {
       throw new Error('Enter a width, height, or scale percentage.');
     }
     const canvas = targetW && targetH ? fitPhoto(img, finalW, finalH) : drawPhoto(img, finalW, finalH);
-    showLocalPhotoResult(await encodePhoto(canvas, 0, 0.92),
-      file.name.replace(/\.[^.]+$/, '') + '_resized.jpg', canvas);
+    showLocalPhotoResult(await encodePhoto(canvas, 0, 0.92, fmt.mimeType),
+      `${fmt.stem}_resize${fmt.ext}`, canvas);
     return;
   }
 
@@ -10044,6 +10118,9 @@ chatStopBtn?.addEventListener('click', () => activeAIChatController?.abort());
 
 function safeAiErrorMessage(error) {
   const raw = String(error?.message || 'AI request failed. Please try again.').trim();
+  if (/\b(?:HTTP\s*(?:429|500|502|503)|rate[- ]?limit|too many requests|busy|service returned http)\b/i.test(raw)) {
+    return 'The AI is busy, try again in a minute.';
+  }
   if (/api[_ -]?key|authorization|bearer\s|https?:\/\/|bluesminds|gemini|openai|anthropic|nvidia|gpt[-_]/i.test(raw)) {
     return 'Paperplane AI could not complete this request. Please try again or contact support.';
   }
@@ -11373,6 +11450,46 @@ async function handleGoogleCodeCallback(response) {
 }
 
 // Self-Service Account Deletion Handler
+const deleteAccountSendOtpBtn = $('#settings-delete-send-otp-btn');
+if (deleteAccountSendOtpBtn) {
+  deleteAccountSendOtpBtn.onclick = async () => {
+    if (!state.user?.authenticated) {
+      showToast('Sign in to request an account deletion code.', 'warning');
+      return;
+    }
+    const msgEl = $('#settings-delete-account-msg');
+    if (msgEl) { msgEl.hidden = true; msgEl.textContent = ''; }
+    deleteAccountSendOtpBtn.disabled = true;
+    const origText = deleteAccountSendOtpBtn.textContent;
+    deleteAccountSendOtpBtn.textContent = 'Sending OTP…';
+    try {
+      const resp = await paperplaneNativeFetch('/api/auth/request-delete-otp', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { ...withExpectedUserHeaders('/api/auth/request-delete-otp') },
+      });
+      const payload = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(payload.detail || 'Could not send deletion code.');
+      if (msgEl) {
+        msgEl.className = 'result-card success';
+        msgEl.textContent = payload.message || 'Verification code sent to your email.';
+        msgEl.hidden = false;
+      }
+      showToast(payload.message || 'Deletion verification code sent.', 'success');
+    } catch (err) {
+      if (msgEl) {
+        msgEl.className = 'result-card error';
+        msgEl.textContent = err.message || 'Could not send deletion code.';
+        msgEl.hidden = false;
+      }
+      showToast(err.message || 'Could not send deletion code.', 'error');
+    } finally {
+      deleteAccountSendOtpBtn.disabled = false;
+      deleteAccountSendOtpBtn.textContent = origText;
+    }
+  };
+}
+
 const deleteAccountBtn = $('#settings-delete-account-btn');
 if (deleteAccountBtn) {
   deleteAccountBtn.onclick = async () => {
@@ -11381,9 +11498,13 @@ if (deleteAccountBtn) {
       return;
     }
     const confirmInput = $('#settings-delete-confirm-email');
+    const passwordInput = $('#settings-delete-confirm-password');
+    const otpInput = $('#settings-delete-confirm-otp');
     const msgEl = $('#settings-delete-account-msg');
     if (msgEl) { msgEl.hidden = true; msgEl.textContent = ''; }
     const typedEmail = String(confirmInput?.value || '').trim().toLowerCase();
+    const typedPassword = String(passwordInput?.value || '');
+    const typedOtp = String(otpInput?.value || '').replace(/\D+/g, '').slice(0, 6);
     const expectedEmail = String(state.user.email || '').trim().toLowerCase();
     if (!typedEmail || typedEmail !== expectedEmail) {
       if (msgEl) {
@@ -11392,6 +11513,15 @@ if (deleteAccountBtn) {
         msgEl.hidden = false;
       }
       confirmInput?.focus();
+      return;
+    }
+    if (!typedPassword && typedOtp.length !== 6) {
+      if (msgEl) {
+        msgEl.className = 'result-card error';
+        msgEl.textContent = 'Enter your current password or a 6-digit email deletion code to confirm removal.';
+        msgEl.hidden = false;
+      }
+      (passwordInput || otpInput)?.focus();
       return;
     }
     const confirmed = window.confirmAction
@@ -11407,7 +11537,7 @@ if (deleteAccountBtn) {
         method: 'DELETE',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json', ...withExpectedUserHeaders('/api/auth/account') },
-        body: JSON.stringify({ confirm_email: typedEmail }),
+        body: JSON.stringify({ confirm_email: typedEmail, password: typedPassword, otp: typedOtp }),
       });
       const payload = await resp.json().catch(() => ({}));
       if (!resp.ok) throw new Error(payload.detail || 'Could not delete account.');
@@ -11417,6 +11547,8 @@ if (deleteAccountBtn) {
       state.billing = null;
       state.dailyUsage = 0;
       if (confirmInput) confirmInput.value = '';
+      if (passwordInput) passwordInput.value = '';
+      if (otpInput) otpInput.value = '';
       try { localStorage.removeItem('paperplane_token'); } catch { /* ignore */ }
       await setAuthenticatedWorkspaceUser(null);
       renderAuthShell(null);
@@ -11570,12 +11702,13 @@ if (authOtpForm) {
 
       if (res.status === 'success' || res.user_id) {
         if (otpTimerInterval) clearInterval(otpTimerInterval);
+        const wasSignup = pendingAuth.purpose === 'signup';
         pendingAuth = null;
         if ($('#auth-otp-code')) $('#auth-otp-code').value = '';
         $('#auth-modal').hidden = true;
         await checkAuthStatus({ explicitAuthTransition: true });
         broadcastAuthChange();
-        showToast(pendingAuth.purpose === 'signup' ? 'Account verified and activated!' : 'Signed in successfully!', 'success');
+        showToast(wasSignup ? 'Account verified and activated!' : 'Signed in successfully!', 'success');
       }
     } catch (err) {
       const message = err.message || 'Invalid or expired verification code.';

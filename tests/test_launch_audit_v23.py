@@ -53,7 +53,7 @@ def test_mobile_result_download_has_touch_target_and_fresh_stylesheet_cache_key(
     assert "#result.result-card {" in styles
     assert "flex-direction: column;" in styles
     assert "#result .result-actions > * {" in styles
-    assert "/assets/styles.css?v=109" in html
+    assert "/assets/styles.css?v=110" in html
     assert ".ai-chat-header #ai-chat-clear-btn {" in styles
     assert "min-height: 36px;" in styles
 
@@ -101,7 +101,7 @@ def test_mobile_workspace_navigation_uses_short_visible_labels_with_full_accessi
     assert '<span>AI</span>' in nav
     assert '<span>Apps</span>' in nav
     assert '<span>AI Intelligence</span>' not in nav
-    assert "paperplane-shell-v266" in service_worker
+    assert "paperplane-shell-v267" in service_worker
 
 
 def test_mobile_workspace_pill_uses_compact_labels_and_full_accessible_names():
@@ -135,8 +135,8 @@ def test_ai_document_bar_discloses_distinct_studio_copy_page_count():
     index_html = (root / "web" / "index.html").read_text(encoding="utf-8")
     service_worker = (root / "web" / "assets" / "service-worker.js").read_text(encoding="utf-8")
     assert "AI copy: ${pdf.numPages} pages · Studio copy: ${studioPages} pages" in app_js
-    assert "/assets/app.js?v=263" in index_html
-    assert "'/assets/app.js?v=263'" in service_worker
+    assert "/assets/app.js?v=264" in index_html
+    assert "'/assets/app.js?v=264'" in service_worker
 
 
 def test_studio_footer_visibility_rechecks_after_document_load_establishes_scroll_range():
@@ -445,6 +445,12 @@ def test_url_to_pdf_uses_private_temporary_chrome_profile_for_each_job(tmp_path,
 
     monkeypatch.setattr(converters, "find_chrome_executable", lambda: "/usr/bin/chromium")
     monkeypatch.setattr(converters, "is_safe_url", lambda _url: (True, ""))
+    monkeypatch.setattr(converters, "_resolve_public_host_ips", lambda _host, _port=443: ["93.184.216.34"])
+    monkeypatch.setattr(
+        converters,
+        "safe_fetch_url",
+        lambda url, **_kwargs: (b"<html><body><h1>Example</h1></body></html>", "text/html; charset=utf-8"),
+    )
     monkeypatch.setattr(converters.subprocess, "run", fake_run)
 
     outputs = [tmp_path / "first.pdf", tmp_path / "second.pdf"]
@@ -496,7 +502,7 @@ def test_admin_revenue_amounts_are_normalized_before_html_rendering():
     assert "Number.isFinite(amount) ? amount.toLocaleString(\"en-IN\") : \"0\"" in source
     assert "₹${amountLabel}" in source
     assert "(ord.amount || 0).toLocaleString" not in source
-    assert 'admin.js?v=26' in html
+    assert 'admin.js?v=27' in html
     assert '.analytics-section > .chart-card { min-width: 0; }' in html
     assert 'overflow-x: auto;' in html
     assert 'role="region" aria-label="14-day signup trend chart' in html
@@ -1382,6 +1388,12 @@ def test_metadata_job_exposes_output_metadata_without_consuming_guest_download(t
     download = client.get(f"/api/jobs/{job_id}/download", cookies=cookies)
     assert download.status_code == 200
     assert PdfReader(io.BytesIO(download.content)).metadata.title == "Updated title"
+    # Retry within 10 minutes keeps the download available (ID 570), then expires after 10 minutes.
+    retry = client.get(f"/api/jobs/{job_id}/download", cookies=cookies)
+    assert retry.status_code == 200
+    with persistence.connect() as conn:
+        conn.execute("UPDATE jobs SET first_downloaded_at = ? WHERE id = ?", (0.0, job_id))
+        conn.commit()
     assert client.get(f"/api/jobs/{job_id}/download", cookies=cookies).status_code == 404
 
 
@@ -1945,8 +1957,8 @@ def test_scan_to_pdf_local_path_declares_enhancement_limit_and_size_safety():
     assert "pageWidth = image.naturalWidth * 72 / 200" in app_js
     assert_current_app_script_reference(index_html)
     assert re.search(r"paperplane-shell-v\d+", worker)
-    assert "'/assets/styles.css?v=109'" in worker
-    assert 'href="/assets/styles.css?v=109"' in index_html
+    assert "'/assets/styles.css?v=110'" in worker
+    assert 'href="/assets/styles.css?v=110"' in index_html
     assert "'/assets/styles.css?v=51'" not in worker
 
 
@@ -2294,7 +2306,7 @@ def test_annotate_has_guarded_browser_local_text_markup_path():
     assert "PDFName.of('Highlight')" in worker or "Subtype: PDFName.of(subtype)" in worker
     assert "QuadPoints" in worker and "page.node.addAnnot" in worker
     assert "50 * 1024 * 1024" in app_js and "50000" in app_js
-    assert "'/assets/styles.css?v=109'" in service_worker
+    assert "'/assets/styles.css?v=110'" in service_worker
 
 
 def test_studio_more_tools_menu_escapes_scrolling_ribbon_and_bounds_to_viewport():
@@ -2467,8 +2479,8 @@ def test_ai_empty_document_context_topbar_does_not_reserve_blank_height():
     assert ".ai-studio-topbar:has(#ai-active-doc-bar[hidden])" in styles
     assert "min-height: 0 !important" in styles
     assert ".ai-engine-notice-bar" in styles
-    assert 'href="/assets/styles.css?v=109"' in index_html
-    assert "'/assets/styles.css?v=109'" in service_worker
+    assert 'href="/assets/styles.css?v=110"' in index_html
+    assert "'/assets/styles.css?v=110'" in service_worker
     assert re.search(r"const CACHE_NAME = 'paperplane-shell-v\d+'", service_worker)
 
 
@@ -2773,8 +2785,8 @@ def test_phone_tool_desk_hides_redundant_quick_steps():
     service_worker = (root / "web" / "assets" / "service-worker.js").read_text(encoding="utf-8")
     assert "#view-tool-desk-directory .tool-desk-quick-steps { display: none; }" in styles
     assert "@media (max-width: 600px)" in styles
-    assert 'href="/assets/styles.css?v=109"' in index_html
-    assert "'/assets/styles.css?v=109'" in service_worker
+    assert 'href="/assets/styles.css?v=110"' in index_html
+    assert "'/assets/styles.css?v=110'" in service_worker
     assert re.search(r"paperplane-shell-v\d+", service_worker)
 
 

@@ -133,7 +133,7 @@ Verify backend health endpoint:
 PAPERPLANE_DOMAIN=pdf.yourcompany.com
 curl --fail --silent --show-error "https://${PAPERPLANE_DOMAIN}/api/health"
 # Expected JSON output:
-# {"status":"ok","service":"paperplane-pdf","version":"2.0.0","auth_required":false,"workers":4,"max_file_size_mb":500,"job_ttl_hours":2}
+# {"status":"ok","service":"paperplane-pdf","version":"1.0.0","auth_required":false,"workers":4,"max_file_size_mb":500,"job_ttl_hours":2}
 ```
 
 The health response reports the configured worker count, maximum upload size, and job-retention duration. These values may differ from the example when the deployment overrides them. The default temporary job retention is two hours (`PAPERPLANE_JOB_TTL_SECONDS=7200`).

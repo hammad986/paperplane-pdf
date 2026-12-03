@@ -280,7 +280,11 @@ def test_customer_support_endpoints_and_admin_workflow():
     admin_html = client.get("/admin").text
     assert 'id="settings-tab-btn-support"' in index_html
     assert 'id="pane-support"' in index_html
-    assert 'mdhammad2906@gmail.com' in index_html
+    assert 'mdhammad2906@gmail.com' not in index_html
+    assert '@paperplane.qd.je' not in index_html
+    assert '%%SUPPORT_MAILTO_STRIP%%' in index_html
+    settings_html = client.get("/settings").text
+    assert 'id="support-direct-ticket-note"' in settings_html
     assert 'id="tab-support-btn"' in admin_html
     assert 'id="panel-support"' in admin_html
 
@@ -386,7 +390,8 @@ def test_id441_ai_chat_stream_429_does_not_substitute_bm25_on_document_question(
     assert resp.status_code == 200
     body = resp.text.lower()
     assert "event: error" in body
-    assert "429" in body or "rate" in body
+    assert "the ai is busy, try again in a minute." in body
+    assert "429" not in body
     assert "secret-bm25-marker-441" not in body
 
 

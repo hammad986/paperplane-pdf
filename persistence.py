@@ -132,7 +132,8 @@ def init_db() -> None:
                     output_name TEXT,
                     output_size INTEGER,
                     created_at REAL NOT NULL,
-                    expires_at REAL NOT NULL
+                    expires_at REAL NOT NULL,
+                    first_downloaded_at REAL
                 );
                 CREATE TABLE IF NOT EXISTS rate_limits (
                     subject TEXT PRIMARY KEY,
@@ -303,7 +304,10 @@ def init_db() -> None:
                     status TEXT NOT NULL DEFAULT 'open',
                     ip_address TEXT DEFAULT '',
                     created_at REAL NOT NULL,
-                    updated_at REAL NOT NULL
+                    updated_at REAL NOT NULL,
+                    last_reply TEXT,
+                    replied_at REAL,
+                    replied_by TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_support_tickets_created_at ON support_tickets(created_at);
                 CREATE INDEX IF NOT EXISTS idx_support_tickets_user_id ON support_tickets(user_id);
@@ -311,6 +315,10 @@ def init_db() -> None:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL,
                     updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS checkout_return_nonces (
+                    nonce TEXT PRIMARY KEY,
+                    expires_at REAL NOT NULL
                 );
                 """
             )
@@ -336,6 +344,10 @@ def init_db() -> None:
                 connection.execute("ALTER TABLE jobs ADD COLUMN warning TEXT")
             except sqlite3.OperationalError:
                 pass
+            try:
+                connection.execute("ALTER TABLE jobs ADD COLUMN first_downloaded_at REAL")
+            except sqlite3.OperationalError:
+                pass
             for admin_col, admin_col_sql in [
                 ("user_agent", "TEXT NOT NULL DEFAULT ''"),
                 ("device_name", "TEXT NOT NULL DEFAULT 'Unknown device'"),
@@ -349,6 +361,15 @@ def init_db() -> None:
                 connection.execute("ALTER TABLE admin_auth_attempts ADD COLUMN verification_required INTEGER NOT NULL DEFAULT 0")
             except sqlite3.OperationalError:
                 pass
+            for sup_col, sup_sql in [
+                ("last_reply", "TEXT"),
+                ("replied_at", "REAL"),
+                ("replied_by", "TEXT"),
+            ]:
+                try:
+                    connection.execute(f"ALTER TABLE support_tickets ADD COLUMN {sup_col} {sup_sql}")
+                except sqlite3.OperationalError:
+                    pass
             for table_name in ("admin_challenges", "admin_recovery_challenges"):
                 try:
                     connection.execute(f"ALTER TABLE {table_name} ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
@@ -1056,6 +1077,51 @@ def set_user_tier(
         connection.commit()
 
 
+def has_active_higher_tier_for_exam_pass(user: dict | sqlite3.Row | None, now: float | None = None) -> tuple[bool, str]:
+    """Return whether user holds an active 30-day or legacy plan that an Exam Pass must not overwrite (ID 549)."""
+    if not user:
+        return False, ""
+    ts = time.time() if now is None else now
+    tier = str(user["tier"] or "free").lower()
+    status = str(user["subscription_status"] or "").lower()
+    exp = user["subscription_expires_at"]
+    if tier in {"student_pro", "cyber_cafe", "pro", "developer"} and status in {"active", "trialing", ""}:
+        if exp is None or float(exp) > ts:
+            return True, tier
+    return False, ""
+
+
+def verify_user_password(user_id: str, password: str) -> bool:
+    """Verify a signed-in user's current password before destructive actions (ID 571)."""
+    if not user_id or not password:
+        return False
+    with closing(connect()) as connection:
+        row = connection.execute(
+            "SELECT password_hash, salt FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+        if not row or not row["password_hash"] or not row["salt"]:
+            return False
+        return secrets.compare_digest(_password_hash(password, row["salt"]), row["password_hash"])
+
+
+def consume_checkout_return_nonce(nonce: str, expires_at: float) -> bool:
+    """Atomically record a checkout-return nonce in SQLite across workers (ID 559)."""
+    clean_nonce = str(nonce or "").strip()
+    if not clean_nonce:
+        return False
+    now = time.time()
+    with closing(connect()) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute("DELETE FROM checkout_return_nonces WHERE expires_at < ?", (now,))
+        cursor = connection.execute(
+            "INSERT OR IGNORE INTO checkout_return_nonces (nonce, expires_at) VALUES (?, ?)",
+            (clean_nonce, float(expires_at)),
+        )
+        connection.commit()
+        return cursor.rowcount == 1
+
+
 def settle_billing_order(user_id: str, order_id: str, tier: str, method: str, payment: dict) -> bool:
     now = time.time()
     expiration = now + 86400 if tier == "exam_pass" else now + 30 * 86400 if tier in {"student_pro", "cyber_cafe"} else None
@@ -1066,6 +1132,21 @@ def settle_billing_order(user_id: str, order_id: str, tier: str, method: str, pa
         ).fetchone()
         if not user:
             return False
+        if tier == "exam_pass":
+            has_higher, existing_tier = has_active_higher_tier_for_exam_pass(user, now)
+            if has_higher:
+                connection.execute(
+                    """INSERT OR IGNORE INTO billing_events (id, event_type, customer_id, payload, created_at)
+                       VALUES (?, 'cashfree.exam_pass_blocked_active_plan', ?, ?, ?)""",
+                    (
+                        f"{order_id}:exam_blocked",
+                        user_id,
+                        json.dumps({"order_id": order_id, "existing_tier": existing_tier, "attempted_tier": tier, "payment": payment}),
+                        now,
+                    ),
+                )
+                connection.commit()
+                return False
         marker = connection.execute(
             """INSERT OR IGNORE INTO billing_events (id, event_type, customer_id, payload, created_at)
                VALUES (?, 'cashfree.order_verified', ?, ?, ?)""",
@@ -1084,6 +1165,55 @@ def settle_billing_order(user_id: str, order_id: str, tier: str, method: str, pa
             )
         connection.commit()
     return True
+
+
+def revoke_order_entitlement(user_id: str, order_id: str, reason: str, event_payload: dict) -> bool:
+    """Revoke paid plan entitlement when Cashfree reports a completed refund or chargeback (ID 550)."""
+    if not order_id:
+        return False
+    now = time.time()
+    clean_reason = str(reason or "refund").strip().lower()[:64]
+    with closing(connect()) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        target_user_id = user_id
+        if not target_user_id:
+            owner_row = connection.execute(
+                "SELECT id FROM users WHERE cashfree_order_id = ?",
+                (order_id,),
+            ).fetchone()
+            target_user_id = str(owner_row["id"]) if owner_row else ""
+        if not target_user_id:
+            connection.rollback()
+            return False
+        marker = connection.execute(
+            """INSERT OR IGNORE INTO billing_events (id, event_type, customer_id, payload, created_at)
+               VALUES (?, 'cashfree.order_refunded', ?, ?, ?)""",
+            (
+                f"{order_id}:refunded",
+                target_user_id,
+                json.dumps({"order_id": order_id, "user_id": target_user_id, "reason": clean_reason, "event": event_payload}),
+                now,
+            ),
+        )
+        revoked = False
+        if marker.rowcount:
+            user_row = connection.execute(
+                "SELECT tier, cashfree_order_id FROM users WHERE id = ?",
+                (target_user_id,),
+            ).fetchone()
+            if user_row and (
+                user_row["cashfree_order_id"] == order_id
+                or str(user_row["tier"] or "").lower() in PAID_TIERS
+            ):
+                connection.execute(
+                    """UPDATE users
+                       SET tier = 'free', subscription_status = 'refunded', subscription_expires_at = NULL
+                       WHERE id = ? AND (cashfree_order_id = ? OR cashfree_order_id IS NULL)""",
+                    (target_user_id, order_id),
+                )
+                revoked = True
+        connection.commit()
+    return revoked
 
 
 def get_email_resend_cooldown(email: str, purpose: str, cooldown: int = 60) -> int:
@@ -1174,8 +1304,11 @@ def get_user_billing_history(user_id: str, limit: int = 25) -> list[dict]:
         curr = payload.get("currency") or payload.get("order_currency") or order_obj.get("order_currency")
         if curr:
             entry["currency"] = str(curr).upper()
-        if event_type in {"cashfree.order_verified", "cashfree.demo_order_activated", "payment_success_webhook", "cashfree.payment_success_webhook"}:
-            entry["status"] = "paid"
+        if event_type in {"cashfree.order_refunded", "refund_status_webhook", "dispute_created_webhook", "chargeback_webhook", "chargeback_created_webhook"}:
+            entry["status"] = "refunded"
+        elif event_type in {"cashfree.order_verified", "cashfree.demo_order_activated", "payment_success_webhook", "cashfree.payment_success_webhook"}:
+            if entry["status"] == "pending":
+                entry["status"] = "paid"
             entry["verified_at"] = entry["verified_at"] or float(row["created_at"] or 0)
         method = payload.get("payment_method")
         if not method and isinstance(payload.get("payment"), dict):
@@ -1189,13 +1322,14 @@ def get_user_billing_history(user_id: str, limit: int = 25) -> list[dict]:
     if user and user["cashfree_order_id"] and user["cashfree_order_id"] not in orders:
         oid = str(user["cashfree_order_id"])
         tier = str(user["tier"] or "free").lower()
+        user_sub_status = str(user["subscription_status"] or "").lower()
         orders[oid] = {
             "order_id": oid,
             "tier": tier,
             "tier_label": tier_labels.get(tier, tier.replace("_", " ").title()),
             "amount": None,
             "currency": "INR",
-            "status": "paid" if str(user["subscription_status"] or "").lower() == "active" else "pending",
+            "status": "refunded" if user_sub_status == "refunded" else "paid" if user_sub_status == "active" else "pending",
             "payment_method": str(user["payment_method"] or ""),
             "gateway_environment": "",
             "created_at": 0,
@@ -1473,34 +1607,49 @@ def get_job(job_id: str, user_id: str | None = None, guest_token: str | None = N
             if user_id and job["user_id"] == user_id:
                 return job
             return None
-        # Guest job: strictly require matching capability token
+        # Guest job: strictly require matching capability token and honor post-download grace window
         if job["guest_token"]:
             if guest_token and secrets.compare_digest(job["guest_token"], guest_token):
+                first_dl = job["first_downloaded_at"] if "first_downloaded_at" in job.keys() else None
+                if first_dl is not None and (time.time() - float(first_dl)) > 600:
+                    return None
                 return job
             return None
         # Ownerless legacy rows have no valid principal and must remain inaccessible.
         return None
 
 
-def consume_guest_job_token(job_id: str, guest_token: str) -> bool:
-    """Atomically consume a guest job capability after its single permitted download."""
+def consume_guest_job_token(job_id: str, guest_token: str, *, grace_seconds: int = 600) -> bool:
+    """Validate guest download access and keep token alive for ``grace_seconds`` (10 min default, ID 570) after first download."""
     if not guest_token:
         return False
+    now = time.time()
     with closing(connect()) as connection:
         connection.execute("BEGIN IMMEDIATE")
         row = connection.execute(
-            "SELECT user_id, guest_token FROM jobs WHERE id = ?",
+            "SELECT user_id, guest_token, first_downloaded_at FROM jobs WHERE id = ?",
             (job_id,)
         ).fetchone()
         if not row or row["user_id"] is not None or not row["guest_token"] or not secrets.compare_digest(row["guest_token"], guest_token):
             connection.rollback()
             return False
-        cursor = connection.execute(
+        first_dl = row["first_downloaded_at"]
+        if first_dl is None:
+            cursor = connection.execute(
+                "UPDATE jobs SET first_downloaded_at = ? WHERE id = ? AND user_id IS NULL AND guest_token = ?",
+                (now, job_id, row["guest_token"])
+            )
+            connection.commit()
+            return cursor.rowcount == 1
+        if (now - float(first_dl)) <= max(0, int(grace_seconds)):
+            connection.rollback()
+            return True
+        connection.execute(
             "UPDATE jobs SET guest_token = NULL WHERE id = ? AND user_id IS NULL AND guest_token = ?",
             (job_id, row["guest_token"])
         )
         connection.commit()
-        return cursor.rowcount == 1
+        return False
 
 
 def delete_job_record(job_id: str) -> bool:
@@ -2606,11 +2755,55 @@ def list_support_tickets_for_user(user_id: str, limit: int = 20) -> list[dict]:
 def admin_get_support_tickets(limit: int = 200) -> list[dict]:
     with closing(connect()) as connection:
         rows = connection.execute(
-            """SELECT id, ticket_ref, user_id, email, category, subject, message, order_id, page_context, status, ip_address, created_at, updated_at
+            """SELECT id, ticket_ref, user_id, email, category, subject, message, order_id, page_context,
+                      status, ip_address, created_at, updated_at, last_reply, replied_at, replied_by
                FROM support_tickets ORDER BY created_at DESC LIMIT ?""",
             (limit,),
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def admin_get_support_ticket(ticket_id: str) -> dict | None:
+    with closing(connect()) as connection:
+        row = connection.execute(
+            """SELECT id, ticket_ref, user_id, email, category, subject, message, order_id, page_context,
+                      status, ip_address, created_at, updated_at, last_reply, replied_at, replied_by
+               FROM support_tickets WHERE id = ?""",
+            (str(ticket_id or "").strip(),),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def admin_reply_support_ticket(
+    ticket_id: str,
+    reply_message: str,
+    actor_email: str,
+    *,
+    mark_resolved: bool = False,
+) -> dict | None:
+    clean_id = str(ticket_id or "").strip()
+    clean_reply = str(reply_message or "").strip()
+    if not clean_id or len(clean_reply) < 2:
+        raise ValueError("Reply message must not be empty.")
+    now = time.time()
+    with closing(connect()) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        existing = connection.execute(
+            "SELECT id, ticket_ref, email, subject, status FROM support_tickets WHERE id = ?",
+            (clean_id,),
+        ).fetchone()
+        if not existing:
+            connection.rollback()
+            return None
+        new_status = "resolved" if mark_resolved else str(existing["status"] or "open")
+        connection.execute(
+            """UPDATE support_tickets
+               SET last_reply = ?, replied_at = ?, replied_by = ?, status = ?, updated_at = ?
+               WHERE id = ?""",
+            (clean_reply[:4000], now, str(actor_email or "admin").strip(), new_status, now, clean_id),
+        )
+        connection.commit()
+    return admin_get_support_ticket(clean_id)
 
 
 def admin_update_support_ticket_status(ticket_id: str, status: str) -> bool:
@@ -2667,6 +2860,7 @@ def admin_get_revenue_analytics() -> dict:
     verified_orders: dict[str, dict] = {}
     accepted_types = {
         "cashfree.order_verified", "payment_success_webhook", "cashfree.payment_success_webhook",
+        "cashfree.order_reconciled",
     }
     for event in event_rows:  # Query is newest first, so the latest verified event wins.
         event_type = str(event["event_type"] or "").strip().lower()
@@ -2677,6 +2871,8 @@ def admin_get_revenue_analytics() -> dict:
         except (TypeError, ValueError):
             continue
         if not isinstance(payload, dict):
+            continue
+        if event_type == "cashfree.order_reconciled" and str(payload.get("resolved_status") or "").upper() != "PAID":
             continue
         data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
         order = data.get("order") if isinstance(data.get("order"), dict) else payload.get("order", {})
@@ -2754,6 +2950,9 @@ def admin_get_revenue_analytics() -> dict:
     verified_user_ids = {str(row["user_id"]) for row in verified_orders.values() if row["user_id"] and row["gateway_environment"] == "PROD"}
     paying_users = [dict(row) for row in paid_users_rows if str(row["id"]) in verified_user_ids]
 
+    unknown_orders = admin_list_unknown_billing_orders(min_age_hours=0.0)
+    unknown_over_24h = [o for o in unknown_orders if float(o.get("age_hours") or 0) >= 24.0]
+
     return {
         "paying_users_count": len(paying_users),
         "gross_revenue_inr": float(gross),
@@ -2764,9 +2963,300 @@ def admin_get_revenue_analytics() -> dict:
         "net_bank_payout_inr": float(estimated_net),
         "sandbox_gross_inr": float(totals["TEST"]),
         "unclassified_gross_inr": float(totals["UNKNOWN"]),
+        "unknown_orders_count": len(unknown_orders),
+        "unknown_orders_over_24h_count": len(unknown_over_24h),
         "revenue_basis": "Verified production INR orders only. Sandbox and unclassified history are shown separately. Estimates exclude refunds, disputes, and settlement adjustments.",
         "paying_users": paying_users,
         "recent_transactions": transactions,
+    }
+
+
+def _extract_order_id_from_event(event_id: str, payload: dict) -> str:
+    order_obj = payload.get("order") or (payload.get("data") or {}).get("order") or {}
+    if not isinstance(order_obj, dict):
+        order_obj = {}
+    payment_obj = payload.get("payment") or (payload.get("data") or {}).get("payment") or {}
+    if not isinstance(payment_obj, dict):
+        payment_obj = {}
+    oid = (
+        payload.get("order_id")
+        or order_obj.get("order_id")
+        or payment_obj.get("order_id")
+    )
+    if oid:
+        return str(oid).strip()
+    eid = str(event_id or "").strip()
+    for suffix in (":verified", ":reconciled", ":refunded"):
+        if eid.endswith(suffix):
+            return eid[:-len(suffix)]
+    if eid.startswith("order_"):
+        return eid
+    return ""
+
+
+def _summarize_billing_orders(connection: sqlite3.Connection) -> dict[str, dict]:
+    """Summarize each distinct Cashfree order_id with environment, status, owner, amount, and age."""
+    now = time.time()
+    rows = connection.execute(
+        "SELECT id, event_type, customer_id, payload, created_at FROM billing_events ORDER BY created_at ASC"
+    ).fetchall()
+    orders: dict[str, dict] = {}
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"] or "{}")
+        except (TypeError, ValueError):
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        oid = _extract_order_id_from_event(row["id"], payload)
+        if not oid:
+            continue
+        etype = str(row["event_type"] or "").strip().lower()
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        order_obj = data.get("order") if isinstance(data.get("order"), dict) else payload.get("order", {})
+        if not isinstance(order_obj, dict):
+            order_obj = {}
+        entry = orders.setdefault(
+            oid,
+            {
+                "order_id": oid,
+                "event_ids": [],
+                "user_id": row["customer_id"],
+                "tier": "",
+                "amount": None,
+                "currency": "INR",
+                "gateway_environment": "UNKNOWN",
+                "status": "PENDING",
+                "created_at": float(row["created_at"] or 0),
+                "updated_at": float(row["created_at"] or 0),
+            },
+        )
+        entry["event_ids"].append(str(row["id"]))
+        entry["created_at"] = min(entry["created_at"], float(row["created_at"] or now))
+        entry["updated_at"] = max(entry["updated_at"], float(row["created_at"] or 0))
+        if payload.get("user_id"):
+            entry["user_id"] = str(payload["user_id"])
+        elif row["customer_id"] and not entry["user_id"]:
+            entry["user_id"] = str(row["customer_id"])
+        if payload.get("tier"):
+            entry["tier"] = str(payload["tier"]).lower()
+        amt = payload.get("amount") or payload.get("order_amount") or order_obj.get("order_amount")
+        if amt is not None:
+            entry["amount"] = amt
+        env = str(payload.get("gateway_environment") or "").upper()
+        if env in {"PROD", "TEST", "SIMULATION"}:
+            entry["gateway_environment"] = env
+        if etype in {"cashfree.order_refunded", "refund_status_webhook", "dispute_created_webhook", "chargeback_webhook", "chargeback_created_webhook"}:
+            entry["status"] = "REFUNDED"
+        elif etype == "cashfree.order_reconciled":
+            res_st = str(payload.get("resolved_status") or "").upper()
+            if res_st in {"PAID", "FAILED", "EXPIRED"}:
+                entry["status"] = res_st
+        elif etype in {"cashfree.order_verified", "cashfree.demo_order_activated", "payment_success_webhook", "cashfree.payment_success_webhook"}:
+            if entry["status"] != "REFUNDED":
+                entry["status"] = "PAID"
+    for entry in orders.values():
+        entry["age_hours"] = round(max(0.0, (now - float(entry["created_at"] or now)) / 3600.0), 2)
+    return orders
+
+
+def admin_list_unknown_billing_orders(min_age_hours: float = 0.0) -> list[dict]:
+    """List Cashfree billing orders that are unclassified (UNKNOWN env or unresolved pending status)."""
+    with closing(connect()) as connection:
+        orders = _summarize_billing_orders(connection)
+    results = []
+    for entry in orders.values():
+        is_unknown_env = entry["gateway_environment"] == "UNKNOWN"
+        is_unresolved_pending = entry["status"] == "PENDING"
+        if not (is_unknown_env or is_unresolved_pending):
+            continue
+        if float(entry["age_hours"]) < float(min_age_hours):
+            continue
+        results.append(entry)
+    results.sort(key=lambda item: float(item["created_at"]))
+    return results
+
+
+def admin_record_reconciled_billing_order(
+    order_id: str,
+    *,
+    resolved_status: str,
+    cashfree_payload: dict,
+    gateway_environment: str,
+) -> bool:
+    """Persist Cashfree API reconciliation state without mutating verified live PROD PAID orders."""
+    clean_status = str(resolved_status or "").upper()
+    if clean_status not in {"PAID", "FAILED", "EXPIRED"}:
+        raise ValueError("Resolved status must be PAID, FAILED, or EXPIRED.")
+    env = str(gateway_environment or "UNKNOWN").upper()
+    if env not in {"PROD", "TEST", "SIMULATION", "UNKNOWN"}:
+        env = "UNKNOWN"
+    with closing(connect()) as connection:
+        orders = _summarize_billing_orders(connection)
+        existing = orders.get(order_id)
+        if existing and existing["gateway_environment"] == "PROD" and existing["status"] == "PAID":
+            return False
+        user_id = existing["user_id"] if existing else None
+        created_payload = get_billing_event_payload(order_id) or {}
+        event_payload = {
+            **cashfree_payload,
+            "order_id": order_id,
+            "user_id": created_payload.get("user_id") or user_id,
+            "tier": created_payload.get("tier") or (existing["tier"] if existing else None),
+            "amount": created_payload.get("amount") or cashfree_payload.get("order_amount") or (existing["amount"] if existing else None),
+            "currency": created_payload.get("currency") or cashfree_payload.get("order_currency") or "INR",
+            "gateway_environment": env if env != "UNKNOWN" else (existing["gateway_environment"] if existing else "PROD"),
+            "resolved_status": clean_status,
+            "reconciled_at": time.time(),
+        }
+        connection.execute(
+            "INSERT OR REPLACE INTO billing_events (id, event_type, customer_id, payload, created_at) VALUES (?, ?, ?, ?, ?)",
+            (f"{order_id}:reconciled", "cashfree.order_reconciled", user_id, json.dumps(event_payload), time.time()),
+        )
+        connection.commit()
+    return True
+
+
+def _is_launch_test_email(email: str) -> bool:
+    clean = str(email or "").strip().lower()
+    local_part, _, domain = clean.rpartition("@")
+    if not clean or not domain:
+        return False
+    if domain == "test" or domain.endswith((".test", ".invalid")) or "mail.tab.bot" in domain or "paperplanetest" in domain:
+        return True
+    if "paperplanetest" in local_part or re.fullmatch(r"k5mmx3[a-z0-9._-]*", local_part):
+        return True
+    explicit_marker = re.compile(r"(?:^|[._+-])(?:test|probe)(?:[._+-]|\d|$)", re.IGNORECASE)
+    return bool(explicit_marker.search(local_part))
+
+
+def _is_launch_test_feedback(message: str, email: str, test_user_emails: set[str]) -> bool:
+    clean_email = str(email or "").strip().lower()
+    if clean_email and (clean_email in test_user_emails or _is_launch_test_email(clean_email)):
+        return True
+    msg = str(message or "").strip().lower()
+    return any(tok in msg for tok in ("retest", "please ignore", "synthetic", "smoke test", "qa probe"))
+
+
+def admin_preview_launch_reset(*, protected_emails: set[str] | None = None) -> dict:
+    """Preview all test accounts, test feedback rows, TEST/SIMULATION orders, and unknown orders for owner sign-off (ID 564)."""
+    protected = {e.strip().lower() for e in (protected_emails or set()) if e.strip()}
+    with closing(connect()) as connection:
+        orders = _summarize_billing_orders(connection)
+        live_prod_paid_users = {
+            str(o["user_id"])
+            for o in orders.values()
+            if o["gateway_environment"] == "PROD" and o["status"] == "PAID" and o.get("user_id")
+        }
+        user_rows = connection.execute(
+            "SELECT id, email, tier, created_at FROM users ORDER BY created_at DESC"
+        ).fetchall()
+        feedback_rows = connection.execute(
+            "SELECT id, user_id, email, category, message, created_at FROM user_feedbacks ORDER BY created_at DESC"
+        ).fetchall()
+
+    test_users = []
+    test_user_emails: set[str] = set()
+    for row in user_rows:
+        uid = str(row["id"])
+        email = str(row["email"] or "").strip()
+        if email.lower() in protected or uid in live_prod_paid_users:
+            continue
+        if _is_launch_test_email(email):
+            test_users.append({"id": uid, "email": email, "tier": row["tier"], "created_at": row["created_at"]})
+            test_user_emails.add(email.lower())
+
+    test_feedback = []
+    for row in feedback_rows:
+        if _is_launch_test_feedback(row["message"], row["email"] or "", test_user_emails):
+            test_feedback.append({
+                "id": str(row["id"]),
+                "email": row["email"] or "",
+                "category": row["category"] or "general",
+                "message": str(row["message"] or "")[:160],
+                "created_at": row["created_at"],
+            })
+
+    test_orders = []
+    preserved_prod_paid_count = 0
+    for oid, o in orders.items():
+        if o["gateway_environment"] == "PROD" and o["status"] == "PAID":
+            preserved_prod_paid_count += 1
+            continue
+        if o["gateway_environment"] in {"TEST", "SIMULATION"}:
+            test_orders.append({
+                "order_id": oid,
+                "gateway_environment": o["gateway_environment"],
+                "status": o["status"],
+                "tier": o["tier"],
+                "amount": float(o["amount"]) if o["amount"] is not None else None,
+                "created_at": o["created_at"],
+            })
+
+    unknown_orders = admin_list_unknown_billing_orders(min_age_hours=0.0)
+    return {
+        "test_users": test_users,
+        "test_feedback": test_feedback,
+        "test_orders": test_orders,
+        "unknown_orders": unknown_orders,
+        "summary": {
+            "test_users_count": len(test_users),
+            "test_feedback_count": len(test_feedback),
+            "test_orders_count": len(test_orders),
+            "unknown_orders_count": len(unknown_orders),
+            "preserved_prod_paid_count": preserved_prod_paid_count,
+        },
+    }
+
+
+def admin_execute_launch_reset(
+    *,
+    user_ids: list[str],
+    feedback_ids: list[str],
+    test_order_ids: list[str],
+    protected_emails: set[str] | None = None,
+) -> dict:
+    """Delete only owner-reviewed test users, test feedback rows, and TEST/SIMULATION orders; never touch live PROD PAID orders."""
+    preview = admin_preview_launch_reset(protected_emails=protected_emails)
+    eligible_users = {item["id"]: item["email"] for item in preview["test_users"]}
+    eligible_feedback = {item["id"] for item in preview["test_feedback"]}
+    eligible_orders = {item["order_id"]: item for item in preview["test_orders"]}
+
+    req_users = [str(u).strip() for u in user_ids if str(u).strip()]
+    req_fb = [str(f).strip() for f in feedback_ids if str(f).strip()]
+    req_orders = [str(o).strip() for o in test_order_ids if str(o).strip()]
+
+    if any(u not in eligible_users for u in req_users) or any(f not in eligible_feedback for f in req_fb) or any(o not in eligible_orders for o in req_orders):
+        raise ValueError("Reset selection changed or contains ineligible/live PAID items. Refresh the preview and retry.")
+
+    deleted_jobs: list[str] = []
+    deleted_orders_count = 0
+    with closing(connect()) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        orders_map = _summarize_billing_orders(connection)
+        for uid in req_users:
+            u_row = connection.execute("SELECT id, email, payment_customer_id FROM users WHERE id = ?", (uid,)).fetchone()
+            if u_row:
+                deleted_jobs.extend(_delete_user_rows(connection, str(u_row["id"]), str(u_row["email"]), u_row["payment_customer_id"]))
+        for fid in req_fb:
+            connection.execute("DELETE FROM user_feedbacks WHERE id = ?", (fid,))
+        for oid in req_orders:
+            o_entry = orders_map.get(oid)
+            if not o_entry or (o_entry["gateway_environment"] == "PROD" and o_entry["status"] == "PAID"):
+                connection.rollback()
+                raise ValueError(f"Refusing to remove live production paid order {oid}.")
+            for eid in o_entry["event_ids"]:
+                connection.execute("DELETE FROM billing_events WHERE id = ?", (eid,))
+            connection.execute("UPDATE users SET cashfree_order_id = NULL WHERE cashfree_order_id = ?", (oid,))
+            deleted_orders_count += 1
+        connection.commit()
+
+    return {
+        "deleted_users_count": len(req_users),
+        "deleted_feedback_count": len(req_fb),
+        "deleted_test_orders_count": deleted_orders_count,
+        "preserved_prod_paid_count": preview["summary"]["preserved_prod_paid_count"],
+        "job_ids": deleted_jobs,
     }
 
 

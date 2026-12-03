@@ -274,6 +274,41 @@ def _convert_with_libreoffice_unbounded(source: Path, output: Path) -> Path | No
     return None
 
 
+def _resolve_public_host_ips(hostname: str, port: int = 443) -> list[str]:
+    """Resolve hostname and raise ValueError if any resolved address is private, loopback, or metadata."""
+    normalized_host = str(hostname or "").lower().strip().rstrip(".")
+    if not normalized_host:
+        raise ValueError("Missing hostname in URL.")
+    blocked_hosts = {
+        "localhost", "127.0.0.1", "0.0.0.0", "::1",
+        "metadata.google.internal", "instance-data",
+        "169.254.169.254", "169.254.169.253"
+    }
+    if normalized_host in blocked_hosts or normalized_host.endswith(".internal") or normalized_host.endswith(".local"):
+        raise ValueError(f"Access to host '{normalized_host}' is forbidden.")
+    try:
+        addr_info = socket.getaddrinfo(hostname, port)
+    except Exception as exc:
+        raise ValueError(f"Could not resolve hostname: {hostname}") from exc
+    resolved_ips: list[str] = []
+    for item in addr_info:
+        ip_str = item[4][0]
+        ip = ipaddress.ip_address(ip_str)
+        # If IPv6 mapped IPv4, extract mapped IPv4
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+            raise ValueError(f"Access to private/internal network IP ({ip_str}) is forbidden.")
+        if str(ip) in ("169.254.169.254", "169.254.169.253"):
+            raise ValueError("Access to cloud metadata IP is forbidden.")
+        clean_ip = str(ip)
+        if clean_ip not in resolved_ips:
+            resolved_ips.append(clean_ip)
+    if not resolved_ips:
+        raise ValueError(f"Could not resolve hostname: {hostname}")
+    return resolved_ips
+
+
 def is_safe_url(url: str) -> tuple[bool, str]:
     """Validates URL for SSRF protection and prevents private/loopback/cloud metadata access."""
     try:
@@ -283,33 +318,11 @@ def is_safe_url(url: str) -> tuple[bool, str]:
         hostname = parsed.hostname
         if not hostname:
             return False, "Missing hostname in URL."
-
-        normalized_host = hostname.lower().strip()
-        blocked_hosts = {
-            "localhost", "127.0.0.1", "0.0.0.0", "::1",
-            "metadata.google.internal", "instance-data",
-            "169.254.169.254", "169.254.169.253"
-        }
-        if normalized_host in blocked_hosts or normalized_host.endswith(".internal") or normalized_host.endswith(".local"):
-            return False, f"Access to host '{normalized_host}' is forbidden."
-
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        try:
-            addr_info = socket.getaddrinfo(hostname, port)
-        except Exception:
-            return False, f"Could not resolve hostname: {hostname}"
-
-        for item in addr_info:
-            ip_str = item[4][0]
-            ip = ipaddress.ip_address(ip_str)
-            # If IPv6 mapped IPv4, extract mapped IPv4
-            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-                ip = ip.ipv4_mapped
-            if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
-                return False, f"Access to private/internal network IP ({ip_str}) is forbidden."
-            if str(ip) in ("169.254.169.254", "169.254.169.253"):
-                return False, "Access to cloud metadata IP is forbidden."
+        _resolve_public_host_ips(hostname, port)
         return True, ""
+    except ValueError as exc:
+        return False, str(exc)
     except Exception as e:
         return False, f"Invalid URL: {e}"
 
@@ -333,20 +346,15 @@ class RemoteFetchHTTPError(RuntimeError):
         super().__init__(f"Remote host returned HTTP {self.status_code}.")
 
 
-def safe_fetch_url(
+def _stream_safe_url(
     url: str,
+    write_chunk,
+    *,
     max_size: int = 50 * 1024 * 1024,
     timeout: int = 15,
     response_metadata: dict[str, str] | None = None,
-) -> tuple[bytes, str]:
-    """
-    Safely fetches a remote HTTP/HTTPS URL with multi-layer SSRF protection:
-    - Blocks private, loopback, link-local, cloud metadata IPs
-    - Inspects and validates each redirect destination before following
-    - Limits response size and enforces socket timeout
-    Returns: (content_bytes, content_type). Optional response metadata is limited
-    to headers needed by callers; it never bypasses URL or redirect validation.
-    """
+) -> tuple[str, int]:
+    """Validate URL + redirects and stream response chunks into ``write_chunk``."""
     safe, reason = is_safe_url(url)
     if not safe:
         raise ValueError(reason)
@@ -354,7 +362,7 @@ def safe_fetch_url(
     opener = urllib.request.build_opener(SSRFRedirectHandler())
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Paperplane/2.0 (SSRF-Guarded)"}
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Paperplane/1.0 (SSRF-Guarded)"}
     )
 
     try:
@@ -369,21 +377,76 @@ def safe_fetch_url(
         raise RemoteFetchHTTPError(error.code, host, content_type) from None
 
     with response as resp:
+        final_url = resp.geturl() or url
+        safe_final, final_reason = is_safe_url(final_url)
+        if not safe_final:
+            raise ValueError(f"Redirect blocked: {final_reason}")
         content_type = resp.headers.get("Content-Type", "application/octet-stream")
+        raw_length = str(resp.headers.get("Content-Length", "") or "").strip()
+        if raw_length.isdigit() and int(raw_length) > max_size:
+            raise ValueError(f"Remote file exceeds maximum allowed size ({max_size // (1024 * 1024)} MB).")
         if response_metadata is not None:
             response_metadata.update({
                 "content_disposition": resp.headers.get("Content-Disposition", ""),
-                "content_length": resp.headers.get("Content-Length", ""),
-                "final_url": resp.geturl(),
+                "content_length": raw_length,
+                "final_url": final_url,
             })
-        chunks = []
         total_size = 0
         while chunk := resp.read(64 * 1024):
             total_size += len(chunk)
             if total_size > max_size:
                 raise ValueError(f"Remote file exceeds maximum allowed size ({max_size // (1024 * 1024)} MB).")
-            chunks.append(chunk)
-        return b"".join(chunks), content_type
+            write_chunk(chunk)
+        return content_type, total_size
+
+
+def safe_fetch_url_to_file(
+    url: str,
+    dest_path: Path,
+    max_size: int = 50 * 1024 * 1024,
+    timeout: int = 15,
+    response_metadata: dict[str, str] | None = None,
+) -> tuple[Path, str, int]:
+    """Stream an SSRF-validated remote response directly to disk without buffering it in RAM."""
+    out_path = Path(dest_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("wb") as handle:
+        content_type, total_size = _stream_safe_url(
+            url,
+            handle.write,
+            max_size=max_size,
+            timeout=timeout,
+            response_metadata=response_metadata,
+        )
+    return out_path, content_type, total_size
+
+
+def safe_fetch_url(
+    url: str,
+    max_size: int = 50 * 1024 * 1024,
+    timeout: int = 15,
+    response_metadata: dict[str, str] | None = None,
+) -> tuple[bytes, str]:
+    """
+    Safely fetches a remote HTTP/HTTPS URL with multi-layer SSRF protection:
+    - Blocks private, loopback, link-local, cloud metadata IPs
+    - Inspects and validates each redirect destination before following
+    - Limits response size and enforces socket timeout
+    Returns: (content_bytes, content_type). Optional response metadata is limited
+    to headers needed by callers; it never bypasses URL or redirect validation.
+    """
+    chunks: list[bytes] = []
+    content_type, _ = _stream_safe_url(
+        url,
+        chunks.append,
+        max_size=max_size,
+        timeout=timeout,
+        response_metadata=response_metadata,
+    )
+    return b"".join(chunks), content_type
+
+
+_ORIGINAL_SAFE_FETCH_URL = safe_fetch_url
 
 
 
@@ -779,6 +842,107 @@ def powerpoint_to_pdf(source: Path, output: Path) -> Path:
     return output
 
 
+def _prepare_safe_html_for_chrome(html_bytes: bytes, content_type: str, final_url: str) -> str:
+    """Decode fetched HTML, resolve relative links to ``final_url``, and strip scripts/redirects/private subresources."""
+    charset_match = re.search(r"charset\s*=\s*['\"]?([A-Za-z0-9._-]+)", content_type or "", re.IGNORECASE)
+    charset = charset_match.group(1) if charset_match else "utf-8"
+    try:
+        doc = html_bytes.decode(charset, errors="replace")
+    except LookupError:
+        doc = html_bytes.decode("utf-8", errors="replace")
+
+    doc = re.sub(r"<script\b[^>]*>.*?</script>", "", doc, flags=re.IGNORECASE | re.DOTALL)
+    doc = re.sub(r"<meta\b[^>]*http-equiv\s*=\s*['\"]?refresh['\"]?[^>]*>", "", doc, flags=re.IGNORECASE)
+    doc = re.sub(r"\s+on[a-z0-9_]+\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>]+)", "", doc, flags=re.IGNORECASE)
+
+    def _sanitize_url_ref(raw_ref: str) -> str:
+        candidate = html.unescape(raw_ref.strip())
+        if not candidate or candidate.startswith(("#", "data:image/png", "data:image/jpeg", "data:image/jpg", "data:image/webp", "data:image/gif")):
+            return raw_ref
+        lowered = candidate.lower()
+        if lowered.startswith(("javascript:", "vbscript:", "file:", "about:", "blob:", "data:")):
+            return ""
+        resolved = urllib.parse.urljoin(final_url, candidate)
+        parsed = urllib.parse.urlsplit(resolved)
+        if parsed.scheme in ("http", "https"):
+            safe, _ = is_safe_url(resolved)
+            return resolved if safe else ""
+        return ""
+
+    def _rewrite_attr(match: re.Match[str]) -> str:
+        attr_name = match.group(1)
+        quote = match.group(2)
+        raw_val = match.group(3)
+        rewritten = _sanitize_url_ref(raw_val)
+        return f"{attr_name}={quote}{html.escape(rewritten, quote=True)}{quote}"
+
+    doc = re.sub(
+        r"\b(href|src|action|poster)\s*=\s*([\"'])(.*?)\2",
+        _rewrite_attr,
+        doc,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+
+    def _rewrite_css_url(match: re.Match[str]) -> str:
+        raw_val = match.group(1).strip().strip("\"'")
+        rewritten = _sanitize_url_ref(raw_val)
+        return f"url('{rewritten}')" if rewritten else "url('')"
+
+    doc = re.sub(r"url\(\s*([^)]+?)\s*\)", _rewrite_css_url, doc, flags=re.IGNORECASE)
+    if not re.search(r"<base\b", doc, re.IGNORECASE):
+        base_tag = f'<base href="{html.escape(final_url, quote=True)}" />'
+        if re.search(r"<head\b[^>]*>", doc, re.IGNORECASE):
+            doc = re.sub(r"(<head\b[^>]*>)", lambda m: m.group(1) + base_tag, doc, count=1, flags=re.IGNORECASE)
+        else:
+            doc = f"<!doctype html><html><head>{base_tag}</head><body>{doc}</body></html>"
+    return doc
+
+
+def _run_chrome_html_file_to_pdf(
+    chrome: str,
+    html_text: str,
+    target_output: Path,
+    *,
+    disable_js: bool = False,
+    host_resolver_rules: str | None = None,
+    html_filename: str = "page.html",
+) -> None:
+    """Render a local temporary HTML file to PDF inside an isolated writable Chrome profile."""
+    with tempfile.TemporaryDirectory(prefix="paperplane-html-to-pdf-") as profile_dir:
+        profile_path = Path(profile_dir)
+        html_path = profile_path / html_filename
+        html_path.write_text(html_text, encoding="utf-8")
+        chrome_env = os.environ.copy()
+        chrome_env.update({
+            "HOME": profile_dir,
+            "XDG_CONFIG_HOME": str(profile_path / "config"),
+            "XDG_CACHE_HOME": str(profile_path / "cache"),
+        })
+        command = [
+            chrome,
+            "--headless=new",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--disable-translate",
+            "--disable-dev-shm-usage",
+        ]
+        if disable_js:
+            command.append("--disable-javascript")
+        if host_resolver_rules:
+            command.append(f"--host-resolver-rules={host_resolver_rules}")
+        command.extend([
+            f"--user-data-dir={profile_dir}",
+            f"--print-to-pdf={target_output}",
+            html_path.as_uri(),
+        ])
+        subprocess.run(command, check=True, timeout=60, env=chrome_env)
+
+
 def html_to_pdf(url_or_content: str, output: Path, is_url: bool = True) -> Path:
     """Renders an HTML URL or raw HTML content into a PDF using Headless Chrome with SSRF guards."""
     chrome = find_chrome_executable()
@@ -788,73 +952,61 @@ def html_to_pdf(url_or_content: str, output: Path, is_url: bool = True) -> Path:
             if "forbidden" in reason.lower() or "private/internal" in reason.lower() or "metadata" in reason.lower():
                 raise ValueError("This address is not allowed (private or internal network). Enter a public HTTP or HTTPS URL.")
             raise ValueError(f"Security Guard: {reason}")
-        if chrome:
-            # Each worker needs a private writable Chrome profile. The image
-            # starts the app as an unprivileged user, so Chromium's default
-            # profile may point at an unwritable /root path. A unique profile
-            # also prevents concurrent URL-to-PDF jobs from colliding.
-            with tempfile.TemporaryDirectory(prefix="paperplane-html-to-pdf-") as profile_dir:
-                chrome_env = os.environ.copy()
-                chrome_env.update({
-                    "HOME": profile_dir,
-                    "XDG_CONFIG_HOME": str(Path(profile_dir) / "config"),
-                    "XDG_CACHE_HOME": str(Path(profile_dir) / "cache"),
-                })
-                subprocess.run(
-                    [
-                        chrome,
-                        "--headless=new",
-                        "--disable-gpu",
-                        "--no-sandbox",
-                        "--no-first-run",
-                        "--no-default-browser-check",
-                        "--disable-extensions",
-                        "--disable-background-networking",
-                        "--disable-sync",
-                        "--disable-translate",
-                        "--disable-dev-shm-usage",
-                        f"--user-data-dir={profile_dir}",
-                        f"--print-to-pdf={output}",
-                        url_or_content,
-                    ],
-                    check=True, timeout=60, env=chrome_env
-                )
-            return output
-        raise ValueError("Headless browser is required for rendering web URLs.")
+        if not chrome:
+            raise ValueError("Headless browser is required for rendering web URLs.")
+
+        meta: dict[str, str] = {}
+        try:
+            raw_html, content_type = safe_fetch_url(
+                url_or_content,
+                max_size=15 * 1024 * 1024,
+                timeout=20,
+                response_metadata=meta,
+            )
+        except RemoteFetchHTTPError as err:
+            raise ValueError(f"Webpage fetch failed with HTTP {err.status_code}.") from err
+        except ValueError as err:
+            msg = str(err)
+            lowered = msg.lower()
+            if "forbidden" in lowered or "private/internal" in lowered or "metadata" in lowered or "redirect blocked" in lowered:
+                raise ValueError("This address is not allowed (private or internal network). Enter a public HTTP or HTTPS URL.") from err
+            raise
+
+        final_url = meta.get("final_url") or url_or_content
+        safe_final, final_reason = is_safe_url(final_url)
+        if not safe_final:
+            raise ValueError(f"This address is not allowed (private or internal network): {final_reason}")
+
+        parsed_final = urllib.parse.urlsplit(final_url)
+        final_host = (parsed_final.hostname or "").strip().lower()
+        final_port = parsed_final.port or (443 if parsed_final.scheme == "https" else 80)
+        try:
+            pinned_ips = _resolve_public_host_ips(final_host, final_port)
+        except ValueError as err:
+            raise ValueError("This address is not allowed (private or internal network). Enter a public HTTP or HTTPS URL.") from err
+
+        ct_lower = (content_type or "").split(";", 1)[0].strip().lower()
+        if ct_lower and ("html" not in ct_lower and not ct_lower.startswith("text/")):
+            raise ValueError(f"Expected an HTML webpage, got {ct_lower}.")
+
+        prepared_html = _prepare_safe_html_for_chrome(raw_html, content_type, final_url)
+        resolver_rule = f"MAP {final_host} {pinned_ips[0]}, MAP * ~NOTFOUND"
+        _run_chrome_html_file_to_pdf(
+            chrome,
+            prepared_html,
+            output,
+            disable_js=True,
+            host_resolver_rules=resolver_rule,
+            html_filename="source.html",
+        )
+        return output
     else:
         # Raw HTML content
         if chrome:
             temp_dir = Path(tempfile.mkdtemp())
-            temp_html = temp_dir / "snippet.html"
             temp_pdf = temp_dir / "output.pdf"
-            profile_dir = temp_dir / "chrome-profile"
-            temp_html.write_text(url_or_content, encoding="utf-8")
             try:
-                chrome_env = os.environ.copy()
-                chrome_env.update({
-                    "HOME": str(profile_dir),
-                    "XDG_CONFIG_HOME": str(profile_dir / "config"),
-                    "XDG_CACHE_HOME": str(profile_dir / "cache"),
-                })
-                subprocess.run(
-                    [
-                        chrome,
-                        "--headless=new",
-                        "--disable-gpu",
-                        "--no-sandbox",
-                        "--no-first-run",
-                        "--no-default-browser-check",
-                        "--disable-extensions",
-                        "--disable-background-networking",
-                        "--disable-sync",
-                        "--disable-translate",
-                        "--disable-dev-shm-usage",
-                        f"--user-data-dir={profile_dir}",
-                        f"--print-to-pdf={temp_pdf}",
-                        str(temp_html),
-                    ],
-                    check=True, timeout=60, env=chrome_env
-                )
+                _run_chrome_html_file_to_pdf(chrome, url_or_content, temp_pdf, html_filename="snippet.html")
                 if temp_pdf.exists() and temp_pdf.stat().st_size > 0:
                     shutil.move(str(temp_pdf), str(output))
                     return output
@@ -2965,42 +3117,57 @@ def compress_photo(
     target_kb: int | None = None,
     quality: int = 75,
 ) -> Path:
-    """Compresses an image file (JPG, PNG, WebP) to target KB or quality percentage."""
+    """Compresses an image file (JPG, PNG, WebP) to target KB or quality percentage while preserving requested extension."""
     out_p = Path(output)
+    req_ext = out_p.suffix.lower()
+    src_ext = Path(source).suffix.lower()
+    allowed_exts = {".jpg", ".jpeg", ".png", ".webp"}
+    chosen_ext = req_ext if req_ext in allowed_exts else (src_ext if src_ext in allowed_exts else ".jpg")
+    out_file = out_p.with_suffix(chosen_ext)
+    fmt = "PNG" if chosen_ext == ".png" else ("WEBP" if chosen_ext == ".webp" else "JPEG")
+
     with Image.open(str(source)) as img:
-        rgb_img = img.convert("RGB")
-        out_file = out_p.with_suffix(".jpg")
-        
+        base_img = img if (fmt in ("PNG", "WEBP") and img.mode in ("RGB", "RGBA")) else img.convert("RGB")
         if target_kb and int(target_kb) > 0:
             target_bytes = int(target_kb) * 1024
-            candidate = rgb_img
+            candidate = base_img
             best_data = None
             for _ in range(32):
-                low_q, high_q = 10, 95
                 scale_best = None
-                smallest_quality = None
-                while low_q <= high_q:
-                    mid_q = (low_q + high_q) // 2
-                    buf = io.BytesIO()
-                    candidate.save(buf, format="JPEG", quality=mid_q, optimize=True)
-                    data = buf.getvalue()
-                    if mid_q == 10:
-                        smallest_quality = data
-                    if len(data) > target_bytes:
-                        high_q = mid_q - 1
-                    else:
-                        scale_best = data
-                        low_q = mid_q + 1
+                smallest_bytes = None
+                if fmt == "PNG":
+                    for colors in (None, 256, 128, 64, 32):
+                        buf = io.BytesIO()
+                        sample = candidate if colors is None else candidate.convert("RGB").quantize(colors=colors, method=Image.Quantize.MEDIANCUT)
+                        sample.save(buf, format="PNG", optimize=True)
+                        data = buf.getvalue()
+                        smallest_bytes = data
+                        if len(data) <= target_bytes:
+                            scale_best = data
+                            break
+                else:
+                    low_q, high_q = 10, 95
+                    while low_q <= high_q:
+                        mid_q = (low_q + high_q) // 2
+                        buf = io.BytesIO()
+                        candidate.save(buf, format=fmt, quality=mid_q, optimize=True)
+                        data = buf.getvalue()
+                        if mid_q == 10:
+                            smallest_bytes = data
+                        if len(data) > target_bytes:
+                            high_q = mid_q - 1
+                        else:
+                            scale_best = data
+                            low_q = mid_q + 1
                 if scale_best is not None:
                     best_data = scale_best
                     break
 
-                # A quality-only search cannot meet the requested size. Reduce
-                # dimensions proportionally and retry instead of silently
-                # returning a JPEG that exceeds the user's target.
+                # A quality/palette search cannot meet the requested size. Reduce
+                # dimensions proportionally and retry instead of silently exceeding target.
                 if candidate.width <= 1 and candidate.height <= 1:
                     break
-                min_quality_bytes = len(smallest_quality or b"")
+                min_quality_bytes = len(smallest_bytes or b"")
                 scale = min(0.85, (target_bytes / max(min_quality_bytes, 1)) ** 0.5 * 0.9)
                 scale = max(0.25, scale)
                 next_size = (max(1, int(candidate.width * scale)), max(1, int(candidate.height * scale)))
@@ -3013,7 +3180,8 @@ def compress_photo(
             out_file.write_bytes(best_data)
         else:
             q = max(10, min(100, int(quality or 75)))
-            rgb_img.save(str(out_file), format="JPEG", quality=q, optimize=True)
+            save_img = base_img if fmt != "PNG" or q >= 75 else base_img.convert("RGB").quantize(colors=128)
+            save_img.save(str(out_file), format=fmt, quality=q, optimize=True)
         return out_file
 
 
@@ -3028,9 +3196,11 @@ def resize_photo(
     if not any(value and int(value) > 0 for value in (width, height, scale_percent)):
         raise ValueError("Enter a width, height, or scale percentage.")
     out_p = Path(output)
+    req_ext = out_p.suffix.lower()
+    src_ext = Path(source).suffix.lower()
     with Image.open(str(source)) as img:
         orig_w, orig_h = img.size
-        
+
         if scale_percent and int(scale_percent) > 0:
             new_w = max(1, int(orig_w * (int(scale_percent) / 100.0)))
             new_h = max(1, int(orig_h * (int(scale_percent) / 100.0)))
@@ -3046,8 +3216,15 @@ def resize_photo(
         else:
             new_w, new_h = orig_w, orig_h
 
-        fmt = img.format if img.format in ("PNG", "WEBP") else "JPEG"
-        suffix = f".{fmt.lower()}"
+        allowed_exts = {".jpg", ".jpeg", ".png", ".webp"}
+        if req_ext in allowed_exts:
+            suffix = req_ext
+        elif src_ext in allowed_exts:
+            suffix = src_ext
+        else:
+            src_fmt = img.format if img.format in ("PNG", "WEBP") else "JPEG"
+            suffix = f".{src_fmt.lower()}"
+        fmt = "PNG" if suffix == ".png" else ("WEBP" if suffix == ".webp" else "JPEG")
         out_file = out_p.with_suffix(suffix)
 
         if fmt == "JPEG" and img.mode in ("RGBA", "P"):
@@ -3183,6 +3360,80 @@ def apply_image_watermark(source: Path, output: Path, watermark_img_path: Path |
         doc.close()
 
 
+def search_page_rects(page, term: str) -> list[fitz.Rect]:
+    """Search a page for ``term``, falling back to cross-line dehyphenated word matching."""
+    search_text = str(term or "").strip()
+    if not search_text:
+        return []
+    flags = getattr(fitz, "TEXT_DEHYPHENATE", 0)
+    rectangles = page.search_for(search_text, flags=flags)
+    if rectangles:
+        return list(rectangles)
+    normalized = re.sub(r"\s+", " ", search_text).strip()
+    if normalized != search_text:
+        rectangles = page.search_for(normalized, flags=flags)
+        if rectangles:
+            return list(rectangles)
+
+    words = page.get_text("words") or []
+    if not words:
+        return []
+
+    units: list[tuple[str, list[fitz.Rect]]] = []
+    idx = 0
+    total_words = len(words)
+    while idx < total_words:
+        w = words[idx]
+        text = str(w[4] or "")
+        rects = [fitz.Rect(w[:4])]
+        blk, ln = w[5], w[6]
+        while (
+            text.endswith("-")
+            and len(text) > 1
+            and not text.endswith("--")
+            and idx + 1 < total_words
+        ):
+            nxt = words[idx + 1]
+            if (nxt[5], nxt[6]) == (blk, ln):
+                break
+            nxt_text = str(nxt[4] or "")
+            if not nxt_text or nxt_text.startswith("-"):
+                break
+            text = text[:-1] + nxt_text
+            rects.append(fitz.Rect(nxt[:4]))
+            blk, ln = nxt[5], nxt[6]
+            idx += 1
+        units.append((text, rects))
+        idx += 1
+
+    stream_parts: list[str] = []
+    span_rects: list[tuple[int, int, list[fitz.Rect]]] = []
+    cursor = 0
+    for unit_text, unit_rects in units:
+        if cursor > 0:
+            stream_parts.append(" ")
+            cursor += 1
+        lowered = unit_text.lower()
+        start = cursor
+        cursor += len(lowered)
+        stream_parts.append(lowered)
+        span_rects.append((start, cursor, unit_rects))
+    joined = "".join(stream_parts)
+    query_lower = normalized.lower()
+    matched: list[fitz.Rect] = []
+    search_pos = 0
+    while query_lower:
+        hit = joined.find(query_lower, search_pos)
+        if hit == -1:
+            break
+        hit_end = hit + len(query_lower)
+        for u_start, u_end, u_rects in span_rects:
+            if u_end > hit and u_start < hit_end:
+                matched.extend(u_rects)
+        search_pos = hit + 1
+    return matched
+
+
 def annotate_pdf(source: Path, output: Path | list[dict], annotations: list[dict] | Path | None = None) -> Path:
     """
     Applies standard PDF annotations (Highlight, Underline, StrikeOut, Rect, Circle, Text Box, Sticky Note).
@@ -3215,12 +3466,7 @@ def annotate_pdf(source: Path, output: Path | list[dict], annotations: list[dict
             if atype in {"highlight", "underline", "strikeout"}:
                 search_text = str(ann.get("text", "")).strip()
                 if search_text:
-                    flags = getattr(fitz, "TEXT_DEHYPHENATE", 0)
-                    rectangles = page.search_for(search_text, flags=flags)
-                    if not rectangles:
-                        normalized = re.sub(r"\s+", " ", search_text).strip()
-                        if normalized != search_text:
-                            rectangles = page.search_for(normalized, flags=flags)
+                    rectangles = search_page_rects(page, search_text)
                     if not rectangles:
                         raise ValueError(f'The text "{search_text}" was not found on page {page_num + 1}.')
                 else:

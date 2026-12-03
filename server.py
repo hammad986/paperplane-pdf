@@ -67,7 +67,7 @@ from config import (
     EXAM_PASS_PRICE_INR, STUDENT_PRO_PRICE_INR, STUDENT_ANNUAL_PRICE_INR, CYBER_CAFE_PRICE_INR,
     TRUSTED_HOSTS,
     ALLOW_BILLING_SIMULATION, ALLOW_TEST_PAYMENTS, ENVIRONMENT, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, SECURE_COOKIES, COOKIE_SAMESITE,
-    SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_FROM, SMTP_USE_TLS,
+    SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_FROM, SMTP_USE_TLS, SUPPORT_EMAIL,
     AGENTROUTER_API_KEY, AGENTROUTER_BASE_URL, AGENTROUTER_MODEL,
     FREE_API_CALLS_PER_DAY, FREE_AI_CALLS_PER_DAY, FREE_MAX_FILE_SIZE_MB, FREE_CONCURRENT_JOBS,
     PAPERPLANE_PUBLIC_URL,
@@ -76,6 +76,7 @@ from config import (
     CLEANUP_INTERVAL_SECONDS, EMERGENCY_DISK_FREE_PERCENT,
     EMERGENCY_DISK_FREE_BYTES, EMERGENCY_JOB_AGE_SECONDS
 )
+import email_service
 import threading
 from persistence import (
     authenticate, consume_rate_limit, create_api_key, create_job as persist_job,
@@ -116,6 +117,7 @@ from email_service import (
     send_admin_unlock_otp,
     send_admin_lockout_alert,
     send_support_ticket_alert,
+    send_support_reply_email,
 )
 try:
     from google.oauth2 import id_token as google_id_token
@@ -460,13 +462,14 @@ def _should_disable_docs(environment: str, configured_enable: str | None = None)
 DISABLE_DOCS = _should_disable_docs(ENVIRONMENT)
 app = FastAPI(
     title="Paperplane PDF Enterprise API",
-    version=os.getenv("PAPERPLANE_RELEASE_VERSION", "2.0.0").strip() or "2.0.0",
+    version=os.getenv("PAPERPLANE_RELEASE_VERSION", "1.0.0").strip() or "1.0.0",
     docs_url=None if DISABLE_DOCS else "/api-docs",
     redoc_url=None if DISABLE_DOCS else "/redoc",
     openapi_url=None if DISABLE_DOCS else "/openapi.json",
     servers=[{"url": PAPERPLANE_PUBLIC_URL or "/", "description": "Primary Server"}] if PAPERPLANE_PUBLIC_URL else None,
 )
 init_db()
+email_service.validate_production_sender()
 _admin_secret_fingerprint = hashlib.sha256(
     f"{ADMIN_SECRET_KEY}:{ADMIN_SECRET_CODE}".encode("utf-8")
 ).hexdigest()
@@ -1462,11 +1465,73 @@ WORKSPACE_PAGES = {
     "ai-intelligence": ("AI Document Intelligence", "Work with your PDF using chat, Smart Metadata, and Executive Brief."),
 }
 
-GRIEVANCE_OFFICER_NAME = os.getenv("PAPERPLANE_GRIEVANCE_OFFICER_NAME", "Nodal Grievance Desk, Paperplane PDF").strip()
-GRIEVANCE_OFFICER_EMAIL = os.getenv("PAPERPLANE_GRIEVANCE_OFFICER_EMAIL", "support@paperplane.qd.je").strip()
-GRIEVANCE_OFFICER_PHONE = os.getenv("PAPERPLANE_GRIEVANCE_OFFICER_PHONE", "+91-11-4000-0000 (Support Desk Ext. 102)").strip()
-GRIEVANCE_OFFICER_ADDRESS = os.getenv("PAPERPLANE_GRIEVANCE_OFFICER_ADDRESS", "Paperplane PDF Compliance Desk, New Delhi 110001, India").strip()
+GRIEVANCE_OFFICER_NAME = os.getenv("PAPERPLANE_GRIEVANCE_OFFICER_NAME", "").strip()
+GRIEVANCE_OFFICER_EMAIL = os.getenv("PAPERPLANE_GRIEVANCE_OFFICER_EMAIL", "").strip()
+GRIEVANCE_OFFICER_PHONE = os.getenv("PAPERPLANE_GRIEVANCE_OFFICER_PHONE", "").strip()
+GRIEVANCE_OFFICER_ADDRESS = os.getenv("PAPERPLANE_GRIEVANCE_OFFICER_ADDRESS", "").strip()
 LEGAL_PAGE_SLUGS = {"privacy", "terms", "cookies", "data-deletion", "dmca", "accessibility", "grievance"}
+INFO_PAGES_WITHOUT_WORKFLOW = LEGAL_PAGE_SLUGS | {"about", "contact", "refund", "security", "status", "developers", "reset-password"}
+
+
+def _resolved_support_email() -> str:
+    env_val = os.getenv("SUPPORT_EMAIL", "").strip()
+    if env_val:
+        return env_val
+    return str(getattr(config, "SUPPORT_EMAIL", "") or SUPPORT_EMAIL or "").strip()
+
+
+def _resolved_grievance_details() -> dict[str, str]:
+    return {
+        "name": os.getenv("PAPERPLANE_GRIEVANCE_OFFICER_NAME", GRIEVANCE_OFFICER_NAME).strip(),
+        "email": os.getenv("PAPERPLANE_GRIEVANCE_OFFICER_EMAIL", GRIEVANCE_OFFICER_EMAIL).strip(),
+        "phone": os.getenv("PAPERPLANE_GRIEVANCE_OFFICER_PHONE", GRIEVANCE_OFFICER_PHONE).strip(),
+        "address": os.getenv("PAPERPLANE_GRIEVANCE_OFFICER_ADDRESS", GRIEVANCE_OFFICER_ADDRESS).strip(),
+    }
+
+
+def _support_channel_text() -> str:
+    sup = _resolved_support_email()
+    return sup if sup else "in-app Support Tickets under Settings → Customer Support"
+
+
+def _support_channel_html() -> str:
+    sup = _resolved_support_email()
+    if sup:
+        escaped = html_escape(sup, quote=True)
+        return f'<a href="mailto:{escaped}">{escaped}</a>'
+    return '<a href="/settings">in-app Support Tickets under Settings &rarr; Customer Support</a>'
+
+
+def _support_mailto_strip_html() -> str:
+    sup = _resolved_support_email()
+    if not sup:
+        return '<span id="support-direct-ticket-note">Support requests are handled via the ticket form below.</span>'
+    escaped = html_escape(sup, quote=True)
+    return (
+        f'<span>Direct Email: <a href="mailto:{escaped}?subject=Paperplane%20PDF%20Support" '
+        f'id="support-direct-mailto">{escaped}</a></span>'
+    )
+
+
+def _grievance_details_html() -> str:
+    details = _resolved_grievance_details()
+    items = []
+    if details["name"]:
+        items.append(f'<li><strong>Name / Designation:</strong> {html_escape(details["name"])}</li>')
+    if details["email"]:
+        escaped_email = html_escape(details["email"], quote=True)
+        items.append(f'<li><strong>Email:</strong> <a href="mailto:{escaped_email}">{escaped_email}</a></li>')
+    if details["phone"]:
+        items.append(f'<li><strong>Phone:</strong> {html_escape(details["phone"])}</li>')
+    if details["address"]:
+        items.append(f'<li><strong>Postal Address:</strong> {html_escape(details["address"])}</li>')
+    if not items:
+        return (
+            "<p>Grievance Officer contact details have not been published in environment configuration yet. "
+            "Submit formal DPDP or compliance requests using <strong>Settings &rarr; Customer Support</strong> "
+            "for acknowledgment within 24 hours.</p>"
+        )
+    return "<ul>\n" + "\n".join(f"                    {item}" for item in items) + "\n                  </ul>"
 
 
 SEO_LANDING_PAGES = {
@@ -1536,18 +1601,18 @@ SEO_LANDING_PAGES = {
     },
     "refund": {
         "title": "Refund and Tax Information | Paperplane",
-        "description": "Paperplane billing, GST, and refund terms for Exam Pass, Student & Educator, and All-In-One plans.",
+        "description": "Paperplane INR billing, GST, and limited refund eligibility for Exam Pass, Student & Educator, and All-In-One plans.",
         "heading": "Refund, Tax & Billing Information",
         "category": "Billing",
-        "intro": "Paid subscriptions and single passes are processed via Cashfree in INR with applicable digital service taxes shown at checkout. Contact support@paperplane.qd.je with your order ID for duplicate charges, failed unlocks, or billing disputes reviewed within 5 business days.",
+        "intro": "Paid plans and Exam Passes are purchased in INR via Cashfree as one-time payments with applicable taxes shown at checkout and do not auto-renew. Completed orders are non-refundable once unlocked, except for verified duplicate charges, accidental double payments, or verified technical failures where the purchased plan could not be activated. Submit your Cashfree order ID within 7 days via %%SUPPORT_CHANNEL%% for review within 5 business days.",
         "related": ("protect", "sign", "metadata", "redact"),
     },
     "contact": {
         "title": "Contact Paperplane Support | Paperplane",
-        "description": "Contact Paperplane support via support@paperplane.qd.je or in-app Support Tickets.",
+        "description": "Contact Paperplane support via in-app Support Tickets or configured support email.",
         "heading": "Contact Paperplane Support",
         "category": "Support",
-        "intro": "Email support@paperplane.qd.je or submit an in-app ticket under Settings -> Customer Support with a clear description and, for billing inquiries, your order ID. Support responses target 2 business days.",
+        "intro": "Submit an in-app ticket under Settings -> Customer Support (or write to %%SUPPORT_CHANNEL%%) with a clear description and, for billing inquiries, your order ID. Support responses target 2 business days.",
         "related": ("ai_chat", "summarize", "translate", "ocr"),
     },
     "cookies": {
@@ -1563,7 +1628,7 @@ SEO_LANDING_PAGES = {
         "description": "Delete your Paperplane account immediately from Settings or verify how temporary uploaded PDFs and AI job files expire automatically.",
         "heading": "Data Deletion & Account Removal",
         "category": "Compliance",
-        "intro": "Delete your account anytime inside Settings -> Delete My Account to remove sessions, API keys, tickets, and temporary files, or email support@paperplane.qd.je for manual verification.",
+        "intro": "Delete your account anytime inside Settings -> Delete My Account to remove sessions, API keys, tickets, and temporary files, or reach out via %%SUPPORT_CHANNEL%% for manual verification.",
         "related": ("protect", "unlock", "redact", "mask_aadhaar"),
     },
     "dmca": {
@@ -1571,7 +1636,7 @@ SEO_LANDING_PAGES = {
         "description": "Submit copyright infringement notices or counter-notices for Paperplane PDF services under applicable copyright law.",
         "heading": "DMCA & Copyright Policy",
         "category": "Compliance",
-        "intro": "Send copyright takedown notices containing URL/job identifiers, proof of ownership, and signature to support@paperplane.qd.je (Attn: Copyright & DMCA Desk).",
+        "intro": "Send copyright takedown notices containing URL/job identifiers, proof of ownership, and signature via %%SUPPORT_CHANNEL%% (Attn: Copyright & DMCA Desk).",
         "related": ("protect", "watermark", "sign", "redact"),
     },
     "accessibility": {
@@ -1579,7 +1644,7 @@ SEO_LANDING_PAGES = {
         "description": "Read Paperplane PDF's WCAG 2.1 AA accessibility goals, keyboard navigation support, and how to report assistive technology barriers.",
         "heading": "Accessibility Statement",
         "category": "Compliance",
-        "intro": "Paperplane targets WCAG 2.1 AA keyboard navigation, screen-reader landmarks, and high-contrast themes. Report any barrier to support@paperplane.qd.je.",
+        "intro": "Paperplane targets WCAG 2.1 AA keyboard navigation, screen-reader landmarks, and high-contrast themes. Report any barrier via %%SUPPORT_CHANNEL%%.",
         "related": ("edit", "forms", "ocr", "pdf_to_text"),
     },
     "grievance": {
@@ -1587,7 +1652,7 @@ SEO_LANDING_PAGES = {
         "description": "DPDP Act and IT Rules Grievance Officer contact details, escalation channel, and resolution timeline for Paperplane PDF.",
         "heading": "Grievance Officer & Nodal Contact",
         "category": "Compliance",
-        "intro": f"Grievance Officer: {GRIEVANCE_OFFICER_NAME} ({GRIEVANCE_OFFICER_EMAIL}, {GRIEVANCE_OFFICER_PHONE}, {GRIEVANCE_OFFICER_ADDRESS}). Complaints are acknowledged within 24 hours and resolved within 15 days under IT Rules & DPDP obligations.",
+        "intro": "%%GRIEVANCE_INTRO%%",
         "related": ("protect", "redact", "mask_aadhaar", "sign"),
     },
     "status": {
@@ -1595,7 +1660,7 @@ SEO_LANDING_PAGES = {
         "description": "Live Paperplane service health status reported from /api/health.",
         "heading": "Paperplane Service Status",
         "category": "Service status",
-        "intro": "Live health telemetry below is read directly from /api/health. No live uptime monitor or third-party incident feed is connected yet; contact support@paperplane.qd.je to report a service issue.",
+        "intro": "Live health telemetry below is read directly from /api/health. No live uptime monitor or third-party incident feed is connected yet; use %%SUPPORT_CHANNEL%% to report a service issue.",
         "related": ("merge", "compress", "repair", "ocr"),
     },
     "reset-password": {
@@ -1682,10 +1747,20 @@ def seo_page_context(operation: str | None, landing_slug: str | None = None) -> 
         return context
 
     if landing_slug:
-        landing = SEO_LANDING_PAGES[landing_slug]
+        landing = dict(SEO_LANDING_PAGES[landing_slug])
+        details = _resolved_grievance_details()
+        populated_parts = [v for k in ("name", "email", "phone", "address") if (v := details[k])]
+        grievance_intro = (
+            f"Grievance Officer: {', '.join(populated_parts)}. Complaints are acknowledged within 24 hours and resolved within 15 days under IT Rules & DPDP obligations."
+            if populated_parts
+            else "Grievance Officer contact details are managed via deployment configuration. Submit formal complaints via in-app Support Tickets under Settings -> Customer Support for acknowledgment within 24 hours and review within 15 business days."
+        )
+        intro_text = landing["intro"].replace("%%SUPPORT_CHANNEL%%", _support_channel_text()).replace("%%GRIEVANCE_INTRO%%", grievance_intro)
         how_to = (
             ("Check your platform's app availability", "Join the waitlist for release updates", "Use Paperplane in your browser while apps are pending")
             if landing_slug in {"download", "apps"}
+            else ()
+            if landing_slug in INFO_PAGES_WITHOUT_WORKFLOW
             else ("Choose the workflow for your task", "Follow the controls shown in that workspace", "Review the result or information provided")
         )
         return {
@@ -1693,7 +1768,7 @@ def seo_page_context(operation: str | None, landing_slug: str | None = None) -> 
             "description": landing["description"],
             "heading": landing["heading"],
             "category": landing["category"],
-            "intro": landing["intro"],
+            "intro": intro_text,
             "operation": None,
             "slug": landing_slug,
             "related": landing["related"],
@@ -1722,7 +1797,7 @@ def seo_page_context(operation: str | None, landing_slug: str | None = None) -> 
                 ("Does Paperplane work on phones?", "Yes. The public web workspace is responsive and uses touch-sized controls on mobile browsers."),
                 ("Where can I check plan prices and usage limits?", "Pricing lists current plan prices. File-size and usage limits depend on your account and the tool; check the limit shown in the workspace before starting a job."),
                 ("Where can I find refund information?", "Review our published Refund and Tax Information page alongside your plan terms before paying."),
-                ("How do I report a problem or contact the team?", "Use our Feedback form or Support Tickets in Settings, or email support@paperplane.qd.je to report an issue."),
+                ("How do I report a problem or contact the team?", f"Use our Feedback form or reach out via {_support_channel_text()} to report an issue."),
             ),
         }
 
@@ -1867,17 +1942,20 @@ def render_seo_content(context: dict) -> str:
             "Review any result or account information before leaving the page.",
         )
 
+    howto_html = ""
+    if context.get("how_to"):
+        howto_html = f"""
+        <div class="seo-howto-grid">
+          {''.join(f'<article class="seo-howto-step"><span>{index:02d}</span><h3>{html_escape(step)}</h3><p>{html_escape(step_details[index - 1] if index - 1 < len(step_details) else "Follow the on-screen steps to complete this action.")}</p></article>' for index, step in enumerate(context['how_to'], 1))}
+        </div>"""
+
     return f"""
     <section class="seo-content" aria-labelledby="seo-page-heading">
       <div class="seo-content-inner">
         <div class="seo-eyebrow">{html_escape(context['category'])} · privacy-first workflow</div>
         <h2 id="seo-page-heading">{html_escape(context['heading'])}</h2>
         <p class="seo-lede">{html_escape(context['intro'])}</p>
-
-        <div class="seo-howto-grid">
-          {''.join(f'<article class="seo-howto-step"><span>{index:02d}</span><h3>{html_escape(step)}</h3><p>{html_escape(step_details[index - 1] if index - 1 < len(step_details) else "Follow the on-screen steps to complete this action.")}</p></article>' for index, step in enumerate(context['how_to'], 1))}
-        </div>
-
+{howto_html}
         <p class="seo-limits-link"><a href="/pricing#pricing-limits-table">View per-tool file-size, batch, page, and daily-use limits on Pricing</a></p>
         <div class="seo-faq"><h3>Frequently asked questions</h3>{faq_html}</div>
         <nav class="seo-related" aria-label="Related PDF tools"><strong>Related tools</strong>{related_html}</nav>
@@ -1893,40 +1971,45 @@ def render_web_page(request: Request, operation: str | None = None, landing_slug
     canonical_url = f"{site_url}{canonical_path}"
     description = html_escape(context["description"], quote=True)
     title = html_escape(context["title"], quote=True)
+    json_graph = [
+        {
+            "@type": "SoftwareApplication",
+            "name": f"Paperplane PDF — {context['heading']}",
+            "applicationCategory": "BusinessApplication",
+            "applicationSubCategory": context["category"],
+            "operatingSystem": "Web",
+            "url": canonical_url,
+            "description": context["description"],
+            "offers": {"@type": "Offer", "price": "0", "priceCurrency": "INR"},
+        },
+        {
+            "@type": "FAQPage",
+            "mainEntity": [
+                {
+                    "@type": "Question",
+                    "name": question,
+                    "acceptedAnswer": {"@type": "Answer", "text": answer},
+                }
+                for question, answer in context["faqs"]
+            ],
+        },
+    ]
+    if context.get("how_to"):
+        json_graph.insert(
+            1,
+            {
+                "@type": "HowTo",
+                "name": f"How to use {context['heading']}",
+                "step": [
+                    {"@type": "HowToStep", "position": index, "name": step, "text": step}
+                    for index, step in enumerate(context["how_to"], 1)
+                ],
+            },
+        )
     json_ld = json.dumps(
         {
             "@context": "https://schema.org",
-            "@graph": [
-                {
-                    "@type": "SoftwareApplication",
-                    "name": f"Paperplane PDF — {context['heading']}",
-                    "applicationCategory": "BusinessApplication",
-                    "applicationSubCategory": context["category"],
-                    "operatingSystem": "Web",
-                    "url": canonical_url,
-                    "description": context["description"],
-                    "offers": {"@type": "Offer", "price": "0", "priceCurrency": "INR"},
-                },
-                {
-                    "@type": "HowTo",
-                    "name": f"How to use {context['heading']}",
-                    "step": [
-                        {"@type": "HowToStep", "position": index, "name": step, "text": step}
-                        for index, step in enumerate(context["how_to"], 1)
-                    ],
-                },
-                {
-                    "@type": "FAQPage",
-                    "mainEntity": [
-                        {
-                            "@type": "Question",
-                            "name": question,
-                            "acceptedAnswer": {"@type": "Answer", "text": answer},
-                        }
-                        for question, answer in context["faqs"]
-                    ],
-                },
-            ],
+            "@graph": json_graph,
         },
         ensure_ascii=False,
     ).replace("</", "<\\/")
@@ -1958,10 +2041,10 @@ def render_web_page(request: Request, operation: str | None = None, landing_slug
         "%%PREMIUM_MB%%": plan_limits["exam_pass_max_file_size_mb"],
         "%%PRO_MB%%": plan_limits["pro_max_file_size_mb"],
         "%%BATCH_FILES%%": plan_limits["max_batch_files"],
-        "%%GRIEVANCE_NAME%%": html_escape(GRIEVANCE_OFFICER_NAME),
-        "%%GRIEVANCE_EMAIL%%": html_escape(GRIEVANCE_OFFICER_EMAIL),
-        "%%GRIEVANCE_PHONE%%": html_escape(GRIEVANCE_OFFICER_PHONE),
-        "%%GRIEVANCE_ADDRESS%%": html_escape(GRIEVANCE_OFFICER_ADDRESS),
+        "%%SUPPORT_CHANNEL_HTML%%": _support_channel_html(),
+        "%%SUPPORT_MAILTO_STRIP%%": _support_mailto_strip_html(),
+        "%%GRIEVANCE_DETAILS_HTML%%": _grievance_details_html(),
+        "%%CANONICAL_ORIGIN%%": html_escape(site_url.rstrip("/"), quote=True),
     }.items():
         html = html.replace(token, str(value))
     if DISABLE_DOCS:
@@ -2061,7 +2144,7 @@ def render_web_page(request: Request, operation: str | None = None, landing_slug
                 "compare": "Exactly two PDFs per run",
                 "photo_merge": "Merge 2–12 photos per run",
             }.get(operation, "One file per run")
-            hint = (f"Guests: up to {plan_limits['guest_max_file_size_mb']} MB per file. Signed-in Free and recurring paid plans have no plan-specific file cap, "
+            hint = (f"Guests: up to {plan_limits['guest_max_file_size_mb']} MB per file. Signed-in Free and one-time paid plans have no plan-specific file cap, "
                     f"within the {plan_limits['platform_max_file_size_mb']} MB service maximum. Exam Pass: up to {plan_limits['exam_pass_max_file_size_mb']} MB. {batch}.")
         html = html.replace(
             '<small id="file-hint">PDF tools · file size and batch limits are shown for the selected tool</small>',
@@ -2492,7 +2575,7 @@ def plan_limits_payload(tier: str | None = None, authenticated: bool = False) ->
 def upload_limit_bytes_for_tier(tier: str | None, authenticated: bool = False) -> int:
     """Return the tier cap, always bounded by the configured platform maximum.
 
-    Guest uploads retain a 50 MiB cap. Signed-in Free users and recurring paid
+    Guest uploads retain a 50 MiB cap. Signed-in Free users and one-time paid
     plans have no additional plan-level file cap. The time-limited Exam Pass is
     the Premium Pack and is capped at 500 MiB. MAX_FILE_SIZE remains the hard
     infrastructure safety ceiling, so "unlimited" never means unbounded input.
@@ -3022,13 +3105,21 @@ def process(operation: str, inputs: list[Path], options: dict, output_dir: Path)
     if operation == "photo_compress":
         target_kb = _safe_int(options.get("target_kb"), 100)
         quality = _safe_int(options.get("quality"), 75)
-        return converters.compress_photo(source, output, target_kb=target_kb, quality=quality)
+        raw_orig = str(options.get("_original_filename") or (source.name if source else "")).strip()
+        src_ext = Path(raw_orig).suffix.lower() if raw_orig else ""
+        keep_ext = src_ext if src_ext in {".jpg", ".jpeg", ".png", ".webp"} else ".jpg"
+        photo_out = output_dir / f"{stem}_compress{keep_ext}"
+        return converters.compress_photo(source, photo_out, target_kb=target_kb, quality=quality)
 
     if operation == "photo_resize":
         width = _safe_int(options.get("width"), 0) or None
         height = _safe_int(options.get("height"), 0) or None
         scale_percent = _safe_int(options.get("scale_percent"), 0) or None
-        return converters.resize_photo(source, output, width=width, height=height, scale_percent=scale_percent)
+        raw_orig = str(options.get("_original_filename") or (source.name if source else "")).strip()
+        src_ext = Path(raw_orig).suffix.lower() if raw_orig else ""
+        keep_ext = src_ext if src_ext in {".jpg", ".jpeg", ".png", ".webp"} else ".jpg"
+        photo_out = output_dir / f"{stem}_resize{keep_ext}"
+        return converters.resize_photo(source, photo_out, width=width, height=height, scale_percent=scale_percent)
 
     if operation == "photo_merge":
         layout = str(options.get("layout", "vertical")).lower()
@@ -3274,14 +3365,9 @@ def process(operation: str, inputs: list[Path], options: dict, output_dir: Path)
             if not terms:
                 raise ValueError("Enter at least one term to redact.")
             matches = 0
-            flags = getattr(fitz, "TEXT_DEHYPHENATE", 0)
             for page in document:
                 for term in terms:
-                    rects = page.search_for(term, flags=flags)
-                    if not rects:
-                        normalized_term = re.sub(r"\s+", " ", term).strip()
-                        if normalized_term != term:
-                            rects = page.search_for(normalized_term, flags=flags)
+                    rects = converters.search_page_rects(page, term)
                     for rect in rects:
                         page.add_redact_annot(rect, fill=(0, 0, 0))
                         matches += 1
@@ -3585,7 +3671,7 @@ def process(operation: str, inputs: list[Path], options: dict, output_dir: Path)
 
 def translation_ai_available() -> bool:
     """Translations require the configured upstream model; local fallback must not masquerade as translation."""
-    return not ai_engine.AI_KILL_SWITCH and bool(ai_engine._current_bluesminds_api_key())
+    return not ai_engine.AI_KILL_SWITCH and ai_engine._has_configured_ai_key()
 
 
 def translation_failure_response(error: RuntimeError) -> tuple[int, str, dict[str, str]]:
@@ -3626,7 +3712,7 @@ def translation_failure_response(error: RuntimeError) -> tuple[int, str, dict[st
 def get_operations():
     chrome_ok = bool(converters.find_chrome_executable())
     tesseract_ok = bool(shutil.which("tesseract"))
-    ai_ok = not ai_engine.AI_KILL_SWITCH and bool(ai_engine._current_bluesminds_api_key())
+    ai_ok = not ai_engine.AI_KILL_SWITCH and bool(ai_engine._has_configured_ai_key())
     translation_ai_ok = translation_ai_available()
 
     result = {}
@@ -3678,7 +3764,7 @@ def get_seo_operation(operation: str):
 
 @app.get("/api/integrations")
 def get_integrations():
-    ai_ok = not ai_engine.AI_KILL_SWITCH and bool(ai_engine._current_bluesminds_api_key())
+    ai_ok = not ai_engine.AI_KILL_SWITCH and bool(ai_engine._has_configured_ai_key())
     return {
         "ai": ai_ok,
         "ai_status": "connected" if ai_ok else "not_configured",
@@ -3693,28 +3779,45 @@ def get_integrations():
     }
 
 
+def _configured_uvicorn_workers() -> int:
+    try:
+        raw = int(os.getenv("PAPERPLANE_WORKERS", "4"))
+    except ValueError:
+        raw = 4
+    return 1 if os.name == "nt" else max(1, raw)
+
+
 @app.get("/api/health")
 def health():
     return {
         "status": "ok",
         "service": "paperplane-pdf",
-        "version": "2.0.0",
+        "version": app.version,
         "auth_required": REQUIRE_AUTH,
-        "workers": executor._max_workers,
+        "workers": _configured_uvicorn_workers(),
         "max_file_size_mb": MAX_FILE_SIZE // (1024 * 1024),
         "job_ttl_hours": JOB_TTL_SECONDS // 3600
     }
 
 
 @app.post("/api/system/cleanup", include_in_schema=False)
-def trigger_system_cleanup(request: Request, user_id: str | None = Depends(current_user)):
-    """Queue an administrative cleanup without doing disk work in the request."""
-    if not user_id:
+def trigger_system_cleanup(
+    request: Request,
+    user_id: str | None = Depends(current_user),
+    x_admin_session: str = Header(default="", alias="X-Admin-Session"),
+):
+    """Queue an administrative cleanup without doing disk work in the request (superadmin/admin only, ID 554)."""
+    admin_session = get_admin_session(x_admin_session) if x_admin_session else None
+    is_admin_owner_session = bool(admin_session and admin_session.get("email") in ADMIN_OWNER_EMAILS)
+    user = get_user(user_id) if user_id else None
+    if not is_admin_owner_session and not user_id:
         raise HTTPException(401, "Authentication is required to trigger maintenance cleanup.")
-    user = get_user(user_id)
-    if not user or user.get("tier") not in ("pro", "dev", "admin"):
+    user_email = str((user or {}).get("email") or "").strip().lower()
+    user_tier = str((user or {}).get("tier") or "").strip().lower()
+    if not is_admin_owner_session and not (user and (user_tier == "admin" or user_email in ADMIN_OWNER_EMAILS)):
         raise HTTPException(403, "Administrative privileges required.")
-    enforce_rate_limit(f"system_cleanup:{user_id}", limit=5)
+    rate_subject = admin_session["email"] if is_admin_owner_session else user_id
+    enforce_rate_limit(f"system_cleanup:{rate_subject}", limit=5)
     cleanup_requested.set()
     return {
         "status": "queued",
@@ -3785,11 +3888,14 @@ async def register(
         raise HTTPException(400, "Password must be at least 8 characters.")
 
     existing_user = get_user_by_email(clean_email)
-    if existing_user:
-        raise HTTPException(409, "An account with that email already exists.")
+    # Match password-hashing CPU cost before checking/acting on account existence to mitigate timing enumeration (ID 572).
+    salt = secrets.token_hex(16)
+    pw_hash = _password_hash(password, salt)
 
     # Case 1: OTP was submitted to complete registration
     if otp:
+        if existing_user:
+            raise HTTPException(400, "Invalid or expired verification code.")
         enforce_otp_account_lock(clean_email, "signup")
         clean_otp = _normalize_otp_input(otp)
         payload = verify_email_otp(clean_email, "signup", clean_otp)
@@ -3797,7 +3903,7 @@ async def register(
             record_audit_event("signup_otp_failed", email=clean_email, ip_address=client_ip, user_agent=user_agent)
             raise_invalid_otp(clean_email, "signup")
         clear_otp_failures(clean_email, "signup")
-        
+
         user_id = create_user(clean_email, password)
         session = create_session(clean_email, password)
         response.set_cookie(
@@ -3812,9 +3918,20 @@ async def register(
         background_tasks.add_task(send_login_notification, session["email"], client_ip, user_agent)
         return _auth_response_data(session, user_id=user_id)
 
+    generic_message = (
+        f"If {clean_email} is eligible for a new account, a 6-digit verification code has been dispatched. "
+        "Check your inbox or use Sign In if you already have an account."
+    )
+    if existing_user:
+        return {
+            "status": "otp_required",
+            "email": clean_email,
+            "purpose": "signup",
+            "resend_cooldown": 60,
+            "message": generic_message,
+        }
+
     # Every registration requires email verification, regardless of client flags.
-    salt = secrets.token_hex(16)
-    pw_hash = _password_hash(password, salt)
     otp_code = create_email_otp(clean_email, "signup", {"password_hash": pw_hash, "salt": salt})
     deliver_otp_or_raise(background_tasks, clean_email, otp_code, "signup")
     res = {
@@ -3822,7 +3939,7 @@ async def register(
         "email": clean_email,
         "purpose": "signup",
         "resend_cooldown": get_email_resend_cooldown(clean_email, "signup"),
-        "message": f"A 6-digit confirmation code has been dispatched to {clean_email}."
+        "message": generic_message,
     }
     if (ENVIRONMENT != "production" and os.getenv("TESTING") == "True"):
         res["dev_otp"] = otp_code
@@ -4154,7 +4271,7 @@ def _verify_google_id_token(credential: str) -> str:
 
     try:
         tokeninfo_url = f"https://oauth2.googleapis.com/tokeninfo?{urllib.parse.urlencode({'id_token': credential})}"
-        req = urllib.request.Request(tokeninfo_url, headers={"User-Agent": "Paperplane/2.0"})
+        req = urllib.request.Request(tokeninfo_url, headers={"User-Agent": "Paperplane/1.0"})
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         return _validate_google_claims(data)
@@ -4183,7 +4300,7 @@ def _exchange_google_auth_code(code: str) -> str:
         data=form_body,
         headers={
             "Content-Type": "application/x-www-form-urlencoded",
-            "User-Agent": "Paperplane/2.0",
+            "User-Agent": "Paperplane/1.0",
         },
         method="POST",
     )
@@ -4534,6 +4651,40 @@ def get_current_user_profile(request: Request, user_id: str | None = Depends(cur
     }
 
 
+@app.post("/api/auth/request-delete-otp", include_in_schema=False)
+def request_delete_account_otp(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    user_id: str | None = Depends(current_user),
+):
+    """Send a fresh 6-digit verification code to confirm self-service account deletion (ID 571)."""
+    _assert_expected_user_identity(request, user_id)
+    if not user_id:
+        raise HTTPException(401, "Sign in to request a deletion code.")
+    user = get_user(user_id)
+    if not user or not user.get("email"):
+        raise HTTPException(404, "Account not found.")
+    clean_email = str(user["email"]).strip().lower()
+    enforce_account_rate_limit(f"delete-otp:{clean_email}", limit=5, window_seconds=3600)
+    allowed, remaining = can_resend_otp(clean_email, "delete_account", cooldown=60)
+    if not allowed:
+        raise HTTPException(
+            429,
+            f"Please wait {remaining} seconds before requesting another deletion code.",
+            headers={"Retry-After": str(remaining)},
+        )
+    otp_code = create_email_otp(clean_email, "delete_account", {"user_id": user_id}, replace_existing=True)
+    deliver_otp_or_raise(background_tasks, clean_email, otp_code, "delete_account")
+    payload = {
+        "status": "otp_sent",
+        "resend_cooldown": get_email_resend_cooldown(clean_email, "delete_account"),
+        "message": f"A 6-digit deletion confirmation code was sent to {clean_email}.",
+    }
+    if ENVIRONMENT != "production" and os.getenv("TESTING") == "True":
+        payload["dev_otp"] = otp_code
+    return payload
+
+
 @app.delete("/api/auth/account", tags=["Authentication"])
 async def delete_own_account(request: Request, response: Response, user_id: str | None = Depends(current_user)):
     """Immediately delete the signed-in user's account, sessions, API keys, and job directories."""
@@ -4545,15 +4696,41 @@ async def delete_own_account(request: Request, response: Response, user_id: str 
         raise HTTPException(404, "Account not found.")
 
     confirm_email = ""
+    password = ""
+    otp = ""
     try:
         if "application/json" in (request.headers.get("content-type", "") or "").lower():
             payload = await request.json()
             if isinstance(payload, dict):
                 confirm_email = str(payload.get("confirm_email") or "").strip().lower()
+                password = str(payload.get("password") or "")
+                otp = _normalize_otp_input(payload.get("otp") or "")
     except Exception:
         pass
-    if confirm_email and confirm_email != str(user.get("email") or "").strip().lower():
+    user_email = str(user.get("email") or "").strip().lower()
+    if confirm_email and confirm_email != user_email:
         raise HTTPException(400, "Confirmation email does not match your signed-in account.")
+
+    # ID 571: require either valid current password OR fresh email OTP for account deletion.
+    verified = False
+    if password and persistence.verify_user_password(user_id, password):
+        verified = True
+    elif otp:
+        enforce_otp_account_lock(user_email, "delete_account")
+        otp_payload = verify_email_otp(user_email, "delete_account", otp)
+        if otp_payload and otp_payload.get("user_id") == user_id:
+            clear_otp_failures(user_email, "delete_account")
+            verified = True
+        else:
+            record_otp_failure(user_email, "delete_account")
+            raise HTTPException(403, "Invalid or expired deletion confirmation code.")
+    elif password:
+        raise HTTPException(403, "Current password is incorrect.")
+    if not verified:
+        raise HTTPException(
+            400,
+            "Enter your current password or a fresh 6-digit email verification code to delete your account.",
+        )
 
     job_ids: list[str] = []
     try:
@@ -4776,13 +4953,9 @@ def billing_orders_history(request: Request, user_id: str | None = Depends(curre
     return {"status": "ok", "orders": get_user_billing_history(user_id)}
 
 
-_CHECKOUT_RETURN_LOCK = threading.Lock()
-_CHECKOUT_RETURN_CONSUMED_NONCES: dict[str, float] = {}
-
-
 def _sign_checkout_return_cookie(user_id: str, order_id: str, ttl_seconds: int = 1800) -> str:
-    nonce = secrets.token_urlsafe(12)
-    exp = int(time.time()) + ttl_seconds
+    nonce = secrets.token_urlsafe(16)
+    exp = int(time.time()) + max(60, int(ttl_seconds))
     body = f"{user_id}|{order_id}|{exp}|{nonce}"
     secret = str(getattr(config, "SESSION_SECRET_KEY", "") or "").encode("utf-8")
     sig = hmac.new(secret, body.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -4810,13 +4983,8 @@ def _verify_checkout_return_cookie(raw_cookie: str | None, expected_order_id: st
     expected_sig = hmac.new(secret, body.encode("utf-8"), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected_sig, sig):
         return None
-    with _CHECKOUT_RETURN_LOCK:
-        stale = [k for k, v in _CHECKOUT_RETURN_CONSUMED_NONCES.items() if v < now]
-        for k in stale:
-            _CHECKOUT_RETURN_CONSUMED_NONCES.pop(k, None)
-        if nonce in _CHECKOUT_RETURN_CONSUMED_NONCES:
-            return None
-        _CHECKOUT_RETURN_CONSUMED_NONCES[nonce] = float(exp)
+    if not persistence.consume_checkout_return_nonce(nonce, float(exp)):
+        return None
     return uid
 
 
@@ -4847,6 +5015,13 @@ def create_checkout_session(
     if target_tier not in offered:
         raise HTTPException(422, "Choose a currently offered plan.")
     if target_tier == "exam_pass":
+        has_higher, active_plan = persistence.has_active_higher_tier_for_exam_pass(user)
+        if has_higher:
+            raise HTTPException(
+                409,
+                f"Your account already has an active 30-day or paid plan ({active_plan}). "
+                "Purchasing a 24-hour ₹19 Exam Pass is blocked so it cannot overwrite your existing entitlement.",
+            )
         amount = EXAM_PASS_PRICE_INR
     elif target_tier == "student_pro":
         amount = STUDENT_PRO_PRICE_INR
@@ -4864,15 +5039,23 @@ def create_checkout_session(
     order_meta = {"return_url": return_url}
     if PAPERPLANE_PUBLIC_URL.startswith("https://"):
         order_meta["notify_url"] = f"{public_url}/api/billing/cashfree-webhook"
+    raw_name = str(payload.get("customer_name") or "").strip()
+    if not raw_name:
+        local_email = str(user.get("email") or "").split("@", 1)[0]
+        raw_name = re.sub(r"[^A-Za-z0-9 ._'-]+", " ", local_email).strip() or "Paperplane User"
+    raw_phone = re.sub(r"\D+", "", str(payload.get("customer_phone") or CASHFREE_DEFAULT_CUSTOMER_PHONE or ""))
+    customer_details = {
+        "customer_id": user["id"],
+        "customer_email": user["email"],
+        "customer_name": raw_name[:80],
+    }
+    if raw_phone and raw_phone != "9999999999" and 10 <= len(raw_phone) <= 15:
+        customer_details["customer_phone"] = raw_phone
     order_payload = {
         "order_id": order_id,
         "order_amount": amount,
         "order_currency": currency,
-        "customer_details": {
-            "customer_id": user["id"],
-            "customer_email": user["email"],
-            "customer_phone": CASHFREE_DEFAULT_CUSTOMER_PHONE,
-        },
+        "customer_details": customer_details,
         "order_meta": order_meta,
         "order_note": f"Paperplane PDF {target_tier.capitalize()} Plan",
     }
@@ -4970,6 +5153,12 @@ def verify_cashfree_order(
     if not persistence.settle_billing_order(
         user_id, order_id, tier, payment_method, {**data, "gateway_environment": created_order.get("gateway_environment")}
     ):
+        has_higher, active_plan = persistence.has_active_higher_tier_for_exam_pass(get_user(user_id))
+        if tier == "exam_pass" and has_higher:
+            raise HTTPException(
+                409,
+                f"Exam Pass could not be applied because your active {active_plan} entitlement is already active.",
+            )
         raise HTTPException(404, "Payment account not found.")
     refreshed_user = get_user(user_id)
     active_tier = get_user_tier(user_id)
@@ -5040,6 +5229,25 @@ async def cashfree_webhook(request: Request):
             persistence.settle_billing_order(user_id, order_id, tier, _cashfree_payment_method(payment_data), audited_event)
         else:
             audited_event["matches_checkout"] = False
+    elif event_type in {"REFUND_STATUS_WEBHOOK", "DISPUTE_CREATED_WEBHOOK", "CHARGEBACK_WEBHOOK", "CHARGEBACK_CREATED_WEBHOOK"}:
+        refund_data = data.get("refund") or {}
+        dispute_data = data.get("dispute") or {}
+        refund_order_id = order_id or refund_data.get("order_id") or dispute_data.get("order_id")
+        refund_status = str(refund_data.get("refund_status") or dispute_data.get("dispute_status") or "").upper()
+        should_revoke = (
+            refund_status in {"SUCCESS", "PROCESSED", "COMPLETED"}
+            if event_type == "REFUND_STATUS_WEBHOOK"
+            else refund_status not in {"WON", "MERCHANT_WON", "CLOSED_MERCHANT_FAVOR"}
+        )
+        if should_revoke and isinstance(refund_order_id, str) and refund_order_id:
+            created_for_refund = created_order or get_billing_event_payload(refund_order_id) or {}
+            target_uid = created_for_refund.get("user_id") or customer_id or ""
+            persistence.revoke_order_entitlement(
+                str(target_uid),
+                refund_order_id,
+                event_type.lower(),
+                audited_event,
+            )
     record_billing_event(f"webhook:{event_id}", event_type, customer_id, audited_event)
     return {"status": "OK"}
 
@@ -5199,7 +5407,7 @@ async def ai_chat(
                         f"{hist_block}DOCUMENT EXCERPTS:\n{ctx}\n\nUSER QUESTION: {question}"
                     )
                     sys_prompt = ai_engine._PAPERPLANE_SYSTEM_PROMPT + " Answer accurately using only the provided document excerpts and cite factual claims as [Page X]."
-                    if ai_engine.AI_KILL_SWITCH or not ai_engine._current_bluesminds_api_key():
+                    if ai_engine.AI_KILL_SWITCH or not ai_engine._has_configured_ai_key():
                         ans = ai_engine._offline_rag_fallback(sys_prompt, f"DOCUMENT EXCERPTS:\n{ctx}\n\nUSER QUESTION: {question}")
                         ans, aligned = ai_engine.align_answer_citations(ans, citations)
                         return {"answer": ans, "citations": aligned, "retrieval_method": "Session Memory Extraction", "fallback_used": True}
@@ -5229,12 +5437,14 @@ async def ai_chat(
         raise HTTPException(status_code=503, detail=str(ve))
     except RuntimeError as re_err:
         err_str = str(re_err)
-        if "429" in err_str or "rate" in err_str.lower():
+        if ai_engine.is_ai_busy_error(re_err):
             raise HTTPException(
                 status_code=429,
-                detail="The AI provider is temporarily rate-limited (HTTP 429). Please retry shortly.",
+                detail=ai_engine.AI_BUSY_MESSAGE,
                 headers={"Retry-After": "15"},
             )
+        if re.search(r"\bHTTP\s+\d{3}\b", err_str, re.IGNORECASE):
+            raise HTTPException(status_code=502, detail="Paperplane AI could not complete this request. Please try again.")
         raise HTTPException(status_code=502, detail=err_str)
     except HTTPException:
         raise
@@ -5371,7 +5581,7 @@ async def ai_chat_stream(
                         yield frame("replace", text="No relevant information found in the document for your question.")
                         yield frame("done", citations=[])
                         return
-                    if ai_engine.AI_KILL_SWITCH or not ai_engine._current_bluesminds_api_key():
+                    if ai_engine.AI_KILL_SWITCH or not ai_engine._has_configured_ai_key():
                         yield frame("replace", text="No matching passage was found in the open PDF. Clear the PDF or ask about text inside the document.")
                         yield frame("done", citations=[])
                         return
@@ -5399,7 +5609,7 @@ async def ai_chat_stream(
             # returns a clearly labelled local extractive answer. It never
             # represents that answer as model-generated.
             if has_doc_context and (
-                ai_engine.AI_KILL_SWITCH or not ai_engine._current_bluesminds_api_key()
+                ai_engine.AI_KILL_SWITCH or not ai_engine._has_configured_ai_key()
             ):
                 offline_prompt = f"DOCUMENT EXCERPTS:\n{context}\n\nUSER QUESTION: {question}" if citations else user_prompt
                 local_answer = ai_engine._offline_rag_fallback(system_prompt, offline_prompt)
@@ -5482,19 +5692,10 @@ async def ai_chat_stream(
             yield frame("error", message="AI provider is not configured")
         except Exception as exc:
             logging.getLogger("paperplane").warning("AI stream failed: %s", exc)
-            raw_msg = str(exc)
-            is_rate_limit = "429" in raw_msg or "rate" in raw_msg.lower()
-            if is_rate_limit:
-                yield frame(
-                    "error",
-                    message="The AI provider is temporarily rate-limited (HTTP 429). Please retry in a few moments — no unverified excerpt was substituted.",
-                )
+            if ai_engine.is_ai_busy_error(exc):
+                yield frame("error", message=ai_engine.AI_BUSY_MESSAGE)
                 return
-            if raw_msg.startswith("AI service "):
-                safe_message = raw_msg
-            else:
-                safe_message = "Paperplane AI could not complete the request. Please try again."
-            yield frame("error", message=safe_message[:240])
+            yield frame("error", message="Paperplane AI could not complete the request. Please try again.")
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
@@ -7847,13 +8048,60 @@ def _confirm_drive_download(raw: bytes, final_url: str, file_id: str, params: di
     return None
 
 
+_CLOUD_ARTIFACTS_DIR = JOBS / "_cloud_artifacts"
+_CLOUD_ARTIFACT_LOCK = threading.Lock()
+_CLOUD_ARTIFACTS: dict[str, dict[str, Any]] = {}
+
+
+def _prune_cloud_artifacts(now: float | None = None) -> None:
+    ts = time.time() if now is None else now
+    expired_paths: list[Path] = []
+    with _CLOUD_ARTIFACT_LOCK:
+        for aid in list(_CLOUD_ARTIFACTS.keys()):
+            if float(_CLOUD_ARTIFACTS[aid].get("expires_at", 0)) <= ts:
+                meta = _CLOUD_ARTIFACTS.pop(aid, None)
+                if meta and meta.get("path"):
+                    expired_paths.append(Path(meta["path"]))
+    for p in expired_paths:
+        p.unlink(missing_ok=True)
+
+
+@app.get("/api/cloud/sync/artifact/{artifact_id}", include_in_schema=False)
+def download_cloud_sync_artifact(
+    artifact_id: str,
+    request: Request,
+    user_id: str | None = Depends(current_user),
+):
+    _assert_expected_user_identity(request, user_id)
+    if not re.fullmatch(r"[0-9a-f]{32}", artifact_id or ""):
+        raise HTTPException(404, "Cloud import artifact not found.")
+    _prune_cloud_artifacts()
+    req_scope = f"user:{user_id}" if user_id else f"ip:{quota_client_identity(request)}"
+    with _CLOUD_ARTIFACT_LOCK:
+        entry = _CLOUD_ARTIFACTS.get(artifact_id)
+        if not entry or entry.get("scope") != req_scope:
+            raise HTTPException(404, "Cloud import artifact not found or expired.")
+        path = Path(entry["path"])
+        filename = str(entry.get("filename") or "cloud_imported.pdf")
+        _CLOUD_ARTIFACTS.pop(artifact_id, None)
+    if not path.is_file():
+        raise HTTPException(404, "Cloud import artifact has expired.")
+    return FileResponse(
+        path,
+        filename=filename,
+        media_type="application/pdf",
+        background=BackgroundTask(path.unlink, missing_ok=True),
+    )
+
+
 @app.post("/api/cloud/sync")
 def cloud_sync(
+    request: Request,
     file_url: str = Form(...),
     provider: str = Form("direct"),
     user_id: str | None = Depends(current_user)
 ):
-    """Imports remote document files directly from Google Drive, Dropbox, OneDrive, or public HTTPS URL."""
+    """Imports remote PDF files safely from Google Drive, Dropbox, OneDrive, or public HTTPS URL."""
     url = file_url.strip()
     if not url.startswith(("http://", "https://")):
         raise HTTPException(400, "Invalid URL: Must start with http:// or https://")
@@ -7874,38 +8122,76 @@ def cloud_sync(
         url = re.sub(r"[?&]dl=0", "", url)
         url += ("&" if "?" in url else "?") + "dl=1"
         provider = "Dropbox"
-    elif hostname == "1drv.ms" or hostname == "onedrive.live.com":
+    elif hostname == "1drv.ms" or hostname.endswith(".1drv.ms") or hostname == "onedrive.live.com":
         provider = "OneDrive"
+
+    sync_limit = min(upload_limit_bytes_for_user(user_id), int(getattr(config, "CLOUD_SYNC_MAX_BYTES", 50 * 1024 * 1024)))
+    inline_limit = int(getattr(config, "CLOUD_SYNC_INLINE_DATA_URL_MAX_BYTES", 16 * 1024 * 1024))
+    temp_dir: Path | None = None
+    temp_file: Path | None = None
+    keep_artifact = False
 
     try:
         response_metadata: dict[str, str] = {}
-        raw_bytes, content_type = converters.safe_fetch_url(
-            url,
-            max_size=upload_limit_bytes_for_user(user_id),
-            timeout=30,
-            response_metadata=response_metadata,
-        )
-
-        if drive_id and not raw_bytes.startswith(b"%PDF-"):
-            confirm_url = _confirm_drive_download(
-                raw_bytes, response_metadata.get("final_url", url), drive_id, drive_params
+        raw_bytes: bytes | None = None
+        if converters.safe_fetch_url is converters._ORIGINAL_SAFE_FETCH_URL:
+            temp_dir = Path(tempfile.mkdtemp(prefix="paperplane-cloud-"))
+            temp_file = temp_dir / "payload.bin"
+            _, content_type, file_size = converters.safe_fetch_url_to_file(
+                url,
+                temp_file,
+                max_size=sync_limit,
+                timeout=30,
+                response_metadata=response_metadata,
             )
-            if confirm_url:
-                response_metadata.clear()
-                raw_bytes, content_type = converters.safe_fetch_url(
-                    confirm_url, max_size=upload_limit_bytes_for_user(user_id),
-                    timeout=30, response_metadata=response_metadata,
+            with temp_file.open("rb") as fh:
+                head_bytes = fh.read(512)
+            if drive_id and not head_bytes.startswith(b"%PDF-") and file_size <= 256 * 1024:
+                confirm_url = _confirm_drive_download(
+                    temp_file.read_bytes(), response_metadata.get("final_url", url), drive_id, drive_params
                 )
+                if confirm_url:
+                    response_metadata.clear()
+                    _, content_type, file_size = converters.safe_fetch_url_to_file(
+                        confirm_url,
+                        temp_file,
+                        max_size=sync_limit,
+                        timeout=30,
+                        response_metadata=response_metadata,
+                    )
+                    with temp_file.open("rb") as fh:
+                        head_bytes = fh.read(512)
+        else:
+            raw_bytes, content_type = converters.safe_fetch_url(
+                url,
+                max_size=sync_limit,
+                timeout=30,
+                response_metadata=response_metadata,
+            )
+            if drive_id and not raw_bytes.startswith(b"%PDF-"):
+                confirm_url = _confirm_drive_download(
+                    raw_bytes, response_metadata.get("final_url", url), drive_id, drive_params
+                )
+                if confirm_url:
+                    response_metadata.clear()
+                    raw_bytes, content_type = converters.safe_fetch_url(
+                        confirm_url, max_size=sync_limit,
+                        timeout=30, response_metadata=response_metadata,
+                    )
+            if len(raw_bytes) > sync_limit:
+                raise ValueError(f"Remote file exceeds maximum allowed size ({sync_limit // (1024 * 1024)} MB).")
+            file_size = len(raw_bytes)
+            head_bytes = raw_bytes[:512]
 
-        is_html = "html" in content_type.lower() or raw_bytes.lstrip().lower().startswith(
+        is_html = "html" in content_type.lower() or head_bytes.lstrip().lower().startswith(
             (b"<!doctype", b"<html", b"<body", b"<head", b"<!--")
         )
-        if not raw_bytes.startswith(b"%PDF-") and is_html:
+        if not head_bytes.startswith(b"%PDF-") and is_html:
             if provider == "Google Drive":
                 raise ValueError("Google Drive returned a preview, confirmation, or sign-in page. Allow anyone with the link to download, or use a direct PDF URL.")
             raise ValueError("The provided link returned an HTML webpage or login screen instead of a direct file. Ensure it is publicly accessible without login or use a direct download URL.")
 
-        if not raw_bytes.startswith(b"%PDF-"):
+        if not head_bytes.startswith(b"%PDF-"):
             media_type = (content_type or "unknown content type").split(";", 1)[0].strip().lower()
             if provider == "Google Drive":
                 raise ValueError(
@@ -7917,7 +8203,7 @@ def cloud_sync(
                 "Use the matching converter for other file types."
             )
         try:
-            imported_pdf = fitz.open(stream=raw_bytes, filetype="pdf")
+            imported_pdf = fitz.open(str(temp_file), filetype="pdf") if temp_file is not None else fitz.open(stream=raw_bytes, filetype="pdf")
             page_count = imported_pdf.page_count
             imported_pdf.close()
         except Exception as invalid_pdf:
@@ -7944,18 +8230,50 @@ def cloud_sync(
         filename = filename[:180]
         content_type = "application/pdf"
 
-        b64_data = base64.b64encode(raw_bytes).decode("utf-8")
+        if temp_file is not None and file_size > inline_limit:
+            _prune_cloud_artifacts()
+            _CLOUD_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+            artifact_id = uuid.uuid4().hex
+            artifact_path = _CLOUD_ARTIFACTS_DIR / f"{artifact_id}.pdf"
+            shutil.move(str(temp_file), str(artifact_path))
+            req_scope = f"user:{user_id}" if user_id else f"ip:{quota_client_identity(request)}"
+            with _CLOUD_ARTIFACT_LOCK:
+                _CLOUD_ARTIFACTS[artifact_id] = {
+                    "path": str(artifact_path),
+                    "filename": filename,
+                    "scope": req_scope,
+                    "expires_at": time.time() + 600,
+                }
+            keep_artifact = True
+            return {
+                "status": "success",
+                "provider": provider,
+                "filename": filename,
+                "size": file_size,
+                "page_count": page_count,
+                "content_type": content_type,
+                "download_url": f"/api/cloud/sync/artifact/{artifact_id}",
+            }
+
+        payload_bytes = temp_file.read_bytes() if temp_file is not None else raw_bytes
+        b64_data = base64.b64encode(payload_bytes or b"").decode("utf-8")
         return {
             "status": "success",
             "provider": provider,
             "filename": filename,
-            "size": len(raw_bytes),
+            "size": file_size,
             "page_count": page_count,
-            "content_type": content_type or "application/pdf",
-            "data_url": f"data:{content_type or 'application/pdf'};base64,{b64_data}"
+            "content_type": content_type,
+            "data_url": f"data:{content_type};base64,{b64_data}"
         }
     except ValueError as val_err:
         message = str(val_err)
+        if "exceeds maximum allowed size" in message.lower():
+            max_mb = max(1, sync_limit // (1024 * 1024))
+            raise HTTPException(
+                413,
+                f"Remote file exceeds Cloud Import limit ({max_mb} MB). Download it locally and upload the file directly.",
+            ) from val_err
         if provider == "Google Drive" and any(
             token in message.lower() for token in ("could not resolve hostname", "timed out", "connection failed", "network is unreachable")
         ):
@@ -7985,6 +8303,12 @@ def cloud_sync(
         if provider == "Google Drive":
             raise HTTPException(400, f"Google Drive could not be reached ({reason}). Confirm public sharing or use a direct PDF download URL.") from err
         raise HTTPException(400, f"Cloud file sync failed ({reason}). Check that the link is public and points directly to a PDF file.") from err
+    finally:
+        if temp_dir and temp_dir.exists():
+            if keep_artifact:
+                for leftover in temp_dir.iterdir():
+                    leftover.unlink(missing_ok=True)
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 # ----------------------------------------------------------------------
@@ -8600,15 +8924,18 @@ def download(
     def owner_scoped_file(path: Path, filename: str) -> FileResponse:
         file_response = FileResponse(path, filename=filename, media_type="application/octet-stream")
         if not row["user_id"]:
-            if not consume_guest_job_token(job_id, effective_token or ""):
+            if not consume_guest_job_token(job_id, effective_token or "", grace_seconds=600):
                 raise HTTPException(404, "Job not found.")
-            file_response.delete_cookie(
-                cookie_key,
-                path="/",
-                httponly=True,
-                secure=SECURE_COOKIES,
-                samesite=COOKIE_SAMESITE,
-            )
+            if request.cookies.get(cookie_key):
+                file_response.set_cookie(
+                    key=cookie_key,
+                    value=effective_token or "",
+                    max_age=600,
+                    path="/",
+                    httponly=True,
+                    secure=SECURE_COOKIES,
+                    samesite=COOKIE_SAMESITE,
+                )
         return file_response
 
     out_name = row["output_name"] or "document.pdf"
@@ -9291,7 +9618,7 @@ def health_check():
     return {
         "status": "healthy",
         "service": "Paperplane PDF Platform",
-        "version": "2.0.0",
+        "version": app.version,
         "timestamp": time.time(),
     }
 
@@ -10208,6 +10535,7 @@ def admin_portal_page():
         </div>
         <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
           <button id="btn-clean-probes" class="btn btn-danger" title="Clean all dummy and test probe accounts">🧹 Clean Test Probes</button>
+          <button id="btn-launch-reset" class="btn btn-danger" title="Preview and clean test users, test feedback, and TEST orders before launch">🚀 Reset for Launch</button>
           <input type="text" id="search-input" class="search-box" placeholder="Filter by email or query..." />
           <button id="btn-export-users" class="btn">📥 Export Users CSV</button>
           <button id="btn-export-waitlist" class="btn">📥 Export Waitlist CSV</button>
@@ -10267,7 +10595,13 @@ def admin_portal_page():
           </div>
         </div>
 
-        <p class="text-muted" id="rev-revenue-basis" style="padding: 0 4px; font-size: 12px;"></p>
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 0 4px 12px;">
+          <p class="text-muted" id="rev-revenue-basis" style="margin: 0; font-size: 12px;"></p>
+          <div style="display: flex; align-items: center; gap: 10px;">
+            <span id="rev-unknown-summary" style="font-size: 12px; color: var(--text-muted);">UNKNOWN orders: 0</span>
+            <button type="button" id="btn-reconcile-unknown" class="btn btn-xs">🔄 Reconcile UNKNOWN Orders</button>
+          </div>
+        </div>
 
         <div class="table-container" role="region" aria-label="Paying customers and recent transactions" tabindex="0">
           <div style="padding: 14px 18px; background: #111a1d; border-bottom: 1px solid var(--card-border); font-weight: 700; font-size: 14px;">
@@ -10509,7 +10843,55 @@ def admin_portal_page():
     </div>
   </main>
 
-  <script src="/assets/admin.js?v=26" defer></script>
+  <!-- Support Reply Modal (ID 553) -->
+  <div id="support-reply-modal" style="display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.68); z-index: 2000; align-items: center; justify-content: center; padding: 16px;">
+    <div class="auth-card" style="max-width: 520px; width: 100%; margin: 0; text-align: left;">
+      <h2 style="margin-bottom: 6px;">Reply to Support Ticket</h2>
+      <p id="support-reply-meta" style="font-size: 12.5px; color: var(--text-muted); margin-bottom: 12px;"></p>
+      <div id="support-reply-error" class="error-msg"></div>
+      <div class="field-group">
+        <label class="field-label" for="support-reply-text">Email Reply Message</label>
+        <textarea id="support-reply-text" class="input-field" rows="5" placeholder="Write the reply to send to the customer's email..."></textarea>
+      </div>
+      <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; margin: 10px 0 16px; cursor: pointer;">
+        <input type="checkbox" id="support-reply-resolve" checked />
+        <span>Also mark ticket as Resolved</span>
+      </label>
+      <div style="display: flex; gap: 10px; justify-content: flex-end;">
+        <button type="button" class="btn" id="btn-cancel-support-reply">Cancel</button>
+        <button type="button" class="btn btn-primary" id="btn-send-support-reply">Send Reply Email</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Launch Reset Modal (ID 564) -->
+  <div id="launch-reset-modal" style="display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.72); z-index: 2000; align-items: center; justify-content: center; padding: 16px;">
+    <div class="auth-card" style="max-width: 620px; width: 100%; max-height: 90vh; overflow-y: auto; margin: 0; text-align: left;">
+      <h2 style="margin-bottom: 6px;">🚀 Reset for Launch</h2>
+      <p style="font-size: 13px; color: var(--text-muted); margin-bottom: 12px;">
+        Review counts of synthetic test users, test feedback rows, and TEST/SIMULATION orders before confirming. Live PROD PAID orders are never touched.
+      </p>
+      <div id="launch-reset-error" class="error-msg"></div>
+      <div id="launch-reset-preview-box" class="info-note" style="font-size: 12.5px; line-height: 1.5; margin-bottom: 14px;">Loading launch reset preview...</div>
+      <div class="field-group">
+        <label class="field-label" for="launch-reset-confirm-input">Type <code>LAUNCH</code> to confirm cleanup</label>
+        <input type="text" id="launch-reset-confirm-input" class="input-field" placeholder="Type LAUNCH" autocomplete="off" />
+      </div>
+      <div class="field-group" style="display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap;">
+        <div style="flex: 1 1 180px;">
+          <label class="field-label" for="launch-reset-otp-input">Fresh Admin Email OTP (6 digits)</label>
+          <input type="text" id="launch-reset-otp-input" class="input-field" maxlength="10" placeholder="000000" autocomplete="off" />
+        </div>
+        <button type="button" class="btn" id="btn-send-launch-reset-otp">📬 Send Admin OTP</button>
+      </div>
+      <div style="display: flex; gap: 10px; justify-content: flex-end; margin-top: 16px;">
+        <button type="button" class="btn" id="btn-cancel-launch-reset">Cancel</button>
+        <button type="button" class="btn btn-danger" id="btn-confirm-launch-reset">Confirm &amp; Execute Reset</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/assets/admin.js?v=27" defer></script>
 </body>
 </html>""")
 
@@ -10713,12 +11095,12 @@ async def admin_auth_step1(request: Request):
 
 
 @app.post("/api/admin/auth/step2", include_in_schema=False)
-async def admin_auth_step2(request: Request):
-    """Step 2: Validate 6-digit email OTP and advance to post-OTP Admin Secret Code verification (ID 460)."""
+async def admin_auth_step2(request: Request, background_tasks: BackgroundTasks):
+    """Step 2: Validate 6-digit email OTP and advance to post-OTP Admin Secret Code verification (ID 460 / ID 565)."""
     client_ip = get_client_ip(request)
     enforce_rate_limit(f"admin_step2:{client_ip}", limit=15)
 
-    gate = persistence.get_admin_auth_gate_state(client_ip)
+    gate = await asyncio.to_thread(persistence.get_admin_auth_gate_state, client_ip)
     if gate["verification_required"]:
         return JSONResponse(
             {
@@ -10733,16 +11115,28 @@ async def admin_auth_step2(request: Request):
     body = await _read_limited_admin_json(request)
     otp = re.sub(r"[\s\-]+", "", str(body.get("otp", ""))).strip()
     challenge = str(body.get("challenge", "")).strip()
-    challenge_origin_ip = persistence.get_admin_challenge_ip(challenge)
-    owner_email = verify_admin_otp(otp, challenge, client_ip)
 
-    if owner_email not in ADMIN_OWNER_EMAILS:
+    def _verify_and_issue():
+        origin_ip = persistence.get_admin_challenge_ip(challenge)
+        email = verify_admin_otp(otp, challenge, client_ip)
+        if email not in ADMIN_OWNER_EMAILS:
+            return origin_ip, None, None
+        cc = persistence.create_admin_code_challenge(email, client_ip, expires_in=300)
+        return origin_ip, email, cc
+
+    challenge_origin_ip, owner_email, code_challenge = await asyncio.to_thread(_verify_and_issue)
+    if owner_email not in ADMIN_OWNER_EMAILS or not code_challenge:
         if challenge_origin_ip and persistence._admin_ip_key(challenge_origin_ip) != persistence._admin_ip_key(client_ip):
-            record_admin_failed_attempt(challenge_origin_ip)
+            background_tasks.add_task(record_admin_failed_attempt, challenge_origin_ip)
         return await _handle_failed_admin_attempt(client_ip, "admin_otp_failed", "Invalid or expired OTP code.")
 
-    code_challenge = persistence.create_admin_code_challenge(owner_email, client_ip, expires_in=300)
-    record_audit_event("admin_otp_verified", email=owner_email, ip_address=client_ip, details="OTP verified; awaiting Admin Secret Code")
+    background_tasks.add_task(
+        record_audit_event,
+        "admin_otp_verified",
+        email=owner_email,
+        ip_address=client_ip,
+        details="OTP verified; awaiting Admin Secret Code",
+    )
     return JSONResponse(
         {"status": "code_required", "code_challenge": code_challenge},
         headers={"Cache-Control": "no-store"},
@@ -11162,6 +11556,61 @@ async def admin_set_support_ticket_status(
     return {"status": "ok", "ticket_id": ticket_id, "ticket_status": status_val}
 
 
+@app.post("/api/admin/support/{ticket_id}/reply", include_in_schema=False)
+async def admin_reply_to_support_ticket(
+    ticket_id: str,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    session: dict = Depends(_require_admin),
+):
+    """Send an email reply to a customer support ticket and optionally resolve it (ID 553)."""
+    body = await _read_limited_admin_json(request)
+    reply_message = str(body.get("reply_message", "") or body.get("message", "")).strip()
+    mark_resolved = bool(body.get("mark_resolved", False))
+    if len(reply_message) < 2 or len(reply_message) > 4000:
+        raise HTTPException(422, detail="Reply message must be between 2 and 4000 characters.")
+
+    existing = persistence.admin_get_support_ticket(ticket_id)
+    if not existing:
+        raise HTTPException(404, detail="Support ticket not found.")
+
+    actor_email = str((session or {}).get("email") or PRIMARY_ADMIN_EMAIL)
+    updated = persistence.admin_reply_support_ticket(
+        ticket_id,
+        reply_message,
+        actor_email,
+        mark_resolved=mark_resolved,
+    )
+    if not updated:
+        raise HTTPException(404, detail="Support ticket not found.")
+
+    email_sent = bool(
+        send_support_reply_email(
+            updated["email"],
+            updated["ticket_ref"],
+            updated["subject"],
+            reply_message,
+        )
+    )
+    background_tasks.add_task(
+        record_audit_event,
+        "admin_support_reply",
+        email=updated["email"],
+        ip_address=get_client_ip(request),
+        details=f"Admin reply recorded for ticket {updated['ticket_ref']} (email_sent={email_sent})",
+    )
+    return {
+        "status": "ok",
+        "ticket": updated,
+        "email_sent": email_sent,
+        "message": (
+            f"Reply emailed to {updated['email']}."
+            if email_sent
+            else "Reply saved on the ticket, but outbound email delivery is unavailable in this environment."
+        ),
+    }
+
+
 @app.delete("/api/admin/support/{ticket_id}", include_in_schema=False)
 def admin_remove_support_ticket(ticket_id: str, _: None = Depends(_require_admin)):
     ok = admin_delete_support_ticket(ticket_id)
@@ -11257,6 +11706,175 @@ async def admin_cleanup_probes(request: Request, _: None = Depends(_require_admi
         result["job_artifacts_removed"] = purged
         result["job_artifacts_pending"] = pending
     return {"status": "ok", **result}
+
+
+@app.get("/api/admin/launch-reset/preview", include_in_schema=False)
+def admin_launch_reset_preview(_: None = Depends(_require_admin)):
+    """Preview test accounts, test feedback rows, and TEST orders for owner launch reset review (ID 564)."""
+    preview = persistence.admin_preview_launch_reset(protected_emails=_protected_admin_emails())
+    return {"status": "ok", **preview}
+
+
+@app.post("/api/admin/launch-reset/challenge", include_in_schema=False)
+async def admin_launch_reset_challenge(request: Request, session: dict = Depends(_require_admin)):
+    """Send a fresh 6-digit admin OTP confirming intent to run Reset for Launch (ID 564)."""
+    target_email = str((session or {}).get("email") or PRIMARY_ADMIN_EMAIL).strip()
+    if target_email not in ADMIN_OWNER_EMAILS:
+        target_email = PRIMARY_ADMIN_EMAIL
+    client_ip = get_client_ip(request)
+    otp_code = f"{secrets.randbelow(1_000_000):06d}"
+    challenge_id = set_admin_pending_otp(otp_code, target_email, client_ip, expires_in=600)
+    delivered = await asyncio.to_thread(
+        send_admin_login_otp,
+        to_email=target_email,
+        otp_code=otp_code,
+        client_ip=client_ip,
+    )
+    if not delivered and ENVIRONMENT == "production" and not (os.getenv("TESTING") == "True"):
+        clear_admin_pending_otp(challenge_id)
+        raise HTTPException(503, "Could not email admin verification code. Check outbound email configuration.")
+    local_part, _, domain_part = target_email.partition("@")
+    masked_target = f"{local_part[:2]}***@{domain_part}" if domain_part else "***"
+    payload = {
+        "status": "otp_sent",
+        "challenge": challenge_id,
+        "sent_to": masked_target,
+    }
+    if ENVIRONMENT != "production" and os.getenv("TESTING") == "True":
+        payload["dev_otp"] = otp_code
+    return payload
+
+
+@app.post("/api/admin/launch-reset", include_in_schema=False)
+async def admin_launch_reset_execute(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    session: dict = Depends(_require_admin),
+):
+    """Execute owner-confirmed launch reset after typed LAUNCH confirmation and fresh admin OTP (ID 564)."""
+    body = await _read_limited_admin_json(request)
+    if str(body.get("confirm_text") or "").strip() != "LAUNCH":
+        raise HTTPException(400, "Type LAUNCH exactly to confirm the launch reset.")
+
+    otp = re.sub(r"[\s\-]+", "", str(body.get("otp") or "")).strip()
+    challenge = str(body.get("challenge") or "").strip()
+    client_ip = get_client_ip(request)
+    verified_email = verify_admin_otp(otp, challenge, client_ip)
+    if verified_email not in ADMIN_OWNER_EMAILS:
+        raise HTTPException(401, "Invalid or expired admin OTP for launch reset.")
+
+    user_ids = body.get("user_ids")
+    feedback_ids = body.get("feedback_ids")
+    test_order_ids = body.get("test_order_ids")
+    preview = persistence.admin_preview_launch_reset(protected_emails=_protected_admin_emails())
+    if user_ids is None:
+        user_ids = [item["id"] for item in preview["test_users"]]
+    if feedback_ids is None:
+        feedback_ids = [item["id"] for item in preview["test_feedback"]]
+    if test_order_ids is None:
+        test_order_ids = [item["order_id"] for item in preview["test_orders"]]
+    if not all(isinstance(x, list) for x in (user_ids, feedback_ids, test_order_ids)):
+        raise HTTPException(400, "user_ids, feedback_ids, and test_order_ids must be lists.")
+
+    try:
+        result = persistence.admin_execute_launch_reset(
+            user_ids=user_ids,
+            feedback_ids=feedback_ids,
+            test_order_ids=test_order_ids,
+            protected_emails=_protected_admin_emails(),
+        )
+    except ValueError as err:
+        raise HTTPException(409, detail=str(err)) from err
+
+    purged, pending = _purge_admin_job_artifacts(result.pop("job_ids", []))
+    result["job_artifacts_removed"] = purged
+    result["job_artifacts_pending"] = pending
+    background_tasks.add_task(
+        record_audit_event,
+        "admin_launch_reset",
+        email=str((session or {}).get("email") or verified_email),
+        ip_address=client_ip,
+        details=(
+            f"Launch reset removed users={result['deleted_users_count']}, "
+            f"feedback={result['deleted_feedback_count']}, test_orders={result['deleted_test_orders_count']}"
+        ),
+    )
+    return {"status": "ok", **result}
+
+
+@app.post("/api/admin/billing/reconcile-unknown", include_in_schema=False)
+async def admin_reconcile_unknown_orders(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    session: dict = Depends(_require_admin),
+):
+    """Query Cashfree for UNKNOWN / unresolved billing orders and classify PAID, FAILED, or EXPIRED (ID 564)."""
+    body = await _read_limited_admin_json(request)
+    confirm = bool(body.get("confirm", False))
+    min_age_hours = float(body.get("min_age_hours") or 0.0)
+    unknown_list = persistence.admin_list_unknown_billing_orders(min_age_hours=min_age_hours)
+    if not confirm:
+        return {"status": "ok", "preview": True, "count": len(unknown_list), "orders": unknown_list}
+
+    reconciled: list[dict] = []
+    errors: list[dict] = []
+    for item in unknown_list:
+        oid = item["order_id"]
+        created_order = get_billing_event_payload(oid) or {}
+        try:
+            cf_data = _cashfree_request("GET", f"/orders/{urllib.parse.quote(oid, safe='')}")
+            cf_status = str(cf_data.get("order_status") or "").strip().upper()
+            if cf_status == "PAID":
+                resolved_status = "PAID"
+                uid = item.get("user_id") or created_order.get("user_id")
+                tier = _cashfree_tier_from_order(oid)
+                if uid and created_order and _cashfree_payment_matches(created_order, cf_data):
+                    payment_method = _cashfree_payment_method(cf_data.get("payment"))
+                    persistence.settle_billing_order(
+                        uid, oid, tier, payment_method, {**cf_data, "gateway_environment": created_order.get("gateway_environment") or CASHFREE_ENV}
+                    )
+            elif cf_status in {"EXPIRED", "TERMINATED"}:
+                resolved_status = "EXPIRED"
+            else:
+                resolved_status = "FAILED"
+            env = str(created_order.get("gateway_environment") or CASHFREE_ENV or "PROD").upper()
+            updated = persistence.admin_record_reconciled_billing_order(
+                oid,
+                resolved_status=resolved_status,
+                cashfree_payload=cf_data,
+                gateway_environment=env,
+            )
+            if updated:
+                reconciled.append({"order_id": oid, "resolved_status": resolved_status, "gateway_environment": env})
+        except HTTPException as exc:
+            if exc.status_code == 502 and "404" in str(exc.detail):
+                fallback_status = "EXPIRED" if float(item.get("age_hours") or 0) >= 24.0 else "FAILED"
+                env = str(created_order.get("gateway_environment") or item.get("gateway_environment") or "TEST").upper()
+                if persistence.admin_record_reconciled_billing_order(
+                    oid,
+                    resolved_status=fallback_status,
+                    cashfree_payload={"order_status": fallback_status, "note": "Cashfree returned 404 during reconciliation"},
+                    gateway_environment=env,
+                ):
+                    reconciled.append({"order_id": oid, "resolved_status": fallback_status, "gateway_environment": env})
+            else:
+                errors.append({"order_id": oid, "detail": str(exc.detail)})
+
+    background_tasks.add_task(
+        record_audit_event,
+        "admin_reconcile_unknown_orders",
+        email=str((session or {}).get("email") or PRIMARY_ADMIN_EMAIL),
+        ip_address=get_client_ip(request),
+        details=f"Reconciled {len(reconciled)} UNKNOWN/pending order(s); errors={len(errors)}",
+    )
+    return {
+        "status": "ok",
+        "preview": False,
+        "reconciled_count": len(reconciled),
+        "reconciled": reconciled,
+        "errors": errors,
+        "remaining_unknown_count": len(persistence.admin_list_unknown_billing_orders(min_age_hours=0.0)),
+    }
 
 
 @app.get("/api/admin/ai-config", include_in_schema=False)

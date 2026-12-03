@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import inspect
 from html import escape
 import json
 import math
@@ -864,7 +865,8 @@ def stream_bluesminds(system_prompt: str, user_prompt: str, timeout_seconds: flo
         data=json.dumps(payload).encode("utf-8"),
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json", "Accept": "text/event-stream", "User-Agent": "Paperplane-PDF/1.0"},
     )
-    attempts = 2
+    attempts = 3
+    retry_delays = (2.0, 6.0)
     for attempt in range(attempts):
         received_content = False
         try:
@@ -886,16 +888,16 @@ def stream_bluesminds(system_prompt: str, user_prompt: str, timeout_seconds: flo
                         continue
             return
         except urllib.error.HTTPError as exc:
-            logger.warning("AI streaming provider returned HTTP %s", exc.code)
-            retryable = exc.code == 429 or 500 <= exc.code < 600
+            logger.warning("AI streaming provider returned HTTP %s (attempt %d/%d)", exc.code, attempt + 1, attempts)
+            retryable = exc.code in (408, 429, 500, 502, 503, 504)
             if retryable and not received_content and attempt + 1 < attempts:
-                time.sleep(0.4)
+                time.sleep(retry_delays[min(attempt, len(retry_delays) - 1)])
                 continue
             raise RuntimeError(f"AI service returned HTTP {exc.code}. Please try again.") from exc
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
             logger.warning("AI streaming provider connection failed: %s", exc)
             if not received_content and attempt + 1 < attempts:
-                time.sleep(0.4)
+                time.sleep(retry_delays[min(attempt, len(retry_delays) - 1)])
                 continue
             raise RuntimeError("AI service could not be reached or timed out. Please try again.") from exc
 
@@ -905,9 +907,31 @@ def call_agentrouter(
     user_prompt: str,
     model: str | None = None,
     timeout_seconds: float | None = None,
+    max_attempts: int = 2,
 ) -> str:
     """Backward-compatible name for the selected provider dispatcher."""
-    return _call_selected_provider(system_prompt, user_prompt, model=model, timeout_seconds=timeout_seconds)
+    return _call_selected_provider(
+        system_prompt,
+        user_prompt,
+        model=model,
+        timeout_seconds=timeout_seconds,
+        max_attempts=max_attempts,
+    )
+
+
+def _has_configured_ai_key(credentials: dict[str, Any] | None = None) -> bool:
+    """Return True when either Bluesminds or a configured runtime primary/fallback provider has a key."""
+    if AI_KILL_SWITCH:
+        return False
+    if _current_agentrouter_api_key() or _current_bluesminds_api_key():
+        return True
+    creds = credentials if isinstance(credentials, dict) else _runtime_ai_config()
+    if not isinstance(creds, dict) or creds.get("configuration_error"):
+        return False
+    if creds.get("api_key"):
+        return True
+    fallback = creds.get("fallback")
+    return bool(isinstance(fallback, dict) and fallback.get("api_key") and fallback.get("model"))
 
 
 def _runtime_ai_config() -> dict[str, str]:
@@ -1093,7 +1117,7 @@ def _provider_request(
     except (TypeError, ValueError):
         response_temperature = 0.2
     attempts = max(1, min(5, int(max_attempts)))
-    retry_delays = (0.4, 2.0, 5.0, 8.0)
+    retry_delays = (2.0, 6.0) if attempts == 3 else (0.4, 2.0, 5.0, 8.0)
     total_backoff = sum(retry_delays[:max(0, attempts - 1)])
     per_attempt_timeout = max(0.1, (total_timeout - total_backoff) / attempts)
     request_deadline = time.monotonic() + total_timeout
@@ -1305,7 +1329,7 @@ def call_llm(
     user_prompt: str,
     timeout_seconds: float | None = None,
     model: str | None = None,
-    max_attempts: int = 2,
+    max_attempts: int = 3,
     temperature: float = 0.2,
 ) -> str:
     """Dispatch inference using the selected provider's native API contract."""
@@ -1350,6 +1374,26 @@ def _safe_provider_failure_label(error: BaseException) -> str:
     return type(error).__name__
 
 
+AI_BUSY_MESSAGE = "The AI is busy, try again in a minute."
+
+
+def is_ai_busy_error(error: BaseException | str) -> bool:
+    text = str(error or "")
+    lowered = text.lower()
+    return (
+        "429" in text
+        or "503" in text
+        or "502" in text
+        or "500" in text
+        or "rate" in lowered
+        or "busy" in lowered
+        or "temporarily" in lowered
+        or "timeout" in lowered
+        or "timed out" in lowered
+        or "unavailable" in lowered
+    )
+
+
 def complete_with_configured_fallback(
     system_prompt: str,
     user_prompt: str,
@@ -1376,7 +1420,7 @@ def complete_with_configured_fallback(
             user_prompt,
             fallback,
             timeout_seconds=timeout_seconds,
-            max_attempts=2,
+            max_attempts=3,
         )
     except Exception as fallback_error:
         fallback_label = _safe_provider_failure_label(fallback_error)
@@ -1388,9 +1432,8 @@ def complete_with_configured_fallback(
             str(fallback.get("provider") or primary_provider),
             failure=fallback_failure,
         )
-        raise RuntimeError(
-            f"AI service failed ({primary_label}); configured fallback failed ({fallback_label}). Please retry later."
-        ) from fallback_error
+        logger.warning("Primary AI (%s) and fallback (%s) both failed", primary_label, fallback_label)
+        raise RuntimeError(AI_BUSY_MESSAGE) from fallback_error
     _record_ai_provider_status(
         "rate_limited" if primary_failure == "rate_limit" else "unavailable",
         primary_provider,
@@ -1618,10 +1661,34 @@ def _offline_rag_fallback(system_prompt: str, user_prompt: str) -> str:
 
 _SUMMARY_CURRENCY_AMOUNT = re.compile(
     r"(?:(?P<prefix>[$€£₹¥]\s*|\b(?:USD|EUR|GBP|INR|JPY|CAD|AUD|RMB|CNY|Rs|rupees?|dollars?|euros?|pounds?)\b\.?\s*)"
-    r"(?P<prefix_amount>\d(?:[\d,]*\d)?(?:\.\d+)?)|"
-    r"(?P<suffix_amount>\d(?:[\d,]*\d)?(?:\.\d+)?)\s*(?P<suffix>[$€£₹¥]|\b(?:USD|EUR|GBP|INR|JPY|CAD|AUD|RMB|CNY|Rs|rupees?|dollars?|euros?|pounds?)\b\.?))",
+    r"(?P<prefix_amount>\d(?:[\d,]*\d)?(?:\.\d+)?)(?![A-Za-z])|"
+    r"(?<![\$€£₹¥\d])(?P<suffix_amount>\d(?:[\d,]*\d)?(?:\.\d+)?)\s*(?P<suffix>\b(?:USD|EUR|GBP|INR|JPY|CAD|AUD|RMB|CNY|Rs|rupees?|dollars?|euros?|pounds?)\b\.?|[€£₹¥]))",
     re.IGNORECASE,
 )
+_LATEX_MATH_SPAN = re.compile(
+    r"\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|"
+    r"(?<!\\)\$(?!\s)(?=[^\n$]*?(?:[=^_{}\\\+\*/]|\d[A-Za-z]|[A-Za-z]\d))[^\n$]+(?<!\s)\$(?!\d)"
+)
+
+
+def _mask_math_spans(text: str) -> tuple[str, dict[str, str]]:
+    """Replace LaTeX display/inline math expressions temporarily before currency post-processing (ID 558)."""
+    if "$" not in text and "\\(" not in text and "\\[" not in text:
+        return text, {}
+    stored: dict[str, str] = {}
+
+    def _stash(match: re.Match[str]) -> str:
+        token = f"__PP_MATH_{len(stored)}__"
+        stored[token] = match.group(0)
+        return token
+
+    return _LATEX_MATH_SPAN.sub(_stash, text), stored
+
+
+def _unmask_math_spans(text: str, stored: dict[str, str]) -> str:
+    for token, original in stored.items():
+        text = text.replace(token, original)
+    return text
 _SUMMARY_SOURCE_NUMBER = re.compile(r"(?<![\w.])(?:\d[\d,]*\d|\d)(?:\.\d+)?(?!\w|,\d|\.\d)")
 _SUMMARY_CURRENCY_PREFIX = re.compile(
     r"(?:[$€£₹¥]|\b(?:USD|EUR|GBP|INR|JPY|CAD|AUD|RMB|CNY|Rs|rupees?|dollars?|euros?|pounds?)\b\.?)\s*[\)\]]?(?:\s*[:\-–—]?\s*)$",
@@ -1711,23 +1778,27 @@ def _source_amount_has_currency(source_text: str, amount: str) -> bool:
 
 def _restore_explicit_summary_currency(summary: str, source_text: str) -> str:
     """Restore a source currency the model marked unspecified for a matching amount."""
+    masked, math_spans = _mask_math_spans(summary)
+
     def restore(match: re.Match[str]) -> str:
         amount = match.group("amount")
         currency = _source_amount_currency(source_text, amount)
         return f"{currency} {amount}" if currency else match.group()
 
-    return _SUMMARY_UNSPECIFIED_CURRENCY.sub(restore, summary)
+    return _unmask_math_spans(_SUMMARY_UNSPECIFIED_CURRENCY.sub(restore, masked), math_spans)
 
 
 def _remove_unsupported_summary_currency(summary: str, source_text: str) -> str:
     """Require nearby source evidence for each currency assigned to a number."""
+    masked, math_spans = _mask_math_spans(summary)
+
     def replace_if_unsupported(match: re.Match[str]) -> str:
         amount = match.group("prefix_amount") or match.group("suffix_amount")
         if _source_amount_has_currency(source_text, amount):
             return match.group()
         return f"{amount} (currency unspecified)"
 
-    return _SUMMARY_CURRENCY_AMOUNT.sub(replace_if_unsupported, summary)
+    return _unmask_math_spans(_SUMMARY_CURRENCY_AMOUNT.sub(replace_if_unsupported, masked), math_spans)
 
 
 def _remove_unsupported_summary_absence_claims(summary: str, source_text: str) -> str:
@@ -1912,11 +1983,13 @@ def chat_with_pdf(pdf_path: Path, question: str, filename: str | None = None) ->
     )
     user_prompt = f"DOCUMENT EXCERPTS:\n{context_str}\n\nUSER QUESTION: {question}"
 
-    provider_unavailable = AI_KILL_SWITCH or not _current_bluesminds_api_key()
+    provider_unavailable = AI_KILL_SWITCH or not _has_configured_ai_key()
     if provider_unavailable:
         answer = _offline_rag_fallback(system_prompt, user_prompt)
     else:
-        answer = _guard_ai_output(call_llm(_PAPERPLANE_SYSTEM_PROMPT + " " + system_prompt, user_prompt, timeout_seconds=50))
+        answer = _guard_ai_output(
+            call_llm(_PAPERPLANE_SYSTEM_PROMPT + " " + system_prompt, user_prompt, timeout_seconds=50)
+        )
         if is_safety_classifier_output(answer):
             answer = _offline_rag_fallback(system_prompt, user_prompt)
     if not citation_chunks:
@@ -2085,7 +2158,10 @@ def summarize_pdf(
         # by page count silently truncated a 69-page source to ~318 chars/page.
         page_budget = max(
             250,
-            min(1700, SUMMARY_CHUNK_CHAR_BUDGET // min(SUMMARY_CHUNK_PAGE_COUNT, max(1, page_limit))),
+            min(
+                950 if page_limit > 24 else 1700,
+                SUMMARY_CHUNK_CHAR_BUDGET // min(SUMMARY_CHUNK_PAGE_COUNT, max(1, page_limit)),
+            ),
         )
         page_texts: list[tuple[int, str]] = []
         raw_page_texts: list[str] = []
@@ -2155,7 +2231,7 @@ def summarize_pdf(
         rate_limit_lock = threading.Lock()
         brief_cooldown_until = 0.0
         brief_rate_limited = threading.Event()
-        provider_missing = (call_llm is _ORIGINAL_CALL_LLM) and (AI_KILL_SWITCH or not _current_bluesminds_api_key())
+        provider_missing = (call_llm is _ORIGINAL_CALL_LLM) and (AI_KILL_SWITCH or not _has_configured_ai_key())
 
         def _wait_for_brief_window() -> None:
             if not brief_rate_limited.is_set():
@@ -2285,21 +2361,36 @@ def summarize_pdf(
                 pending_retry = next_pending
 
         chunk_notes = [note for note in ordered_notes if note is not None]
+        ai_section_notes = [
+            note for note in chunk_notes
+            if "Executive Summary (Offline Analysis)" not in note and "Local extractive notes from " not in note
+        ]
+        ai_section_count = len(ai_section_notes)
+        has_offline_section = ai_section_count < len(chunk_notes)
+        per_section_synth_cap = max(600, min(1800, 12_000 // max(1, len(chunk_notes))))
+        trimmed_notes = [
+            (note[:per_section_synth_cap].rstrip() + "…") if len(note) > per_section_synth_cap else note
+            for note in chunk_notes
+        ]
         final_prompt = (
             "Synthesize these page-grounded section notes into exactly one concise document-level executive summary followed by "
             "the most useful key takeaways. Preserve source citations from the notes exactly and do not "
-            "introduce facts that the notes do not support.\n\n" + "\n\n".join(chunk_notes)
+            "introduce facts that the notes do not support.\n\n" + "\n\n".join(trimmed_notes)
         )
         _report_ai_progress(progress_callback, 86, "Compiling unified executive brief…")
-        has_offline_section = any(
-            "Executive Summary (Offline Analysis)" in note or "Local extractive notes from " in note
-            for note in chunk_notes
-        )
         try:
-            if has_offline_section:
-                raise RuntimeError("One or more sections used local extraction")
+            if has_offline_section or ai_section_count == 0:
+                raise RuntimeError("No complete live AI section synthesis available")
             _wait_for_brief_window()
             timeout = _bounded_document_timeout(deadline, SUMMARY_CALL_TIMEOUT_SECONDS)
+            logger.info(
+                "Sending Executive Brief synthesis request (pages=%d, sections=%d, ai_sections=%d, chars=%d, timeout=%.1fs)",
+                len(page_texts),
+                len(chunk_notes),
+                ai_section_count,
+                len(final_prompt),
+                timeout,
+            )
             try:
                 summary = _call_llm_single_with_fast_retry(
                     system_prompt,
@@ -2309,7 +2400,8 @@ def summarize_pdf(
                     deadline=deadline,
                 )
             except Exception as syn_err:
-                syn_429, syn_transient, _syn_label = _classify_brief_error(syn_err)
+                syn_429, syn_transient, syn_label = _classify_brief_error(syn_err)
+                logger.warning("Executive Brief synthesis attempt 1 failed status=%s err=%s", syn_label, _safe_provider_failure_label(syn_err))
                 if (syn_429 or syn_transient) and (deadline - time.monotonic()) > 25.0:
                     if syn_429:
                         _note_brief_429()
@@ -2330,8 +2422,6 @@ def summarize_pdf(
         except Exception as error:
             logger.warning("Executive Brief synthesis failed; using section compilation (%s: %s)",
                            type(error).__name__, _safe_provider_failure_label(error))
-            # Keep a single document-level heading and strip repeated chunk-level
-            # fallback preambles so multi-section briefs never repeat boilerplate.
             section_notes = []
             for index, note in enumerate(chunk_notes):
                 page_range = note.split("Local extractive notes from ", 1)
@@ -2343,7 +2433,7 @@ def summarize_pdf(
                 clean_note = re.sub(r"^\s*#{1,6}\s*Key Findings\s*&\s*Extracted Topics\s*\n*", "", clean_note, flags=re.I | re.M)
                 clean_note = re.sub(r"^\s*\*?\(Generated from local document text analysis\.\)\*?\s*$", "", clean_note, flags=re.M)
                 section_notes.append(f"#### {label}\n\n{clean_note.strip()}")
-            if has_offline_section:
+            if has_offline_section or ai_section_count == 0:
                 summary = (
                     "### Executive Summary (Offline Analysis)\n\n"
                     "The AI provider did not return a complete synthesis. These are local extractive notes, "
@@ -2481,7 +2571,7 @@ def _extract_metadata_with_agentrouter(
     total_pages: int,
 ) -> dict | None:
     """Run structured extraction upstream, returning None for any unsafe/malformed result."""
-    if AI_KILL_SWITCH or not _current_agentrouter_api_key() or not full_text.strip():
+    if AI_KILL_SWITCH or not _has_configured_ai_key() or not full_text.strip():
         return None
 
     try:
@@ -2515,7 +2605,8 @@ def _extract_metadata_with_agentrouter(
             system_prompt,
             f"Return an object matching this schema for document type '{doc_type}':\n"
             f"{json.dumps(schema, ensure_ascii=False)}\n\nDOCUMENT TEXT:\n{full_text[:24000]}",
-            timeout_seconds=10.0,
+            timeout_seconds=24.0,
+            max_attempts=3,
         )
         extracted = _parse_json_object(response)
         if not extracted:
@@ -3214,7 +3305,7 @@ def _translate_text_batch(
     deadline: float | None = None,
 ) -> dict[int, str]:
     """Translate a bounded page batch or raise a safe provider failure class."""
-    if not blocks or AI_KILL_SWITCH or not _current_bluesminds_api_key():
+    if not blocks or AI_KILL_SWITCH or not _has_configured_ai_key():
         return {}
 
     payload = [{"id": block_id, "text": text[:1600]} for block_id, text in blocks]
@@ -3321,6 +3412,130 @@ def _translation_block_styles(
         size = float(dominant.get("size", 10))
         styles[bounds] = (color, size if math.isfinite(size) and size > 0 else 10.0)
     return styles
+
+
+_SCRIPT_FONT_PATHS = {
+    "default": [
+        Path(__file__).resolve().parent / "deploy" / "fonts" / "FreeSans.ttf",
+        Path("/usr/share/fonts/truetype/freefont/FreeSans.ttf"),
+        Path("/usr/share/fonts/truetype/freefont/FreeSerif.ttf"),
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        Path(r"C:\Windows\Fonts\Nirmala.ttc"),
+    ],
+    "arabic": [
+        Path(__file__).resolve().parent / "deploy" / "fonts" / "NotoSansArabic-Regular.ttf",
+        Path("/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf"),
+        Path("/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf"),
+        Path("/usr/share/fonts/truetype/hosny-amiri/Amiri-Regular.ttf"),
+        Path("/usr/share/fonts/opentype/fonts-hosny-amiri/Amiri-Regular.ttf"),
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        Path("/usr/share/fonts/opentype/unifont/unifont.otf"),
+        Path(r"C:\Windows\Fonts\arial.ttf"),
+    ],
+    "japanese": [
+        Path(__file__).resolve().parent / "deploy" / "fonts" / "NotoSansCJK-Regular.ttc",
+        Path("/usr/share/fonts/opentype/ipafont-gothic/ipagp.ttf"),
+        Path("/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf"),
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        Path("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
+        Path("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"),
+        Path("/usr/share/fonts/opentype/unifont/unifont_jp.otf"),
+        Path("/usr/share/fonts/opentype/unifont/unifont.otf"),
+        Path(r"C:\Windows\Fonts\YuGothR.ttc"),
+    ],
+    "cjk": [
+        Path(__file__).resolve().parent / "deploy" / "fonts" / "NotoSansCJK-Regular.ttc",
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        Path("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
+        Path("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"),
+        Path("/usr/share/fonts/opentype/ipafont-gothic/ipagp.ttf"),
+        Path("/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf"),
+        Path("/usr/share/fonts/opentype/unifont/unifont.otf"),
+        Path(r"C:\Windows\Fonts\msyh.ttc"),
+    ],
+}
+
+
+def _first_existing_font(candidates: list[Path]) -> Path | None:
+    return next((path for path in candidates if path.is_file()), None)
+
+
+def _translation_font_face_css() -> str:
+    family_map = (
+        ("PaperplaneArabic", "arabic"),
+        ("PaperplaneNotoArabic", "arabic"),
+        ("PaperplaneDevanagari", "default"),
+        ("PaperplaneJapanese", "japanese"),
+        ("PaperplaneCJK", "cjk"),
+    )
+    rules: list[str] = []
+    for family, bucket in family_map:
+        path = _first_existing_font(_SCRIPT_FONT_PATHS[bucket])
+        if path is not None:
+            rules.append(f'@font-face {{ font-family: "{family}"; src: url("{path.as_uri()}"); }}')
+    return " ".join(rules)
+
+
+def _load_translation_script_fonts() -> dict[str, fitz.Font | None]:
+    fonts: dict[str, fitz.Font | None] = {}
+    for bucket, candidates in _SCRIPT_FONT_PATHS.items():
+        font_path = _first_existing_font(candidates)
+        if font_path is None:
+            fonts[bucket] = None
+            continue
+        try:
+            fonts[bucket] = fitz.Font(fontfile=str(font_path))
+        except Exception:
+            fonts[bucket] = None
+    return fonts
+
+
+def _select_font_for_text(text: str, loaded_fonts: dict[str, fitz.Font | None]) -> tuple[fitz.Font, bool]:
+    has_arabic = any(0x0600 <= ord(ch) <= 0x06FF or 0x0750 <= ord(ch) <= 0x077F or 0x08A0 <= ord(ch) <= 0x08FF for ch in text)
+    if has_arabic and loaded_fonts.get("arabic") is not None:
+        return loaded_fonts["arabic"], True
+    has_kana = any(0x3040 <= ord(ch) <= 0x30FF for ch in text)
+    if has_kana and loaded_fonts.get("japanese") is not None:
+        return loaded_fonts["japanese"], False
+    has_cjk = any(0x4E00 <= ord(ch) <= 0x9FFF or 0x3400 <= ord(ch) <= 0x4DBF or 0xAC00 <= ord(ch) <= 0xD7AF for ch in text)
+    if has_cjk and loaded_fonts.get("cjk") is not None:
+        return loaded_fonts["cjk"], False
+    return loaded_fonts["default"], False
+
+
+def _wrap_text_for_font(paragraph: str, font: fitz.Font, max_width: float, fontsize: float = 8.0) -> list[str]:
+    words = paragraph.split()
+    if not words:
+        return []
+    lines: list[str] = []
+    line = ""
+    for word in words:
+        candidate = f"{line} {word}".strip()
+        if line and font.text_length(candidate, fontsize=fontsize) > max_width:
+            lines.append(line)
+            line = ""
+        elif not line and font.text_length(word, fontsize=fontsize) <= max_width:
+            line = word
+            continue
+        else:
+            line = candidate
+            continue
+        # Handle long unbroken runs such as Chinese or Japanese sentences with no spaces.
+        if font.text_length(word, fontsize=fontsize) > max_width:
+            piece = ""
+            for ch in word:
+                cand_piece = piece + ch
+                if piece and font.text_length(cand_piece, fontsize=fontsize) > max_width:
+                    lines.append(piece)
+                    piece = ch
+                else:
+                    piece = cand_piece
+            line = piece
+        else:
+            line = word
+    if line:
+        lines.append(line)
+    return lines
 
 
 def translate_pdf_layout(
@@ -3558,9 +3773,15 @@ def translate_pdf_layout(
                             target_language, batch_number, [block_id for block_id, _ in batch], reason,
                         )
                         reason_lower = reason.lower()
-                        if "timed out" in reason_lower or "network timeout" in reason_lower or (deadline - time.monotonic()) <= 12.0:
+                        if (deadline - time.monotonic()) <= 12.0:
                             budget_exhausted = True
                             break
+                        if "timed out" in reason_lower or "network timeout" in reason_lower:
+                            consecutive_429 += 1
+                            if consecutive_429 >= 3:
+                                budget_exhausted = True
+                                break
+                            continue
                         if "429" in reason:
                             consecutive_429 += 1
                             _note_translation_429()
@@ -3622,6 +3843,42 @@ def translate_pdf_layout(
                     continue
                 break
 
+        # Additional bounded per-block retry pass (up to 2 attempts with backoff) if large PDF
+        # blocks are still missing after batch repair (ID 1).
+        missing_after_repair = [seg for seg in segments if seg[0] not in translated_segments]
+        if large_recovery_mode and missing_after_repair and not all_rate_limited:
+            for extra_round, backoff_s in enumerate((2.0, 4.0), start=1):
+                if not missing_after_repair or (deadline - time.monotonic()) <= 14.0:
+                    break
+                time.sleep(min(backoff_s, max(0.0, (deadline - time.monotonic()) - 12.0)))
+                retry_groups = [
+                    missing_after_repair[i:i + 4]
+                    for i in range(0, min(len(missing_after_repair), 120), 4)
+                ]
+                _emit_monotonic_progress(
+                    89,
+                    f"Retrying missing blocks (round {extra_round}/2, {len(missing_after_repair)} remaining)…",
+                )
+                for group in retry_groups:
+                    if (deadline - time.monotonic()) <= 12.0:
+                        break
+                    requested_ids.update(bid for bid, _ in group)
+                    repair_requests += 1
+                    try:
+                        _TRANSLATION_SINGLE_ATTEMPT.active = True
+                        try:
+                            repaired = _translate_text_batch(group, target_language, deadline=deadline)
+                        finally:
+                            _TRANSLATION_SINGLE_ATTEMPT.active = False
+                        for bid, val in repaired.items():
+                            if bid not in translated_segments and str(val).strip():
+                                translated_segments[bid] = str(val).strip()
+                                repaired_ids.add(bid)
+                    except Exception:
+                        continue
+                missing_after_repair = [seg for seg in segments if seg[0] not in translated_segments]
+
+        _emit_monotonic_progress(90, "Merging translated blocks…")
         if requested_ids:
             report_data["partial_translation_repair"] = {
                 "requests": repair_requests,
@@ -3646,10 +3903,14 @@ def translate_pdf_layout(
                 for batch_number, block_ids, reason in batch_failures
             ]
             report_data["fallback_used"] = True
+        segment_text_by_id = dict(segments)
         translated = {
-            index: "".join(separator + translated_segments[segment_id] for segment_id, separator in ids)
+            index: "".join(
+                separator + (translated_segments.get(segment_id) or segment_text_by_id.get(segment_id, ""))
+                for segment_id, separator in ids
+            )
             for index, ids in enumerate(block_segments)
-            if ids and all(segment_id in translated_segments for segment_id, _ in ids)
+            if ids and any(segment_id in translated_segments for segment_id, _ in ids)
         }
 
         # Copy the actual page contents so that text successfully translated can
@@ -3657,6 +3918,9 @@ def translate_pdf_layout(
         _report_ai_progress(progress_callback, 85, "Preparing translated PDF layout…")
         out_doc.insert_pdf(doc, links=True, annots=True)
 
+        lang_norm = str(target_language or "").strip().lower()
+        is_rtl_lang = lang_norm in {"ar", "arabic", "he", "hebrew", "ur", "urdu", "fa", "persian", "farsi"}
+        font_face_rules = _translation_font_face_css()
         placed: list[tuple[int, fitz.Rect, str, int, int]] = []
         placed_block_ids: set[int] = set()
         placed_source_chars = 0
@@ -3671,19 +3935,35 @@ def translate_pdf_layout(
             overlay_width, overlay_height = (
                 (bounds.height, bounds.width) if vertical else (bounds.width, bounds.height)
             )
-            overlay = overlays.new_page(width=overlay_width, height=overlay_height)
-            # MuPDF's HTML renderer uses shaped Unicode fonts, including Devanagari.
             source_color, source_size = block_styles[index]
             font_size = 5.5 if vertical else min(48, max(5.5, source_size))
-            scale_low = 0.7 if vertical else min(0.45, 4.5 / font_size)
-            spare, _ = overlay.insert_htmlbox(
-                overlay.rect,
-                escape(translation).replace("\n", "<br>"),
-                css=(f"body {{ margin: 0; font: {font_size}pt 'Noto Sans Devanagari', 'Nirmala UI', "
-                     f"'Mangal', 'DejaVu Sans', sans-serif; color: {source_color}; }}"),
-                scale_low=scale_low,
+            initial_scale = 0.7 if vertical else min(0.45, 4.5 / font_size)
+            has_arabic_chars = any(0x0600 <= ord(ch) <= 0x06FF or 0x0750 <= ord(ch) <= 0x077F or 0x08A0 <= ord(ch) <= 0x08FF for ch in translation)
+            block_is_rtl = is_rtl_lang or has_arabic_chars
+            dir_attr = ' dir="rtl"' if block_is_rtl else ""
+            dir_css = "direction: rtl; text-align: right; unicode-bidi: embed;" if block_is_rtl else ""
+            html_payload = f'<div{dir_attr}>{escape(translation).replace(chr(10), "<br>")}</div>'
+            css_payload = (
+                f"{font_face_rules} body {{ margin: 0; font: {font_size}pt "
+                f"'PaperplaneNotoArabic', 'PaperplaneDevanagari', 'PaperplaneJapanese', 'PaperplaneCJK', "
+                f"'Noto Sans Arabic', 'Noto Naskh Arabic', 'Noto Sans Devanagari', 'Noto Sans CJK SC', "
+                f"'Noto Sans CJK JP', 'WenQuanYi Zen Hei', 'IPAGothic', 'Nirmala UI', 'Mangal', "
+                f"'DejaVu Sans', sans-serif; color: {source_color}; {dir_css} }}"
             )
-            if spare < 0:
+            overlay = None
+            spare = -1.0
+            for candidate_scale in (initial_scale, min(initial_scale, 0.25), min(initial_scale, 0.12), 0.0):
+                trial_overlay = overlays.new_page(width=overlay_width, height=overlay_height)
+                spare, _ = trial_overlay.insert_htmlbox(
+                    trial_overlay.rect,
+                    html_payload,
+                    css=css_payload,
+                    scale_low=candidate_scale,
+                )
+                if spare >= 0:
+                    overlay = trial_overlay
+                    break
+            if overlay is None or spare < 0:
                 continue
             placed.append((number, bounds, translation, overlay.number, rotation))
             placed_block_ids.add(index)
@@ -3815,21 +4095,13 @@ def translate_pdf_layout(
             raise RuntimeError("No text was translated. The translation service did not produce a translated PDF; please retry later.")
         _report_ai_progress(progress_callback, 96, "Embedding searchable Unicode text layer…")
 
-        # Use a TrueType Unicode cmap for text extraction/search/accessibility via
-        # native MuPDF TextWriter so large multi-page PDFs embed in-memory without
-        # triggering full-document Python AST re-serialization overhead.
-        repo_font = Path(__file__).resolve().parent / "deploy" / "fonts" / "FreeSans.ttf"
-        font_candidates = [
-            repo_font,
-            Path("/usr/share/fonts/truetype/freefont/FreeSans.ttf"),
-            Path("/usr/share/fonts/truetype/freefont/FreeSerif.ttf"),
-            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-            Path(r"C:\Windows\Fonts\Nirmala.ttc"),
-        ]
-        font_path = next((path for path in font_candidates if path.is_file()), None)
-        if font_path is None:
-            raise RuntimeError("Hindi translation requires an embeddable Unicode font for its searchable text layer.")
-        unicode_font = fitz.Font(fontfile=str(font_path))
+        # Use TrueType/OpenType Unicode fonts per script (Latin/Devanagari, Arabic, CJK)
+        # so searchable/extractable text layers preserve glyphs across scripts (ID 551).
+        loaded_fonts = _load_translation_script_fonts()
+        default_font = loaded_fonts.get("default")
+        if default_font is None:
+            raise RuntimeError("Translation requires an embeddable Unicode font for its searchable text layer.")
+        supports_rtl_kw = "right_to_left" in inspect.signature(fitz.TextWriter.append).parameters
         by_page: dict[int, list[tuple[fitz.Rect, str]]] = {}
         for number, bounds, translation, _, _ in placed:
             by_page.setdefault(number, []).append((bounds, translation))
@@ -3838,21 +4110,20 @@ def translate_pdf_layout(
             page_height = float(page.rect.height)
             tw = fitz.TextWriter(page.rect)
             for bounds, translation in page_entries:
+                entry_font, is_rtl_entry = _select_font_for_text(translation, loaded_fonts)
                 max_width = max(20.0, float(bounds.width) - 2.0)
-                x = max(0.0, float(bounds.x0) + 1.0)
+                x_left = max(0.0, float(bounds.x0) + 1.0)
+                x_right = min(float(page.rect.width) - 1.0, max(x_left + 10.0, float(bounds.x1) - 1.0))
                 y = min(max(9.0, float(bounds.y0) + 9.0), max(9.0, page_height - 2.0))
                 for paragraph in translation.splitlines() or [translation]:
-                    line = ""
-                    for word in paragraph.split():
-                        candidate = f"{line} {word}".strip()
-                        if line and unicode_font.text_length(candidate, fontsize=8) > max_width:
-                            tw.append((x, y), line, font=unicode_font, fontsize=8)
-                            y = min(y + 9.0, max(9.0, page_height - 2.0))
-                            line = word
+                    wrapped_lines = _wrap_text_for_font(paragraph, entry_font, max_width, fontsize=8)
+                    for line in wrapped_lines:
+                        if is_rtl_entry and supports_rtl_kw:
+                            tw.append((x_right, y), line, font=entry_font, fontsize=8, right_to_left=1)
+                        elif is_rtl_entry:
+                            tw.append((x_left, y), line, font=entry_font, fontsize=8)
                         else:
-                            line = candidate
-                    if line:
-                        tw.append((x, y), line, font=unicode_font, fontsize=8)
+                            tw.append((x_left, y), line, font=entry_font, fontsize=8)
                         y = min(y + 9.0, max(9.0, page_height - 2.0))
             tw.write_text(page, render_mode=3, overlay=False)
 

@@ -146,10 +146,17 @@ def test_id542_and_b2_compliance_routes_redirects_sitemap_and_self_account_delet
     session = persistence.create_session_for_user(uid)
     client.cookies.set("paperplane_token", session["token"], path="/")
 
-    bad_confirm = client.request("DELETE", "/api/auth/account", json={"confirm_email": "wrong@example.com"})
+    bad_confirm = client.request("DELETE", "/api/auth/account", json={"confirm_email": "wrong@example.com", "password": "StrongPass!987"})
     assert bad_confirm.status_code == 400
 
-    ok_del = client.request("DELETE", "/api/auth/account", json={"confirm_email": email})
+    # Password/OTP required for deletion (ID 571)
+    missing_secret = client.request("DELETE", "/api/auth/account", json={"confirm_email": email})
+    assert missing_secret.status_code == 400
+
+    bad_pw = client.request("DELETE", "/api/auth/account", json={"confirm_email": email, "password": "WrongPassword"})
+    assert bad_pw.status_code == 403
+
+    ok_del = client.request("DELETE", "/api/auth/account", json={"confirm_email": email, "password": "StrongPass!987"})
     assert ok_del.status_code == 200
     assert ok_del.json()["status"] == "deleted"
     assert persistence.get_user(uid) is None
@@ -261,9 +268,9 @@ def test_v36_frontend_contracts_and_asset_sync():
     # ID 530 PDF/A conformance values & default
     assert "{ value: '1b', label: 'PDF/A-1b (Archival standard)' }" in app_js
     # ID 524 Scroll progress card into view
-    assert "card.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' })" in app_js
-    # ID 478 photo & worker output filenames
-    assert "_compressed.jpg" in app_js and "_resized.jpg" in app_js and "_merged.jpg" in app_js
+    assert "card.scrollIntoView?.({ behavior: 'smooth', block: 'center' })" in app_js
+    # ID 478 / ID 568 photo & worker output filenames
+    assert "_compress${fmt.ext}" in app_js and "_resize${fmt.ext}" in app_js and "_merged.jpg" in app_js
     assert "outputFilenameFromSource" in worker_js
     # ID 374 full thumb-card drag + Undo shortcut
     assert "findHitThumbCard" in app_js and "triggerPaperplaneStudioPageUndo" in editor_js
@@ -271,17 +278,17 @@ def test_v36_frontend_contracts_and_asset_sync():
     assert ".api-docs-tabs {" in styles_css and ".api-code-workbench-header {\n  display: flex;\n  flex-wrap: wrap;" in styles_css
 
     # Synchronized cache-busting versions
-    assert 'href="/assets/styles.css?v=109"' in index_html
-    assert 'src="/assets/app.js?v=263"' in index_html
+    assert 'href="/assets/styles.css?v=110"' in index_html
+    assert 'src="/assets/app.js?v=264"' in index_html
     assert 'src="/assets/conversion_engine.js?v=5.2.5"' in index_html
-    assert 'src="/assets/editor.js?v=23"' in index_html
+    assert 'src="/assets/editor.js?v=24"' in index_html
     assert 'src="/assets/page_organizer.js?v=31"' in index_html
-    assert 'src="/assets/optimization_engine.js?v=4.2.9"' in index_html
+    assert 'src="/assets/optimization_engine.js?v=4.3.0"' in index_html
     assert 'src="/assets/security_forms.js?v=6.3.0"' in index_html
     assert 'src="/assets/pdf_runtime.js?v=33"' in index_html
     assert "local_pdf_worker.js?v=37" in runtime_js
-    assert "const CACHE_NAME = 'paperplane-shell-v266';" in sw_js
-    assert "'/assets/app.js?v=263'" in sw_js
+    assert "const CACHE_NAME = 'paperplane-shell-v267';" in sw_js
+    assert "'/assets/app.js?v=264'" in sw_js
     assert "'/assets/conversion_engine.js?v=5.2.5'" in sw_js
     assert "'/assets/local_pdf_worker.js?v=37'" in sw_js
 

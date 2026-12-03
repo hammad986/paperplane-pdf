@@ -42,6 +42,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     icc-profiles-free \
     chromium \
     fonts-dejavu-core \
+    fonts-noto-core \
+    fonts-wqy-zenhei \
+    fonts-ipafont-gothic \
+    fonts-hosny-amiri \
     && profile="$(find /usr/share/color/icc -type f -iname 'sRGB.icc' -print -quit)" \
     && test -n "$profile" \
     && if [ "$profile" != "/usr/share/color/icc/sRGB.icc" ]; then install -D "$profile" /usr/share/color/icc/sRGB.icc; fi \

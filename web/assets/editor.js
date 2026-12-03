@@ -60,7 +60,7 @@
 //   label:     string  (APPROVED|DRAFT|CONFIDENTIAL|REVIEWED|REJECTED)
 // }
 
-const EDITOR_VERSION = '2.0.0';
+const EDITOR_VERSION = '1.0.0';
 
 // Maximum undo history steps
 const MAX_HISTORY = 100;
@@ -105,7 +105,11 @@ class EditorState {
   }
 
   getObjects(page) {
-    return this._pages.get(page) || [];
+    const p = Number(page) || 1;
+    const direct = this._pages.get(p);
+    if (direct && direct.length) return direct;
+    const strList = this._pages.get(String(p));
+    return strList || direct || [];
   }
 
   getAllObjects() {
@@ -115,7 +119,8 @@ class EditorState {
   }
 
   addObject(obj) {
-    const page = obj.page;
+    const page = Number(obj.page) || 1;
+    obj.page = page;
     if (!this._pages.has(page)) this._pages.set(page, []);
     this._pages.get(page).push(obj);
     this._dirty = true;
@@ -173,7 +178,10 @@ class EditorState {
   }
 
   clearPage(page) {
-    this._pages.set(page, []);
+    const p = Number(page) || 1;
+    this._pages.delete(page);
+    this._pages.delete(String(p));
+    this._pages.set(p, []);
     this._dirty = true;
   }
 
@@ -1832,15 +1840,28 @@ class PaperplaneEditorController {
   }
 
   clearPage(page) {
-    const p = page || (this.canvas ? this.canvas._currentPage : 1);
+    const p = Number(page || (this.canvas ? this.canvas._currentPage : 1)) || 1;
     const hadAnyOnPage = (this.editorState.getObjects(p) || []).length > 0;
+    this.selection.deselect();
+    if (this.canvas) {
+      this.canvas._selectedId = null;
+      this.canvas._freehandPoints = [];
+      this.canvas._tempShape = null;
+      this.canvas._dragObj = null;
+      this.canvas._dragHandle = null;
+      this.canvas._interacting = false;
+    }
     if (hadAnyOnPage) {
       this.history.record('Clear page', () => this.editorState.clearPage(p));
-      if (this.canvas) {
-        this.canvas._selectedId = null;
-        this.canvas.redraw();
-      }
     }
+    if (this.canvas) {
+      this.canvas.redraw();
+    }
+    document.querySelectorAll('.pdf-draw-canvas, #pdf-draw-canvas').forEach(cv => {
+      if (this.canvas?._editCanvas && cv === this.canvas._editCanvas) return;
+      const ctx = cv.getContext?.('2d');
+      if (ctx) ctx.clearRect(0, 0, cv.width, cv.height);
+    });
     const remainingTotal = this.editorState.getAllObjects().length;
     if (remainingTotal === 0) {
       this.editorState.markClean();
@@ -1851,6 +1872,12 @@ class PaperplaneEditorController {
       this._markUnsaved();
     }
     this._updateHistoryButtons();
+    if (typeof window.showToast === 'function') {
+      window.showToast(
+        hadAnyOnPage ? `Cleared annotations on page ${p}.` : `No annotations to clear on page ${p}.`,
+        'info',
+      );
+    }
   }
 
   clearAll() {

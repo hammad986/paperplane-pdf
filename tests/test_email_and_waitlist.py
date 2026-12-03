@@ -76,6 +76,7 @@ def test_resend_api_dispatch(monkeypatch):
         return MockResponse()
 
     monkeypatch.setattr("email_service.RESEND_API_KEY", "re_test_mock_key")
+    monkeypatch.setattr("email_service.SMTP_FROM_EMAIL", "noreply@example.test")
     monkeypatch.setattr("urllib.request.urlopen", mock_urlopen)
 
     res = send_login_notification("user@example.com", client_ip="192.168.1.1", user_agent="Chrome/120")

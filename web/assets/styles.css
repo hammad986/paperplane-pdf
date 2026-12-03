@@ -1645,6 +1645,8 @@ textarea::placeholder {
   padding: 24px;
   box-shadow: var(--shadow-md);
   margin-top: 14px;
+  scroll-margin-top: calc(var(--topbar-height, 84px) + 12px);
+  scroll-margin-bottom: calc(122px + env(safe-area-inset-bottom, 0px));
 }
 
 .progress-header {
@@ -3467,7 +3469,13 @@ body.dark-mode .btn-cancel:hover {
   font-size: 19px;
   color: #9ca3af !important;
   cursor: pointer;
-  padding: 6px 8px;
+  min-width: 44px;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  padding: 10px;
   border-radius: 8px;
   line-height: 1;
   transition: all 0.15s ease;
@@ -8442,14 +8450,18 @@ body:not(.dark-mode) .waitlist-email-input {
 
   .mobile-view-pill { flex: 0 1 auto; max-width: min(34vw, 140px); min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   @media (min-width: 601px) and (max-width: 900px) {
-    .topbar { height: auto !important; min-height: 60px; flex-wrap: nowrap !important; }
-    .topbar-left { flex: 1 1 auto !important; min-width: 0 !important; flex-wrap: nowrap !important; }
+    .topbar { height: auto !important; min-height: 60px; flex-wrap: wrap !important; }
+    .topbar-left { min-width: 0 !important; }
     .breadcrumb-trail {
       display: flex !important;
-      flex: 1 1 auto !important;
+      flex: 1 0 100% !important;
+      flex-wrap: wrap !important;
       min-width: 0 !important;
       font-size: 12px !important;
-      gap: 5px !important;
+      gap: 4px 6px !important;
+      white-space: normal !important;
+      overflow: visible !important;
+      text-overflow: clip !important;
     }
     .mobile-view-pill { display: none !important; }
   }
@@ -8555,10 +8567,24 @@ body:not(.dark-mode) .waitlist-email-input {
     grid-area: context;
     max-width: 100%;
     min-width: 0;
-    overflow: hidden;
+    overflow: visible;
   }
 
-  .breadcrumb-trail { max-width: 100%; }
+  .breadcrumb-trail {
+    max-width: 100%;
+    flex-wrap: wrap;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+  }
+
+  .breadcrumb-trail > b,
+  .breadcrumb-trail > span:last-child {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+  }
 
   .workspace-tabs {
     position: static;

@@ -270,18 +270,23 @@ def test_robots_allows_public_pages_and_points_to_sitemap():
 
 
 def test_cleanup_endpoint_queues_daemon_instead_of_running_inline():
-    # Unauthenticated must be blocked (P1-2 Security Fix)
+    # Unauthenticated and non-admin paid tiers must be blocked (P1-2 / ID 554 Security Fix)
     unauth = client.post("/api/system/cleanup")
     assert unauth.status_code == 401
 
-    # Authenticated privileged user succeeds
     import uuid
-    from persistence import create_user, set_user_tier, create_session
+    import server
+    from persistence import create_user, set_user_tier, create_session, create_admin_session
     u_email = f"cleaner_{uuid.uuid4().hex[:6]}@example.com"
     uid = create_user(u_email, "CleanPass123!")
     set_user_tier(uid, "pro")
     sess = create_session(u_email, "CleanPass123!")
-    auth_res = client.post("/api/system/cleanup", headers={"Authorization": f"Bearer {sess['token']}"})
+    pro_res = client.post("/api/system/cleanup", headers={"Authorization": f"Bearer {sess['token']}"})
+    assert pro_res.status_code == 403
+
+    admin_email = next(iter(server.ADMIN_OWNER_EMAILS))
+    admin_tok = create_admin_session(admin_email, "127.0.0.1")
+    auth_res = client.post("/api/system/cleanup", headers={"X-Admin-Session": admin_tok})
     assert auth_res.status_code == 200
     assert auth_res.json() == {
         "status": "queued",
