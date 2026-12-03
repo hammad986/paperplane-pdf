@@ -368,6 +368,10 @@ def test_v37_id551_rtl_arabic_and_cjk_translation_layout(tmp_path, monkeypatch):
     with fitz.open(str(out_ja)) as doc:
         assert "財務" in doc[0].get_text()
 
+    css_rules = ai_engine._translation_font_face_css()
+    if css_rules:
+        assert "file://" not in css_rules
+
 
 def test_v37_id562_html_to_pdf_ssrf_redirects_and_chrome_isolation(tmp_path, monkeypatch):
     def fake_resolve_public(host: str, port: int = 80):

@@ -3498,7 +3498,7 @@ def _translation_font_face_css() -> str:
     for family, bucket in family_map:
         path = _first_existing_font(_SCRIPT_FONT_PATHS[bucket])
         if path is not None:
-            rules.append(f'@font-face {{ font-family: "{family}"; src: url("{path.as_uri()}"); }}')
+            rules.append(f'@font-face {{ font-family: "{family}"; src: url("{path.as_posix()}"); }}')
     return " ".join(rules)
 
 
