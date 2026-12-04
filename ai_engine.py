@@ -945,10 +945,62 @@ def _acquire_live_bluesminds_slot(
                     fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
         remaining_budget = max(0.0, float(wait_budget_s) - slept)
         if wait_s > remaining_budget:
-            raise TimeoutError(f"Bluesminds rate-limit wait ({wait_s:.1f}s) exceeds budget ({remaining_budget:.1f}s)")
+            raise TimeoutError(f"Bluesminds quota window wait ({wait_s:.1f}s) exceeds budget ({remaining_budget:.1f}s)")
         sleep_chunk = min(wait_s + 0.05, max(0.05, remaining_budget))
         time.sleep(sleep_chunk)
         slept += sleep_chunk
+
+
+def _recent_bluesminds_slot_count(*, _state_path: Path | None = None) -> int:
+    path = _state_path or _BLUESMINDS_RPM_STATE_PATH
+    if not path.exists():
+        return 0
+    now = time.time()
+    cutoff = now - _BLUESMINDS_RPM_WINDOW_SECONDS
+    try:
+        state = json.loads(path.read_text(encoding="utf-8") or "{}")
+        if not isinstance(state, dict):
+            return 0
+        return sum(1 for ts in (state.get("timestamps") or []) if isinstance(ts, (int, float)) and cutoff < float(ts) <= now + 5.0)
+    except Exception:
+        return 0
+
+
+def _live_bluesminds_cooldown_remaining(*, _state_path: Path | None = None) -> float:
+    path = _state_path or _BLUESMINDS_RPM_STATE_PATH
+    if not path.exists():
+        return 0.0
+    now = time.time()
+    try:
+        state = json.loads(path.read_text(encoding="utf-8") or "{}")
+        if not isinstance(state, dict):
+            return 0.0
+        return max(0.0, float(state.get("cooldown_until") or 0.0) - now)
+    except Exception:
+        return 0.0
+
+
+def _bluesminds_429_cooldown_seconds(
+    error: BaseException,
+    retry_after: str | None = None,
+    *,
+    _state_path: Path | None = None,
+) -> float:
+    body = ""
+    if isinstance(error, urllib.error.HTTPError) and getattr(error, "fp", None) is not None:
+        try:
+            raw = error.read(400)
+            body = raw.decode("utf-8", errors="ignore").lower() if isinstance(raw, bytes) else str(raw).lower()
+        except Exception:
+            body = ""
+    if ("maximum" in body and "minute" in body) or "total request limit" in body or _recent_bluesminds_slot_count(_state_path=_state_path) >= 6:
+        return 64.0
+    if retry_after:
+        try:
+            return max(2.0, min(64.0, float(retry_after)))
+        except ValueError:
+            pass
+    return 4.0
 
 
 def _record_live_bluesminds_429(
@@ -962,7 +1014,7 @@ def _record_live_bluesminds_429(
     path = _state_path or _BLUESMINDS_RPM_STATE_PATH
     now = time.time()
     cutoff = now - _BLUESMINDS_RPM_WINDOW_SECONDS
-    cooldown = now + max(5.0, min(90.0, float(wait_seconds)))
+    cooldown = now + max(2.0, min(90.0, float(wait_seconds)))
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+", encoding="utf-8") as fh:
         if fcntl is not None:
@@ -1075,7 +1127,11 @@ def stream_bluesminds(system_prompt: str, user_prompt: str, timeout_seconds: flo
                 req = build_stream_req()
                 continue
             if exc.code == 429 and _is_live_bluesminds(provider_name):
-                _record_live_bluesminds_429(64.0)
+                wait_s = _bluesminds_429_cooldown_seconds(exc, exc.headers.get("Retry-After") if exc.headers else None)
+                _record_live_bluesminds_429(wait_s)
+                if wait_s <= 10.0 and not received_content and attempt + 1 < attempts:
+                    attempt += 1
+                    continue
                 fallback_answer = complete_with_configured_fallback(
                     system_prompt, user_prompt, exc, timeout_seconds=timeout_seconds
                 )
@@ -1102,7 +1158,7 @@ def stream_bluesminds(system_prompt: str, user_prompt: str, timeout_seconds: flo
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError) as exc:
             logger.warning("AI streaming provider connection failed: %s", exc)
             last_error = exc
-            rate_wait_exhausted = isinstance(exc, TimeoutError) and "rate-limit wait" in str(exc)
+            rate_wait_exhausted = isinstance(exc, TimeoutError) and "quota window wait" in str(exc)
             if not rate_wait_exhausted and not received_content and attempt + 1 < attempts:
                 time.sleep(retry_delays[min(attempt, len(retry_delays) - 1)])
                 attempt += 1
@@ -1453,11 +1509,14 @@ def _provider_request(
                     continue
             if error.code == 429 and _is_live_bluesminds(provider):
                 retry_after = error.headers.get("Retry-After") if error.headers else None
-                wait_s = max(64.0, retry_delay(attempt, retry_after))
+                wait_s = _bluesminds_429_cooldown_seconds(error, retry_after)
                 _record_live_bluesminds_429(wait_s)
                 doc_deadline = getattr(_AI_DOC_DEADLINE, "deadline", None)
-                if attempt + 1 < attempts and doc_deadline is not None and (doc_deadline - time.monotonic()) > (wait_s + 20.0):
-                    _acquire_live_bluesminds_slot(provider, wait_budget_s=(doc_deadline - time.monotonic()) - 18.0)
+                can_retry_short = wait_s <= 10.0 and (request_deadline - time.monotonic()) > (wait_s + 5.0)
+                can_retry_doc = doc_deadline is not None and (doc_deadline - time.monotonic()) > (wait_s + 20.0)
+                if attempt + 1 < attempts and (can_retry_short or can_retry_doc):
+                    wait_cap = ((doc_deadline - time.monotonic()) - 18.0) if doc_deadline is not None else max(0.0, (request_deadline - time.monotonic()) - 5.0)
+                    _acquire_live_bluesminds_slot(provider, wait_budget_s=wait_cap)
                     request_deadline = time.monotonic() + total_timeout
                     attempt += 1
                     continue
@@ -3725,7 +3784,7 @@ def _translate_text_batch(
         live_bm = _current_live_bluesminds()
         for attempt_idx in range(total_tries):
             _wait_translation_pacer(deadline)
-            single_timeout = _bounded_document_timeout(deadline, min(TRANSLATION_CALL_TIMEOUT_SECONDS, 55.0))
+            single_timeout = _bounded_document_timeout(deadline, min(TRANSLATION_CALL_TIMEOUT_SECONDS, 60.0))
             try:
                 response = call_llm(
                     system_prompt,
@@ -3744,13 +3803,17 @@ def _translate_text_batch(
                     tok in err_lower for tok in ("408", "500", "502", "503", "504", "timeout", "timed out", "empty", "invalid")
                 )
                 is_live_llm = call_llm is _ORIGINAL_CALL_LLM
+                cd_rem = 0.0
                 if hit_429:
                     if live_bm:
-                        _record_live_bluesminds_429(64.0)
+                        cd_rem = _live_bluesminds_cooldown_remaining()
+                        if cd_rem <= 0.5:
+                            cd_rem = 64.0 if _recent_bluesminds_slot_count() >= 6 else 4.0
+                            _record_live_bluesminds_429(cd_rem)
                     else:
                         _note_translation_pacer_429((16.0 + attempt_idx * 6.0) if is_live_llm else (2.5 + attempt_idx * 1.5))
                 remaining = deadline - time.monotonic()
-                min_remaining_needed = 78.0 if (hit_429 and live_bm) else 10.0
+                min_remaining_needed = max(12.0, cd_rem + 14.0) if (hit_429 and live_bm) else 10.0
                 if not transient or attempt_idx + 1 >= total_tries or remaining <= min_remaining_needed:
                     raise RuntimeError(f"Translation provider failed ({failure_class}).") from error
                 backoff = (
@@ -3880,7 +3943,53 @@ def _first_existing_font(candidates: list[Path]) -> Path | None:
     return next((path for path in candidates if path.is_file()), None)
 
 
-def _translation_font_face_css() -> str:
+def _detect_translation_script_bucket(text: str) -> str:
+    if any(0x0600 <= ord(ch) <= 0x06FF or 0x0750 <= ord(ch) <= 0x077F or 0x08A0 <= ord(ch) <= 0x08FF for ch in text):
+        return "arabic"
+    if any(0x3040 <= ord(ch) <= 0x30FF for ch in text):
+        return "japanese"
+    if any(0x4E00 <= ord(ch) <= 0x9FFF or 0x3400 <= ord(ch) <= 0x4DBF or 0xAC00 <= ord(ch) <= 0xD7AF for ch in text):
+        return "cjk"
+    return "default"
+
+
+_BUILTIN_HTML_SCRIPT_CACHE: dict[str, bool] = {}
+
+
+def _supports_builtin_html_script(script_key: str) -> bool:
+    cached = _BUILTIN_HTML_SCRIPT_CACHE.get(script_key)
+    if cached is not None:
+        return cached
+    samples = {
+        "default": "Evaluación ñ",
+        "devanagari": "संक्षिप्त",
+        "arabic": "مرحبا",
+        "japanese": "日本語",
+        "cjk": "中文测试",
+    }
+    probe = samples.get(script_key)
+    if not probe:
+        _BUILTIN_HTML_SCRIPT_CACHE[script_key] = False
+        return False
+    supported = False
+    try:
+        with fitz.open() as probe_doc:
+            p1 = probe_doc.new_page(width=180, height=30)
+            sp1, _ = p1.insert_htmlbox(p1.rect, f"<div>{probe}</div>", css="body { font: 12pt sans-serif; }", scale_low=0.0)
+            s1 = p1.get_pixmap().samples
+            tofu_probe = "\uFFFD" * len(probe)
+            p2 = probe_doc.new_page(width=180, height=30)
+            p2.insert_htmlbox(p2.rect, f"<div>{tofu_probe}</div>", css="body { font: 12pt sans-serif; }", scale_low=0.0)
+            s2 = p2.get_pixmap().samples
+            has_ink = any(s1[i] < 220 for i in range(0, len(s1), 3))
+            supported = sp1 >= 0 and has_ink and s1 != s2
+    except Exception:
+        supported = False
+    _BUILTIN_HTML_SCRIPT_CACHE[script_key] = supported
+    return supported
+
+
+def _translation_font_face_css(script_bucket: str | None = None) -> str:
     family_map = (
         ("PaperplaneArabic", "arabic"),
         ("PaperplaneNotoArabic", "arabic"),
@@ -3888,17 +3997,24 @@ def _translation_font_face_css() -> str:
         ("PaperplaneJapanese", "japanese"),
         ("PaperplaneCJK", "cjk"),
     )
+    selected_bucket = script_bucket if script_bucket in _SCRIPT_FONT_PATHS else None
     rules: list[str] = []
     for family, bucket in family_map:
+        if selected_bucket is not None and bucket != selected_bucket:
+            continue
         path = _first_existing_font(_SCRIPT_FONT_PATHS[bucket])
         if path is not None:
             rules.append(f'@font-face {{ font-family: "{family}"; src: url("{path.as_posix()}"); }}')
     return " ".join(rules)
 
 
-def _load_translation_script_fonts() -> dict[str, fitz.Font | None]:
+def _load_translation_script_fonts(buckets: set[str] | None = None) -> dict[str, fitz.Font | None]:
+    target_buckets = ({"default"} | set(buckets)) if buckets is not None else set(_SCRIPT_FONT_PATHS)
     fonts: dict[str, fitz.Font | None] = {}
     for bucket, candidates in _SCRIPT_FONT_PATHS.items():
+        if bucket not in target_buckets:
+            fonts[bucket] = None
+            continue
         font_path = _first_existing_font(candidates)
         if font_path is None:
             fonts[bucket] = None
@@ -4009,23 +4125,24 @@ def _translate_pdf_layout_impl(
         "fallback_used": False,
         "warnings": [],
     })
-    with fitz.open(str(pdf_path)) as doc, fitz.open() as out_doc, fitz.open() as overlays:
-        report_data["pages_seen"] = doc.page_count
+    with fitz.open() as out_doc:
         blocks: list[tuple[int, fitz.Rect, str]] = []
         block_rotations: list[int] = []
         block_styles: list[tuple[str, float]] = []
-        for page in doc:
-            text_dict = page.get_text("dict")
-            rotations_by_bounds = _translation_block_rotations(page, text_dict)
-            styles_by_bounds = _translation_block_styles(text_dict)
-            for block in page.get_text("blocks"):
-                if len(block) < 7 or block[6] != 0 or len(block[4].strip()) < 2:
-                    continue
-                report_data["blocks_seen"] += 1
-                blocks.append((page.number, fitz.Rect(block[:4]), block[4].strip()))
-                bounds_key = tuple(round(float(value), 2) for value in block[:4])
-                block_rotations.append(rotations_by_bounds.get(bounds_key, 0))
-                block_styles.append(styles_by_bounds.get(bounds_key, ("#19202a", 10.0)))
+        with fitz.open(str(pdf_path)) as doc:
+            report_data["pages_seen"] = doc.page_count
+            for page in doc:
+                text_dict = page.get_text("dict")
+                rotations_by_bounds = _translation_block_rotations(page, text_dict)
+                styles_by_bounds = _translation_block_styles(text_dict)
+                for block in page.get_text("blocks"):
+                    if len(block) < 7 or block[6] != 0 or len(block[4].strip()) < 2:
+                        continue
+                    report_data["blocks_seen"] += 1
+                    blocks.append((page.number, fitz.Rect(block[:4]), block[4].strip()))
+                    bounds_key = tuple(round(float(value), 2) for value in block[:4])
+                    block_rotations.append(rotations_by_bounds.get(bounds_key, 0))
+                    block_styles.append(styles_by_bounds.get(bounds_key, ("#19202a", 10.0)))
 
         segments: list[tuple[int, str]] = []
         block_segments: list[list[tuple[int, str]]] = []
@@ -4050,7 +4167,7 @@ def _translate_pdf_layout_impl(
         if TRANSLATION_BATCH_SIZE == 16 and len(segments) > 48:
             batches = _build_translation_batches(segments, max_segments=52, max_characters=5500)
         elif TRANSLATION_BATCH_SIZE == 16 and len(segments) > 16:
-            batches = _build_translation_batches(segments, max_segments=12, max_characters=2800)
+            batches = _build_translation_batches(segments, max_segments=16, max_characters=3800)
         else:
             batches = _build_translation_batches(segments)
         is_live_translation = (
@@ -4386,225 +4503,243 @@ def _translate_pdf_layout_impl(
             if ids and any(segment_id in translated_segments for segment_id, _ in ids)
         }
 
-        # Copy the actual page contents so that text successfully translated can
-        # be removed from the searchable layer rather than hidden under a box.
+        # Copy the actual page contents from a short-lived source handle so the
+        # full source PDF is freed before overlay rasterization and saving.
         _emit_monotonic_progress(92, "Preparing translated PDF layout…")
-        out_doc.insert_pdf(doc, links=True, annots=True)
+        with fitz.open(str(pdf_path)) as src_doc:
+            out_doc.insert_pdf(src_doc, links=True, annots=True)
 
         lang_norm = str(target_language or "").strip().lower()
         is_rtl_lang = lang_norm in {"ar", "arabic", "he", "hebrew", "ur", "urdu", "fa", "persian", "farsi"}
-        font_face_rules = _translation_font_face_css()
-        placed: list[tuple[int, fitz.Rect, str, int, int]] = []
-        placed_block_ids: set[int] = set()
-        placed_source_chars = 0
-        changed_source_chars = 0.0
-        for index, translation in translated.items():
-            number, bounds, source_text = blocks[index]
-            bounds &= out_doc[number].rect
-            if bounds.is_empty:
-                continue
-            rotation = block_rotations[index]
-            vertical = rotation in (90, 270)
-            overlay_width, overlay_height = (
-                (bounds.height, bounds.width) if vertical else (bounds.width, bounds.height)
-            )
-            source_color, source_size = block_styles[index]
-            font_size = 5.5 if vertical else min(48, max(5.5, source_size))
-            initial_scale = 0.7 if vertical else min(0.45, 4.5 / font_size)
-            has_arabic_chars = any(0x0600 <= ord(ch) <= 0x06FF or 0x0750 <= ord(ch) <= 0x077F or 0x08A0 <= ord(ch) <= 0x08FF for ch in translation)
-            block_is_rtl = is_rtl_lang or has_arabic_chars
-            dir_attr = ' dir="rtl"' if block_is_rtl else ""
-            dir_css = "direction: rtl; text-align: right; unicode-bidi: embed;" if block_is_rtl else ""
-            html_payload = f'<div{dir_attr}>{escape(translation).replace(chr(10), "<br>")}</div>'
-            css_payload = (
-                f"{font_face_rules} body {{ margin: 0; font: {font_size}pt "
-                f"'PaperplaneNotoArabic', 'PaperplaneDevanagari', 'PaperplaneJapanese', 'PaperplaneCJK', "
-                f"'Noto Sans Arabic', 'Noto Naskh Arabic', 'Noto Sans Devanagari', 'Noto Sans CJK SC', "
-                f"'Noto Sans CJK JP', 'WenQuanYi Zen Hei', 'IPAGothic', 'Nirmala UI', 'Mangal', "
-                f"'DejaVu Sans', sans-serif; color: {source_color}; {dir_css} }}"
-            )
-            overlay = None
-            spare = -1.0
-            for candidate_scale in (initial_scale, min(initial_scale, 0.25), min(initial_scale, 0.12), 0.0):
-                trial_overlay = overlays.new_page(width=overlay_width, height=overlay_height)
-                spare, _ = trial_overlay.insert_htmlbox(
-                    trial_overlay.rect,
-                    html_payload,
-                    css=css_payload,
-                    scale_low=candidate_scale,
-                )
-                if spare >= 0:
-                    overlay = trial_overlay
-                    break
-                overlays.delete_page(trial_overlay.number)
-            if overlay is None or spare < 0:
-                continue
-            placed.append((number, bounds, translation, overlay.number, rotation))
-            placed_block_ids.add(index)
-            placed_source_chars += translated_source_chars_by_block.get(index, 0)
-            changed_source_chars += translated_source_chars_by_block.get(index, 0) * _translation_change_fraction(source_text, translation)
-            report_data["blocks_rotated"] += int(bool(rotation))
-
-        _emit_monotonic_progress(95, "Replacing source text blocks with translations…")
-        # Redact only blocks for which a replacement fitted. Keep images and
-        # vector artwork, and leave failed/untranslated blocks intact.
-        for number, bounds, _, _, _ in placed:
-            out_doc[number].add_redact_annot(bounds, fill=False, cross_out=False)
-        for number in {number for number, _, _, _, _ in placed}:
-            out_doc[number].apply_redactions(images=0, graphics=0)
-
-        # MuPDF currently shapes Devanagari visually but can write a broken
-        # ToUnicode map for its generated PDF text. Rasterize only translated
-        # text boxes, then add an invisible standards-based Unicode text layer
-        # below with ReportLab's embedded TrueType font.
-        overlay_scale = 2 if len(placed) > 350 else (3 if len(placed) > 150 else 4)
+        css_header_by_bucket: dict[str, str] = {}
+        overlay_scale = 2 if len(translated) > 350 else (3 if len(translated) > 150 else 4)
         overlay_matrix = fitz.Matrix(overlay_scale, overlay_scale)
-        for idx_placed, (number, bounds, _, overlay_number, rotation) in enumerate(placed, start=1):
-            page = out_doc[number]
-            text_page = overlays[overlay_number]
-            rendered = text_page.get_pixmap(matrix=overlay_matrix, alpha=True)
-            page.insert_image(bounds, stream=rendered.tobytes("png"), overlay=True, rotate=rotation)
-            rendered = None
-            report_data["blocks_translated"] += 1
-            if idx_placed % 250 == 0:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=str(output_path.parent)) as png_tmp_dir:
+            tmp_png_root = Path(png_tmp_dir)
+            placed: list[tuple[int, fitz.Rect, str, Path, int]] = []
+            placed_block_ids: set[int] = set()
+            placed_source_chars = 0
+            changed_source_chars = 0.0
+            scratch_doc = fitz.open()
+            try:
+                for step_num, (index, translation) in enumerate(translated.items(), start=1):
+                    number, bounds, source_text = blocks[index]
+                    bounds &= out_doc[number].rect
+                    if bounds.is_empty:
+                        continue
+                    rotation = block_rotations[index]
+                    vertical = rotation in (90, 270)
+                    overlay_width, overlay_height = (
+                        (bounds.height, bounds.width) if vertical else (bounds.width, bounds.height)
+                    )
+                    source_color, source_size = block_styles[index]
+                    font_size = 5.5 if vertical else min(48, max(5.5, source_size))
+                    bucket = _detect_translation_script_bucket(translation)
+                    script_probe_key = (
+                        "devanagari"
+                        if bucket == "default" and any(0x0900 <= ord(ch) <= 0x097F for ch in translation)
+                        else bucket
+                    )
+                    font_face_rules = css_header_by_bucket.get(script_probe_key)
+                    if font_face_rules is None:
+                        font_face_rules = (
+                            ""
+                            if _supports_builtin_html_script(script_probe_key)
+                            else _translation_font_face_css(bucket)
+                        )
+                        css_header_by_bucket[script_probe_key] = font_face_rules
+                    has_arabic_chars = bucket == "arabic"
+                    block_is_rtl = is_rtl_lang or has_arabic_chars
+                    dir_attr = ' dir="rtl"' if block_is_rtl else ""
+                    dir_css = "direction: rtl; text-align: right; unicode-bidi: embed;" if block_is_rtl else ""
+                    html_payload = f'<div{dir_attr}>{escape(translation).replace(chr(10), "<br>")}</div>'
+                    if font_face_rules:
+                        primary_font = {
+                            "arabic": "'PaperplaneNotoArabic', 'PaperplaneArabic', 'Noto Sans Arabic', 'Noto Naskh Arabic'",
+                            "japanese": "'PaperplaneJapanese', 'IPAPGothic', 'IPAGothic', 'Noto Sans CJK JP'",
+                            "cjk": "'PaperplaneCJK', 'WenQuanYi Zen Hei', 'Noto Sans CJK SC'",
+                        }.get(bucket, "'PaperplaneDevanagari', 'FreeSans'")
+                        font_stack = f"{primary_font}, 'DejaVu Sans', sans-serif"
+                    else:
+                        font_stack = "sans-serif"
+                    css_payload = (
+                        f"{font_face_rules} body {{ margin: 0; font: {font_size}pt "
+                        f"{font_stack}; color: {source_color}; {dir_css} }}"
+                    )
+                    png_path: Path | None = None
+                    trial_overlay = scratch_doc.new_page(width=overlay_width, height=overlay_height)
+                    spare, _ = trial_overlay.insert_htmlbox(
+                        trial_overlay.rect,
+                        html_payload,
+                        css=css_payload,
+                        scale_low=0.0,
+                    )
+                    if spare >= 0:
+                        pix = trial_overlay.get_pixmap(matrix=overlay_matrix, alpha=True)
+                        png_path = tmp_png_root / f"b_{index}.png"
+                        png_path.write_bytes(pix.tobytes("png"))
+                        pix = None
+                    scratch_doc.delete_page(trial_overlay.number)
+                    if png_path is None or spare < 0:
+                        continue
+                    placed.append((number, bounds, translation, png_path, rotation))
+                    placed_block_ids.add(index)
+                    placed_source_chars += translated_source_chars_by_block.get(index, 0)
+                    changed_source_chars += translated_source_chars_by_block.get(index, 0) * _translation_change_fraction(source_text, translation)
+                    report_data["blocks_rotated"] += int(bool(rotation))
+                    if step_num % 50 == 0:
+                        scratch_doc.close()
+                        scratch_doc = fitz.open()
+                        gc.collect()
+            finally:
+                scratch_doc.close()
                 gc.collect()
 
-        _emit_monotonic_progress(98, "Finalizing translated PDF layers…")
+            _emit_monotonic_progress(95, "Replacing source text blocks with translations…")
+            # Redact only blocks for which a replacement fitted. Keep images and
+            # vector artwork, and leave failed/untranslated blocks intact.
+            for number, bounds, _, _, _ in placed:
+                out_doc[number].add_redact_annot(bounds, fill=False, cross_out=False)
+            for number in {number for number, _, _, _, _ in placed}:
+                out_doc[number].apply_redactions(images=0, graphics=0)
 
-        report_data["blocks_preserved"] = report_data["blocks_seen"] - report_data["blocks_translated"]
-        total_source_chars = sum(len(source_text) for _, _, source_text in blocks)
-        translated_source_chars = placed_source_chars
-        report_data["source_characters_seen"] = total_source_chars
-        report_data["source_characters_translated"] = translated_source_chars
-        report_data["translated_fraction"] = (
-            translated_source_chars / total_source_chars if total_source_chars else 0.0
-        )
-        report_data["text_segments_seen"] = sum(len(ids) for ids in block_segments)
-        report_data["text_segments_unique"] = len(segments)
-        report_data["text_segments_translated"] = sum(
-            len(block_segments[index]) for index in placed_block_ids
-        )
-        report_data["translated_segment_fraction"] = (
-            report_data["text_segments_translated"] / report_data["text_segments_seen"]
-            if report_data["text_segments_seen"] else 0.0
-        )
-        report_data["translated_block_fraction"] = (
-            report_data["blocks_translated"] / report_data["blocks_seen"]
-            if report_data["blocks_seen"] else 0.0
-        )
-        report_data["minimum_acceptable_fraction"] = 0.5
-        block_fraction = report_data["translated_block_fraction"]
-        segment_fraction = report_data["translated_segment_fraction"]
-        character_fraction = report_data["translated_fraction"]
-        if not report_data["blocks_translated"]:
-            report_data["translation_status"] = "failed"
-            report_data["fallback_used"] = True
-            report_data["warnings"].append("No text blocks were translated.")
-            if batch_failures:
-                failure_labels = list(dict.fromkeys(
-                    _safe_provider_failure_label(RuntimeError(reason))
-                    for _, _, reason in batch_failures
-                ))
-                report_data["failure_class"] = failure_labels
-                failure_summary = "; ".join(failure_labels[:3])
+            # MuPDF currently shapes Devanagari visually but can write a broken
+            # ToUnicode map for its generated PDF text. Rasterize only translated
+            # text boxes, then add an invisible standards-based Unicode text layer
+            # below with TrueType fonts.
+            for idx_placed, (number, bounds, _, png_path, rotation) in enumerate(placed, start=1):
+                out_doc[number].insert_image(bounds, filename=str(png_path), overlay=True, rotate=rotation)
+                png_path.unlink(missing_ok=True)
+                report_data["blocks_translated"] += 1
+                if idx_placed % 250 == 0:
+                    gc.collect()
+
+            report_data["blocks_preserved"] = report_data["blocks_seen"] - report_data["blocks_translated"]
+            total_source_chars = sum(len(source_text) for _, _, source_text in blocks)
+            translated_source_chars = placed_source_chars
+            report_data["source_characters_seen"] = total_source_chars
+            report_data["source_characters_translated"] = translated_source_chars
+            report_data["translated_fraction"] = (
+                translated_source_chars / total_source_chars if total_source_chars else 0.0
+            )
+            report_data["text_segments_seen"] = sum(len(ids) for ids in block_segments)
+            report_data["text_segments_unique"] = len(segments)
+            report_data["text_segments_translated"] = sum(
+                len(block_segments[index]) for index in placed_block_ids
+            )
+            report_data["translated_segment_fraction"] = (
+                report_data["text_segments_translated"] / report_data["text_segments_seen"]
+                if report_data["text_segments_seen"] else 0.0
+            )
+            report_data["translated_block_fraction"] = (
+                report_data["blocks_translated"] / report_data["blocks_seen"]
+                if report_data["blocks_seen"] else 0.0
+            )
+            report_data["minimum_acceptable_fraction"] = 0.5
+            block_fraction = report_data["translated_block_fraction"]
+            segment_fraction = report_data["translated_segment_fraction"]
+            character_fraction = report_data["translated_fraction"]
+            if not report_data["blocks_translated"]:
+                report_data["translation_status"] = "failed"
+                report_data["fallback_used"] = True
+                report_data["warnings"].append("No text blocks were translated.")
+                if batch_failures:
+                    failure_labels = list(dict.fromkeys(
+                        _safe_provider_failure_label(RuntimeError(reason))
+                        for _, _, reason in batch_failures
+                    ))
+                    report_data["failure_class"] = failure_labels
+                    failure_summary = "; ".join(failure_labels[:3])
+                    raise RuntimeError(
+                        f"Translation failed for all text batches ({failure_summary}). "
+                        "No text was translated; no translated PDF was produced."
+                    )
                 raise RuntimeError(
-                    f"Translation failed for all text batches ({failure_summary}). "
-                    "No text was translated; no translated PDF was produced."
+                    "No text was translated. The translation service did not produce a translated PDF; please retry later."
                 )
-            raise RuntimeError(
-                "No text was translated. The translation service did not produce a translated PDF; please retry later."
-            )
-        if (block_fraction < report_data["minimum_acceptable_fraction"]
-                or character_fraction < report_data["minimum_acceptable_fraction"]):
-            report_data["translation_status"] = "failed"
-            block_percent = round(block_fraction * 100)
-            segment_percent = round(segment_fraction * 100)
-            character_percent = round(character_fraction * 100)
-            report_data["warnings"].append(
-                f"Only {block_percent}% of text blocks, {segment_percent}% of text segments, and "
-                f"{character_percent}% of source characters were translated; block and character "
-                "coverage must each reach at least 50%."
-            )
-            raise RuntimeError(
-                f"Only {block_percent}% of text blocks, {segment_percent}% of text segments, and "
-                f"{character_percent}% of source characters were translated (minimum 50% for "
-                "blocks and characters). No translated PDF was produced."
-            )
-        report_data["translation_change_fraction"] = (
-            changed_source_chars / total_source_chars if total_source_chars else 0.0
-        )
-        report_data["minimum_change_fraction"] = 0.1
-        if report_data["blocks_translated"] and report_data["translation_change_fraction"] < report_data["minimum_change_fraction"]:
-            report_data["translation_status"] = "failed"
-            change_percent = report_data["translation_change_fraction"]
-            report_data["warnings"].append(
-                f"Only {change_percent:.0%} of source text changed in the translation; "
-                "at least 10% is required to provide a translated PDF."
-            )
-            raise RuntimeError(
-                f"Only {change_percent:.0%} of source text changed during translation "
-                "(minimum 10%). No translated PDF was produced."
-            )
-        meets_quality_gate = (
-            report_data["blocks_preserved"] == 0
-            or (block_fraction >= 0.95 and character_fraction >= 0.95)
-        )
-        report_data["translation_status"] = "translated" if meets_quality_gate else "partial"
-        if not meets_quality_gate or report_data["blocks_preserved"]:
-            report_data["fallback_used"] = True
-            report_data["warnings"].append(
-                "Some source blocks were preserved because the translation was missing or could not fit."
-            )
-        if not report_data["blocks_translated"]:
-            report_data["fallback_used"] = True
-            report_data["warnings"].append("No text blocks were translated.")
-            if batch_failures:
-                failure_labels = list(dict.fromkeys(
-                    _safe_provider_failure_label(RuntimeError(reason))
-                    for _, _, reason in batch_failures
-                ))
-                report_data["failure_class"] = failure_labels
-                failure_summary = "; ".join(failure_labels[:3])
+            if (block_fraction < report_data["minimum_acceptable_fraction"]
+                    or character_fraction < report_data["minimum_acceptable_fraction"]):
+                report_data["translation_status"] = "failed"
+                block_percent = round(block_fraction * 100)
+                segment_percent = round(segment_fraction * 100)
+                character_percent = round(character_fraction * 100)
+                report_data["warnings"].append(
+                    f"Only {block_percent}% of text blocks, {segment_percent}% of text segments, and "
+                    f"{character_percent}% of source characters were translated; block and character "
+                    "coverage must each reach at least 50%."
+                )
                 raise RuntimeError(
-                    f"Translation failed for all text batches ({failure_summary}). "
-                    "No text was translated; no translated PDF was produced."
+                    f"Only {block_percent}% of text blocks, {segment_percent}% of text segments, and "
+                    f"{character_percent}% of source characters were translated (minimum 50% for "
+                    "blocks and characters). No translated PDF was produced."
                 )
-            raise RuntimeError("No text was translated. The translation service did not produce a translated PDF; please retry later.")
-        _report_ai_progress(progress_callback, 96, "Embedding searchable Unicode text layer…")
+            report_data["translation_change_fraction"] = (
+                changed_source_chars / total_source_chars if total_source_chars else 0.0
+            )
+            report_data["minimum_change_fraction"] = 0.1
+            if report_data["blocks_translated"] and report_data["translation_change_fraction"] < report_data["minimum_change_fraction"]:
+                report_data["translation_status"] = "failed"
+                change_percent = report_data["translation_change_fraction"]
+                report_data["warnings"].append(
+                    f"Only {change_percent:.0%} of source text changed in the translation; "
+                    "at least 10% is required to provide a translated PDF."
+                )
+                raise RuntimeError(
+                    f"Only {change_percent:.0%} of source text changed during translation "
+                    "(minimum 10%). No translated PDF was produced."
+                )
+            meets_quality_gate = (
+                report_data["blocks_preserved"] == 0
+                or (block_fraction >= 0.95 and character_fraction >= 0.95)
+            )
+            report_data["translation_status"] = "translated" if meets_quality_gate else "partial"
+            if not meets_quality_gate or report_data["blocks_preserved"]:
+                report_data["fallback_used"] = True
+                report_data["warnings"].append(
+                    "Some source blocks were preserved because the translation was missing or could not fit."
+                )
+            _emit_monotonic_progress(96, "Embedding searchable Unicode text layer…")
 
-        # Use TrueType/OpenType Unicode fonts per script (Latin/Devanagari, Arabic, CJK)
-        # so searchable/extractable text layers preserve glyphs across scripts (ID 551).
-        loaded_fonts = _load_translation_script_fonts()
-        default_font = loaded_fonts.get("default")
-        if default_font is None:
-            raise RuntimeError("Translation requires an embeddable Unicode font for its searchable text layer.")
-        supports_rtl_kw = "right_to_left" in inspect.signature(fitz.TextWriter.append).parameters
-        by_page: dict[int, list[tuple[fitz.Rect, str]]] = {}
-        for number, bounds, translation, _, _ in placed:
-            by_page.setdefault(number, []).append((bounds, translation))
-        for page_number, page_entries in by_page.items():
-            page = out_doc[page_number]
-            page_height = float(page.rect.height)
-            tw = fitz.TextWriter(page.rect)
-            for bounds, translation in page_entries:
-                entry_font, is_rtl_entry = _select_font_for_text(translation, loaded_fonts)
-                max_width = max(20.0, float(bounds.width) - 2.0)
-                x_left = max(0.0, float(bounds.x0) + 1.0)
-                x_right = min(float(page.rect.width) - 1.0, max(x_left + 10.0, float(bounds.x1) - 1.0))
-                y = min(max(9.0, float(bounds.y0) + 9.0), max(9.0, page_height - 2.0))
-                for paragraph in translation.splitlines() or [translation]:
-                    wrapped_lines = _wrap_text_for_font(paragraph, entry_font, max_width, fontsize=8)
-                    for line in wrapped_lines:
-                        if is_rtl_entry and supports_rtl_kw:
-                            tw.append((x_right, y), line, font=entry_font, fontsize=8, right_to_left=1)
-                        elif is_rtl_entry:
-                            tw.append((x_left, y), line, font=entry_font, fontsize=8)
-                        else:
-                            tw.append((x_left, y), line, font=entry_font, fontsize=8)
-                        y = min(y + 9.0, max(9.0, page_height - 2.0))
-            tw.write_text(page, render_mode=3, overlay=False)
+            # Use TrueType/OpenType Unicode fonts per script (Latin/Devanagari, Arabic, CJK)
+            # so searchable/extractable text layers preserve glyphs across scripts (ID 551).
+            needed_buckets = {_detect_translation_script_bucket(t) for _, _, t, _, _ in placed}
+            loaded_fonts = _load_translation_script_fonts(needed_buckets)
+            default_font = loaded_fonts.get("default")
+            if default_font is None:
+                raise RuntimeError("Translation requires an embeddable Unicode font for its searchable text layer.")
+            supports_rtl_kw = "right_to_left" in inspect.signature(fitz.TextWriter.append).parameters
+            by_page: dict[int, list[tuple[fitz.Rect, str]]] = {}
+            for number, bounds, translation, _, _ in placed:
+                by_page.setdefault(number, []).append((bounds, translation))
+            for page_number, page_entries in by_page.items():
+                page = out_doc[page_number]
+                page_height = float(page.rect.height)
+                tw = fitz.TextWriter(page.rect)
+                for bounds, translation in page_entries:
+                    entry_font, is_rtl_entry = _select_font_for_text(translation, loaded_fonts)
+                    max_width = max(20.0, float(bounds.width) - 2.0)
+                    x_left = max(0.0, float(bounds.x0) + 1.0)
+                    x_right = min(float(page.rect.width) - 1.0, max(x_left + 10.0, float(bounds.x1) - 1.0))
+                    y = min(max(9.0, float(bounds.y0) + 9.0), max(9.0, page_height - 2.0))
+                    for paragraph in translation.splitlines() or [translation]:
+                        wrapped_lines = _wrap_text_for_font(paragraph, entry_font, max_width, fontsize=8)
+                        for line in wrapped_lines:
+                            if is_rtl_entry and supports_rtl_kw:
+                                tw.append((x_right, y), line, font=entry_font, fontsize=8, right_to_left=1)
+                            elif is_rtl_entry:
+                                tw.append((x_left, y), line, font=entry_font, fontsize=8)
+                            else:
+                                tw.append((x_left, y), line, font=entry_font, fontsize=8)
+                            y = min(y + 9.0, max(9.0, page_height - 2.0))
+                tw.write_text(page, render_mode=3, overlay=False)
 
-        _report_ai_progress(progress_callback, 98, "Saving translated PDF…")
-        out_doc.save(str(output_path), garbage=3, deflate=True)
+            by_page.clear()
+            placed.clear()
+            loaded_fonts.clear()
+            gc.collect()
+            _emit_monotonic_progress(98, "Saving translated PDF…")
+            save_garbage = 2 if len(translated) > 250 else 3
+            out_doc.save(str(output_path), garbage=save_garbage, deflate=True)
     _report_ai_progress(progress_callback, 100, "Translated PDF ready.")
     return output_path

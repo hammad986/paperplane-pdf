@@ -647,3 +647,30 @@ def test_v38_bluesminds_rolling_rpm_pacer_enforces_7_slot_cap_and_429_cooldown(t
     ai_engine._record_live_bluesminds_429(64.0, _state_path=state_file, _force=True)
     with pytest.raises(TimeoutError, match="exceeds budget"):
         ai_engine._acquire_live_bluesminds_slot("bluesminds", wait_budget_s=30.0, _state_path=state_file, _force=True)
+
+
+def test_v38_bluesminds_429_distinguishes_rpm_from_burst_and_script_font_css_filters(tmp_path, monkeypatch):
+    from urllib.error import HTTPError
+    import ai_engine
+
+    state_file = tmp_path / "bm_429.json"
+    monkeypatch.setattr(ai_engine.time, "time", lambda: 2000.0)
+    # 1. Transient relay 429 with <6 local slots and no "maximum ... minute" message -> 4s retry cooldown
+    burst_err = HTTPError("https://api.bluesminds.com/v1/chat/completions", 429, "Too Many Requests", {}, io.BytesIO(b'{"error":{"message":"upstream busy"}}'))
+    assert ai_engine._bluesminds_429_cooldown_seconds(burst_err, _state_path=state_file) == 4.0
+
+    # 2. Key RPM 429 message -> 64s full window cooldown
+    rpm_err = HTTPError("https://api.bluesminds.com/v1/chat/completions", 429, "Too Many Requests", {}, io.BytesIO(b'{"error":{"message":"maximum 8 requests in 1 minutes"}}'))
+    assert ai_engine._bluesminds_429_cooldown_seconds(rpm_err, _state_path=state_file) == 64.0
+
+    # 3. Script detection & targeted font CSS filtering avoid loading CJK fonts on Devanagari/Latin text
+    assert ai_engine._detect_translation_script_bucket("Hola mundo 123") == "default"
+    assert ai_engine._detect_translation_script_bucket("مرحبا بالعالم") == "arabic"
+    assert ai_engine._detect_translation_script_bucket("日本語のテスト") == "japanese"
+    assert ai_engine._detect_translation_script_bucket("中文测试内容") == "cjk"
+    css_default = ai_engine._translation_font_face_css("default")
+    assert "PaperplaneDevanagari" in css_default
+    assert "PaperplaneCJK" not in css_default
+    assert "PaperplaneJapanese" not in css_default
+    css_all = ai_engine._translation_font_face_css()
+    assert "PaperplaneDevanagari" in css_all
