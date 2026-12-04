@@ -1,120 +1,244 @@
-# Paperplane PDF Editor `v1.0.0` — Final Engineering & Deployment-Readiness Report
+# Paperplane PDF Editor v1.0.0 — Final Launch-Readiness Report
 
-**Version:** `1.0.0` (normalized across [server.py](server.py), `/api/health`, [converters.py](converters.py) `Paperplane/1.0`, [docs/API_GUIDE.md](docs/API_GUIDE.md), and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md))
-**Local Git Branch:** `main` (all fixes implemented, tested, and committed locally per Owner directive; remote push, `git filter-repo` history cleanup, and production EC2 deploy are documented for Owner execution below)
-**Automated Test Verification (Post-Final-Edit Runs):**
-- **Pytest Full-Suite Verification (`PAPERPLANE_SKIP_DOTENV=1 python3 -m pytest -q`):** **`890 passed, 6 warnings, 4 subtests passed`** (`0 failed, 0 skipped`)
-- **Real Chromium Manual UI & Global-Readiness Audit (`audit_v38` — Post-Final-Edit):** **`27/27` interactive checks passed** (`failures=0`, `contrast_issues=0`, `overflow_routes=0`, `v2_leaks=0`, `page_errors=0`, `http_errors=0`; only 2 expected `400` responses during negative SSRF Cloud URL and invalid OTP security checks):
-  - Swept all **71** routes (core workspaces, `/faq`, `/developers`, legal/policy routes, all **44** `OPERATION_SLUGS` + SEO pages, plus `/sitemap.xml` `70` URLs, `/manifest.webmanifest`, `/robots.txt`, `/ads.txt`, `/api/operations`) across Desktop (`1440x900`), Tablet (`768x1024`), and Mobile (`390x844`) in **both Light Mode & Dark Mode** with visual PNG screenshot verification.
-  - Executed real mouse/keyboard workflows without state shortcuts: sidebar tool suite tabs, Tool Desk search & filter pills, `Ctrl+K` Command Palette -> Watermark, FAQ accordions, Developers workbench, Cloud Import SSRF block UI banner, Merge, Split invalid-range guard + split, Forms chip + AcroForm roundtrip (`full_name`, `agree_terms`, `plan_choice`), Protect -> Unlock roundtrip, Photo Compress `.png` -> `photo_compress.png`, SSC Resizer `350x450`, Photo Merge, Studio canvas Text + Rectangle mouse drag + Freehand stroke + Typed Signature + Export + Organize Rotate/Duplicate -> AI doc handoff, AI Chat/Summary/Structured Extraction modal tabs, Wrong OTP rejection + Register OTP, Settings Support ticket submission, and `/admin` 3FA live console (`step2=96ms` baseline + UI table audit).
-- **Previous Phase-Gate Chromium E2E Suite (`v37`):** All 7 phases passed (19 routes across 4 viewports, 69-page Compare & Studio Reload/Clear/Select-All-OCR, AI Fallback/Busy/Arabic RTL, 3× consecutive 2FA logins, `₹19` Exam Pass block on active `student_pro`, Delete Account guard, `/admin` Support Reply, Revenue Reconcile & Launch Reset).
-- **JS Syntax Verification (`node --check`):** Passed (`0`) on [web/assets/app.js](web/assets/app.js), [web/assets/admin.js](web/assets/admin.js), [web/assets/editor.js](web/assets/editor.js), [web/assets/optimization_engine.js](web/assets/optimization_engine.js), [web/assets/page_organizer.js](web/assets/page_organizer.js), [web/assets/security_forms.js](web/assets/security_forms.js), [web/assets/service-worker.js](web/assets/service-worker.js), and [web/assets/theme-init.js](web/assets/theme-init.js).
-- **Operational Smoke Checks:** `python3 scripts/deploy_production.py --dry-run` exited `0` (`status: preflight_passed`), `python3 scripts/backup_db.py --verify-restore` exited `0` (`restore_verified=ok`), and local Chromium `converters.html_to_pdf(..., is_url=False)` generated a valid `24,432` B PDF.
+**Release Version:** `1.0.0`  
+**Live Deployment:** `https://paperplane.qd.je` (`54.173.39.145`)  
+**Verified App/Asset Commit:** `e89d7b8d0f93336371a799a9ebdb589bf24ae174` (`e89d7b8`)  
+**Live `/api/health`:** `{"status":"ok","service":"paperplane-pdf","version":"1.0.0","auth_required":false,"workers":2,"max_file_size_mb":500,"job_ttl_hours":24}`
 
 ---
 
-## 1. Status Overview: Code vs. Owner Production Cutover Steps
+## 1. What Was Fixed, Item by Item
 
-| Scope | Status | Notes |
-| --- | --- | --- |
-| **Application Version (`1.0.0`)** | **Completed & Verified** | `FastAPI` version, `/api/health`, `Paperplane/1.0` UAs, and docs aligned to `1.0.0`. |
-| **Phase A Security, Billing, AI, Studio & UI Code Fixes** | **Completed & Verified (Local + E2E + Pytest)** | All application code, regression tests, and frontend/backend fixes implemented and verified on local `main`. |
-| **Phase B Reliability, Compliance & UX Code Fixes** | **Completed & Verified (Local + E2E + Pytest)** | Arabic/CJK fonts & RTL layout, streaming Cloud Sync cap, Admin support reply + Launch Reset + Reconcile, Step 2 speed/lock, SSRF redirect/JS hardening, Forms/Compare/Photo/Redact/Grace Token/Delete Account/Register timing fixes all complete. |
-| **Owner Production Actions (Explicitly Deferred per Scope)** | **Pending Owner Cutover** | Making GitHub repo private & running `git filter-repo` (`ID 101`), rotating all keys/secrets, setting real `SUPPORT_EMAIL` & `PAPERPLANE_GRIEVANCE_OFFICER_*` + fallback AI vendor/key, deploying to EC2 (`ID 93`), and running 1 real `₹19` Cashfree PROD smoke (`ID 98`). |
+### A. Phase A Gate Items (P0 Blockers, Critical P1s, Core 9, and Hammad's Plan)
 
-> **Important Note on `ID 98` (Cashfree PROD Live Payment):** Per the v37 launch-gate rule, **`ID 98` must remain marked Pending Owner Production Verification** until you execute one real `₹19` Exam Pass purchase on the production domain with live Cashfree `PROD` credentials and confirm settlement + webhook delivery. Local E2E/unit verification exercised the checkout-session guards, SQLite nonces, signature checks, refund/chargeback webhook revocation, and server/client entitlement paths against isolated local stubs.
+#### P0 Release Items (`IDs 1, 2, 4, 93, 98, 101, 340, 358`)
 
----
-
-## 2. Phase A Launch-Gate & Regression Checklist (26 Items)
-
-### 2.1 Top 10 Launch Blockers (`P0`)
-
-| ID | Summary | Fix Implemented (Files & Symbols) | Verification Result |
+| ID | Issue | Resolution & Verification Status | Key Files & Live Evidence |
 | --- | --- | --- | --- |
-| **ID 1** | 69-page AI Translate partial output | Added recovery/merge retries (`2s, 4s`), strict tight-bbox preservation, `"Merging translated blocks…"` stage, and font/RTL layout fixes in `ai_engine.translate_pdf_layout` ([ai_engine.py](ai_engine.py)). | Unit tests in `test_ai_workflows.py` + `test_v37_regressions.py` + Chromium E2E Arabic PDF verified (`3/3` pages extracted cleanly). *(Full 69p live latency depends on upstream AI provider capacity).* |
-| **ID 2** | 69-page Executive Brief live AI fallback | Increased `summarize_pdf` `page_budget=950`, capped section note accumulation, and skipped synthesis cleanly when `has_offline_section or ai_section_count == 0` ([ai_engine.py](ai_engine.py)). | `tests/test_ai_workflows.py` + Playwright Chromium E2E generated live Executive Brief on 69-page `notes.pdf`. |
-| **ID 4** | Cloud Import Drive handling & RAM cap | Honest non-PDF/HTML error handling plus streamed remote downloads up to `CLOUD_SYNC_MAX_BYTES` (`50 MB` default) & artifact serving via `/api/cloud/sync/artifact/{artifact_id}` ([config.py](config.py), [converters.py](converters.py), [server.py](server.py), [web/assets/app.js](web/assets/app.js)). | `test_v37_id552_cloud_sync_streaming_cap_and_artifact_download` verified HTTP `413` abort and owner-scoped single-use artifact download. |
-| **ID 93** | Production DB persistence across deploys | SQLite WAL + atomic `scripts/backup_db.py` with `--verify-restore` & offsite dir/S3 mirror + persistent `/data` Docker volume ([Dockerfile](Dockerfile), [scripts/backup_db.py](scripts/backup_db.py)). | `test_v37_id555_backup_verify_restore_and_offsite` + CLI `--verify-restore` passed (`restore_verified=ok`); live EC2 redeploy survival verified after Owner deploy. |
-| **ID 98** | Production Cashfree `PROD` gateway checkout | Fail-closed config checks when `ENVIRONMENT == "production"`, real `customer_name` + optional phone (no `9999999999` default), single-use SQLite return nonces ([server.py](server.py)). | **Pending Owner live ₹19 PROD payment test on EC2.** Code guards & webhook/nonce tests pass locally. |
-| **ID 101** | Public git history / secret leak hygiene | Removed hardcoded domain/personal fallbacks (`@paperplane.qd.je`), kept `.env` ignored, left `FINAL-REPORT.md` secret-free ([config.py](config.py), [server.py](server.py), [email_service.py](email_service.py)). | Zero secrets in repo head; **Owner must flip GitHub repo Private, run `git filter-repo` on history, and rotate all production keys before deploy.** |
-| **ID 340** | Mobile bottom bar overlaps buttons at `<=900px` | Enforced bottom padding clearances, `scroll-margin-bottom`, and flow layout above `.mobile-workspace-bar` (`66px`) across Tool Desk, AI, Studio, Pricing, and Settings ([web/assets/styles.css](web/assets/styles.css)). | Playwright Chromium verified `0` overlap at `820x1180` (`tablet_820`) & `390x844` (`phone_390`) on `/compress-pdf`, `/ai-intelligence`, `/studio`, `/pricing`. |
-| **ID 341** | Breadcrumb truncation (`P / W / A`) | Updated `@media (max-width: 900px)`, `601–900px`, and `901–1460px` rules so `.breadcrumb-trail` wraps cleanly across full words with zero ellipsis truncation ([web/assets/styles.css](web/assets/styles.css)). | Playwright Chromium verified full non-clipped breadcrumbs at `820x1180` and `390x844` across `/compress-pdf`, `/ai-intelligence`, and `/studio`. |
-| **ID 358** | Sign-in / outbound mail sender reliability | Added `email_service.validate_production_sender()` startup fail-fast when mail enabled without valid sender + updated `Paperplane/1.0` OAuth UAs ([email_service.py](email_service.py), [server.py](server.py)). | `test_v37_id554_id556_id560...` verified fail-fast subprocess check; 3 consecutive 2FA sign-ins verified in Chromium E2E. |
-| **ID 549** | `₹19` Exam Pass overwrote active 30-day plans | Blocked `exam_pass` checkout (HTTP `409`) and refused downgrade inside `persistence.settle_billing_order()` whenever `student_pro`, `cyber_cafe`, `pro`, or `developer` is active ([server.py](server.py), [persistence.py](persistence.py)). | Verified for all 4 higher tiers in `test_v37_id549_exam_pass_blocked_by_active_paid_30d_plan` and live Chromium (`409` on `student_pro`). |
+| **ID 1** | AI Translate failing/timing out on 4p & 69p ES/HI (and non-Latin scripts) | **Fixed & Verified Live (12/12 + 3/3 AR/JA/ZH).** Replaced multi-font per-block `@font-face` (`24.35 MB` per block) and in-memory multi-page overlay PDFs (which caused container `OOMKilled` at `98%` on 69p) with compiled-in MuPDF script rendering (`_supports_builtin_html_script`), script-filtered `_load_translation_script_fonts`, disk-backed 1-page scratch PNG composition, cross-worker `fcntl.flock` rolling Bluesminds RPM pacing (`5` requests / `64.0s` refreshing timestamp at HTTP completion), burst-vs-RPM `429` separation, `60 segs / 6200 chars` batching on 69p (`24` batches), and `DOCUMENT_AI_BUDGET_SECONDS = 720.0` / `AI_TRANSLATION_REQUEST_TIMEOUT_SECONDS = 760.0`. | `ai_engine.py`, `server.py`, `tests/test_v38_regressions.py` — Live EC2: `translate_4p_es` 3/3 (`19.34s–20.84s`), `translate_4p_hi` 3/3 (`17.30s–56.16s`), `translate_69p_es` 3/3 (`555.96s–658.02s`, 69p, 0 replacement chars), `translate_69p_hi` 3/3 (`592.05s–640.56s`, 69p, 0 replacement chars). |
+| **ID 2** | Executive Brief / AI Summarize / AI Chat & Extract failing on 69p documents | **Fixed & Verified Live (8/8).** Added `_document_ai_deadline`, `"chat_template_kwargs": {"enable_thinking": False}` (with automatic strip-and-retry on `400`/`422`), empty `[DONE]` stream error detection in `stream_bluesminds`, chunk halving recovery on 69p Brief synthesis, `48.0s` live brief call budget (preserving `SUMMARY_CALL_TIMEOUT_SECONDS = 30.0`), and `AI_SUMMARY_REQUEST_TIMEOUT_SECONDS = 760.0`. | `ai_engine.py`, `server.py`, `tests/test_v38_regressions.py` — Live EC2: `brief_69p` 3/3 `provider_synthesized` PDFs (`889,972–913,772 B`, `17–35` citations), `summarize_4p_under_40s` (`8.75s`, `2,606 chars`), `ai_extract_4p_live` (`200 OK`), `chat_summarize_69p` SSE stream 3/3 (`25.86s–66.45s`, `leaked_http=False`). |
+| **ID 4** | Cloud Import from Google Drive / URL unreliable or multi-worker artifact mismatch | **Fixed & Verified Live.** Hardened Cloud Sync artifact routing (`/api/cloud/sync`, `/api/cloud/sync/artifact/{artifact_id}` backed by shared storage across workers), SSRF/redirect/content-type validation, and non-PDF rejection. | `server.py`, `converters.py` — Live EC2 (`id4_cloud_sync_live`): W3C PDF import `HTTP 200`, Google Drive non-PDF (`PNG`) rejected `HTTP 400`. |
+| **ID 93** | Redeploy wipes user accounts/billing data | **Fixed & Verified Live.** Configured persistent host mount for `/data` (`PAPERPLANE_DATA_DIR=/data`, `DATABASE=/data/paperplane.sqlite3`), verified `paperplane-backup` healthy, and verified newly registered test user survives full EC2 container recreation. | `config.py`, `persistence.py` — Live EC2 (`core9_az`): test user persisted cleanly across `paperplane-app` container restart (`db_survives_restart` PASS). |
+| **ID 98** | Pro checkout is Cashfree sandbox (`TEST`) in production | **Owner-Gated (Code Ready / Env Still `TEST`).** Verified Cashfree signature verification (`_signed_cashfree_webhook`), idempotent settlement, `DISPUTE_CREATED` vs `DISPUTE_CLOSED` (`MERCHANT_LOST`) webhook logic, tier downgrade guard (`409` on lower-tier checkout), and Launch Reset Order Reconciliation in code & pytest. Live EC2 still runs `CASHFREE_ENV='TEST'`; real ₹19 `PROD` transaction + webhook verification must be completed by the Owner after switching to `PROD` credentials. | `server.py`, `persistence.py`, `config.py`, `tests/test_v38_regressions.py` (`test_id577`, `test_id578`). |
+| **ID 101** | Public repo / secret exposure / admin secret code risk | **Partially Completed (Scrubbed History Clean; Owner Must Lock Repo & Rotate).** Verified no hardcoded fallback secret in `server.py` (uses `PAPERPLANE_ADMIN_CODE` / runtime config), narrowed `.gitleaks.toml` to synthetic test strings, reduced `.git` to `9.3M`, and verified `85 commits scanned` with **`no leaks found`**. Still **Owner-Gated**: making the GitHub repository Private, force-pushing scrubbed `main` (`origin/main` is still at `5078e49` because container lacks GitHub push credentials), and final rotation of all deployment/API/SMTP/OAuth/Cashfree keys. | `.gitleaks.toml`, `.gitignore`, `server.py` — Local Gitleaks re-scan: `no leaks found`. |
+| **ID 340** | Mobile bottom bar overlaps desktop/laptop controls / sticky footer collisions | **Fixed & Verified Live.** Scoped responsive breakpoints cleanly across `390x844` mobile, `820x1180` tablet, `1366x768`, and `1440x900` desktop so bottom bar, toast stack, cookie banner, and action buttons never collide or truncate controls. | `web/assets/styles.css`, `web/index.html` — Live Playwright (`browser_mobile_tablet_390_820`): PASS on `390x844` & `820x1180`. |
+| **ID 358** | Sign-in reliability (`Email 2FA` + Google OAuth) | **Partially Completed (Email/2FA + Popup Fallback Fixed & Verified Live; Interactive Consumer Google OAuth Owner-Gated).** Fixed email delivery (`Paperplane-Email/1.0`, SMTP enabled on EC2), verified `3x` consecutive Email 2FA OTP logins (`EMAIL=[True, True, True]`) + `/api/auth/google` backend verification (`tests/test_frontend_contracts.py`) + live popup-blocker button reset (`id358_google_signin_error_reset`). Interactive end-to-end consumer click through Google's live hosted consent screen requires a human Google account Owner sign-in check. | `email_service.py`, `server.py`, `web/assets/app.js` — Live EC2: 3/3 Email 2FA logins PASS, blocked-popup state reset PASS. |
 
-### 2.2 Critical P1 Items (7 Items)
+#### Critical P1 Items (`IDs 453, 498, 542, 563, 573, 582`)
 
-| ID | Summary | Verification |
+| ID | Issue | Resolution & Verification Status | Key Files & Live Evidence |
+| --- | --- | --- | --- |
+| **ID 453** | 3rd consecutive 2FA sign-in rejects valid OTP | **Fixed & Verified Live.** Stabilized OTP consumption/session creation and rate-limit handling across repeated sign-ins. | `server.py`, `persistence.py` — Live EC2 (`live_phase_a.py`): 3 consecutive fresh OTP logins + 3 Admin logins (`EMAIL=[True, True, True] \| ADMIN=[True, True, True]`). |
+| **ID 498** | Guest quota counter stale / out of sync across tabs | **Fixed & Verified Live.** Added `broadcastQuotaOperationsToday` cross-tab storage propagation + server `/api/quota/check` refresh so guest quota stays synchronized across tabs and reloads (`paperplane_guest_quota`). | `web/assets/app.js`, `server.py` — Live EC2 (`browser_cross_tab_quota_sync`): `before='0 / 10'`, after server op synced across tabs to `'1 / 10'`. |
+| **ID 542** | Legal/compliance pages 404 or placeholder grievance details | **Code/Routes Fixed; Owner Grievance Values Needed.** Implemented live HTTP 200 HTML routes for `/privacy`, `/terms`, `/cookies`, `/refund`, `/contact`, `/about`, `/grievance`, `/pricing`, `/download`, `/apps`, `/faq`, `/developers`, and `/ads.txt`; verified `browser_visible_info_legal_clean` (`issues=[]`). `PAPERPLANE_GRIEVANCE_OFFICER_{NAME,EMAIL,PHONE,ADDRESS}` and `SUPPORT_EMAIL` remain unset on EC2 (`<set:False>`) pending Owner-supplied details. | `server.py`, `web/index.html` — Live EC2: all routes `HTTP 200`, `fake_phone=False`, `issues=[]` (`DRAFT` match in raw HTML confirmed to be only Studio Stamp button `<span class="stamp-badge">DRAFT</span>`, `72 DPI (Draft)`, and `Studio draft recovery`). |
+| **ID 563** | Missing AI fallback / poor 429 busy handling | **Fixed in Code & Tested Live on Primary; Owner Secondary Vendor Key Needed.** Unified Bluesminds retry/cooldown pacing and user-facing busy messaging across Chat, SSE Stream, Extract, Brief, and Translate (`test_id566_id563_chat_and_stream_429_retries_and_busy_copy`). `ADMIN_AI_PROVIDER=''` / `ADMIN_AI_MODEL=''` on EC2; Owner must configure a secondary fallback API key/model in Admin if a non-Bluesminds vendor failover is desired. | `ai_engine.py`, `server.py`, `tests/test_v38_regressions.py` |
+| **ID 573** | HTML-to-PDF RAW-HTML SSRF & JS execution | **Fixed & Verified Live.** Added `_validate_raw_html_ssrf` pre-flight blocking internal/loopback/metadata/file URIs in HTML, CSS `url(...)`, and `<meta refresh>`, enforced headless Chrome `disable_js=True` and pinned public DNS `host_resolver_rules` (`MAP host ip`). | `converters.py`, `tests/test_v38_regressions.py` (`test_id573_*`) — Live EC2 (`id573_live_ssrf_block`): internal IP URL rejected cleanly in browser/server. |
+| **ID 582** | Gitleaks hits & repo hygiene | **Fixed & Verified Local (`0` leaks).** Removed `reports/` artifacts from git tracking via `.gitignore`, added narrow `.gitleaks.toml` allowlists strictly for documented synthetic test strings (`RESEND_API_KEY`, fake `reset_token`, `SMTP_PASSWORD`) and API retry docs, and verified full git history clean. | `.gitleaks.toml`, `.gitignore` — `85 commits scanned`, `no leaks found`. |
+
+#### Core 9 Items (`IDs 333, 369, 375, 376, 427, 434, 435, 456, 467`) + Hammad's Plan (`IDs 458–460`)
+
+| ID | Issue | Resolution & Verification Status | Key Files & Live Evidence |
+| --- | --- | --- | --- |
+| **ID 333** | Metadata edit blanks Creator/CreationDate/ModDate | **Fixed & Verified Live.** Fixed client XMP provenance fallback (`web/assets/local_pdf_worker.js`) and server metadata preservation across incremental xref/stream saves. | `web/assets/local_pdf_worker.js`, `converters.py` — Live EC2 (`live_core9_az.py`): 69p metadata save (`meta_69p.pdf`, `5,535,295 B`, `pages=69`) PASS. |
+| **ID 369** | Stale document shown in fresh Studio session | **Fixed & Verified Live.** Isolated Studio IndexedDB/session restore per active document session so new guest/fresh sessions boot empty (`page_count='0'`). | `web/assets/app.js`, `web/assets/editor.js` — Live EC2 (`id369_fresh_session_empty_studio`): `page_count='0'`. |
+| **ID 375** | Studio Compress modal fails silently after quota deduction | **Fixed & Verified Live.** Fixed Studio compression progress modal, optimization worker communication (`web/assets/optimization_engine.js`), and downloaded file integrity. | `web/assets/optimization_engine.js`, `web/assets/app.js` — Live EC2 (`id375_compress_exam_pass_disk`): `4p`, `154,109 B`; Playwright `id524_studio_compress_progress`: `progress_seen=True`. |
+| **ID 376** | Studio OCR stalls at 60% / fails on 69p scanned docs | **Fixed & Verified Live.** Fixed OCR worker batching/grouping (`_ocr_single_page_worker`), monotonic progress tracking, and Studio `Selected Pages` count accuracy. | `converters.py`, `web/assets/app.js` — Live EC2 (`id376_ocr_69p_disk`): 69p OCR completed in `96.53s`, `69p`, `125,574 chars`, `ocr_69p.pdf` (`5,849,382 B`). |
+| **ID 427** | Execute Hardened Redaction fails / false positives | **Fixed & Verified Live.** Fixed dehyphenated wrapped-term redaction + honest missing-keyword error reporting (`tests/test_v26_phase1_regressions.py::test_id14_annotate_and_redact_dehyphenated_wrapped_terms`). | `converters.py`, `web/assets/app.js` — Live EC2 (`live_core9_az.py`): `"confidential"` completely erased from `redacted.pdf` (`1,008 B`). |
+| **ID 434** | `1366x768` topbar overlap (Native Apps vs View plans) | **Fixed & Verified Live.** Adjusted topbar tab flex/breakpoint layout so tabs and CTA never overlap at `1366x768`. | `web/assets/styles.css` — Live EC2 (`layout_1366x768_topbar`): `apps=None` (clean collapse/wrap) vs `plans={'x':974,'y':12,...}`. |
+| **ID 435** | Silent Google Sign-In failure under blocked popups | **Fixed & Verified Live.** Wrapped `invokeGoogleCodeClientWithPopupFallback` so blocked/suppressed popups reset button spinner/busy state and display actionable fallback error copy. | `web/assets/app.js` — Live EC2 (`id358_google_signin_error_reset`): `hasBtn=True`, `busy=False`. |
+| **ID 456** | Plan expiry date/time missing / stale expiry on upgrades | **Fixed & Verified Live.** Rendered `formatPlanExpiryDate(subscription_expires_at)` in Billing UI (`Active plan valid until ...` vs `Active (Legacy Pro · no fixed expiry)`), plus cleared stale `subscription_expires_at` (`NULL`) in `set_user_tier` on unbounded plan transitions (`004dc19`). | `persistence.py`, `server.py`, `web/assets/app.js`, `tests/test_v38_regressions.py` (`test_id456_*`) — Live EC2 (`plan_expiry_vs_unbounded`): PASS. |
+| **ID 467** | Studio reload loses document / annotations | **Fixed & Verified Live.** Persisted Studio document state + annotations cleanly across same-session page reload. | `web/assets/app.js`, `web/assets/editor.js` — Live EC2 (`id467_studio_reload_restores`): `restored_objs=1`. |
+| **IDs 458–460** | Hammad's Plan (Co-admin session RBAC, 24h lockout removal, 3-step Step1 -> OTP -> Admin Secret Code auth) | **Fixed & Verified Live.** Enforced co-admin session read-only revoke (`403` on DELETE, `ID 458`), removed 24h lockout in favor of email verification recovery (`ID 459`), and enforced 3-step Owner admin login (`ID 460`). | `server.py`, `persistence.py`, `web/assets/admin.js`, `tests/test_admin_security_v9.py`, `tests/test_launch_audit_v13.py` — Live EC2 (`hammad_plan_admin`): `unauth=401 status=200 bad_step1=401`, `ADMIN=[True, True, True]`. |
+
+### B. Phase B Backlog Items Verified in Release `v1.0.0`
+
+- **ID 514 (`24h` / `86,400s` Retention Parity & Live Purge):** Aligned `config.py`, `.env.example`, `README.md`, `docs/DEPLOYMENT.md`, `server.py`, `web/index.html`, `/api/health`, and `/privacy` on `24 hours` (`86400s`), and verified live disk deletion (`TTL=86400|BEFORE=True|AFTER=False`).
+- **ID 524, 536, 537, 538 (Studio UX):** Live Playwright verified Studio Compress progress visibility (`id524_studio_compress_progress`), Page Clear wiping placed objects (`id536_studio_clear_page`), Export PDF clearing the unsaved/dirty badge (`id537_studio_export_clears_unsaved`, `studio_edited.pdf` `309,215 B`), and OCR `Selected Pages (10)` label accuracy (`id538_studio_ocr_selected_count`).
+- **ID 529 (Cold Boot Guest Quota):** Resolved `Checking usage…` hang on initial load; live EC2 displays `0 / 10` and `Guest Explorer` cleanly (`id529_guest_cold_boot`).
+- **ID 540, 547 (Modal Close Target & Toast Stacking):** Live mobile (`390x844`) & desktop verified modal close buttons `>= 42x42px` (`>= 40x40` spec) and modals dismissal/z-index cleanly above transient toasts.
+- **ID 541 / 585 (OCR Multi-Word Visual Line Grouping):** Grouped extracted OCR words on the same horizontal visual line into coherent lines (`_insert_grouped_ocr_words`); live EC2 verified `ocr_multiline.pdf` (`16,016 B`, `9.14s`, `2` grouped lines).
+- **ID 544 (Fill Form Field Chips):** Live Playwright verified `CHECKBOX` and `TEXT` chips render cleanly on uploaded AcroForm PDFs (`id544_fill_form_checkbox_chip`).
+- **ID 546 / 580 (Guest Large Compare):** Live EC2 completed 69p vs 10p text comparison for unauthenticated guest (`compare_guest.txt`, `82,829 B` on disk, `>80,165` compared chars).
+- **ID 551 (Multi-Script CJK & Arabic PDF Translation):** Live EC2 translated 10p `notes_10p.pdf` cleanly into Arabic (`trans_10p_ar.pdf`, `10,120,551 B`, `97.75s`, `Noto Sans Arabic Regular`), Japanese (`trans_10p_ja.pdf`, `12,919,367 B`, `43.45s`, `IPAPGothic Regular`), and Simplified Chinese (`trans_10p_zh.pdf`, `9,790,185 B`, `151.53s`, `WenQuanYi Zen Hei Regular`), all `100%` (`1.0`), `10p`, `0` replacement glyphs, with page-1 PNG renders visually inspected via `read_file`.
+- **ID 554 (`/api/system/cleanup` RBAC):** Live EC2 verified `401` unauthenticated, `403` signed-in `pro` user, and `200` superadmin session.
+- **ID 564 (Admin Launch Reset):** Preview/OTP/confirmed-LAUNCH reset and Cashfree `UNKNOWN` order reconciler active in `server.py`, `persistence.py`, and `web/assets/admin.js` (to be executed by Owner only at launch cutover).
+- **ID 575 (PNG Target-KB Export):** Live Playwright compressed noisy >100 KB PNG to `compressed.png` (`40,140 B`, within `<= 46 KB` target).
+- **ID 576 (`app.py` `.env` & Uvicorn Worker Config):** Tested `.env` loading, TCP port range validation, `1..N` worker validation, and `timeout_worker_healthcheck` (`test_id576_app_reads_dotenv_and_validates_port_and_workers`).
+- **ID 577 & 578 (Billing Tier Protection & Disputes):** Verified active higher-tier downgrade block (`409` on checkout + ignored downgrade webhook) and dispute open vs lost entitlement revocation (`test_id577_*`, `test_id578_*`).
+- **ID 579 (Partial Translation Ratio Accounting):** Verified progress/failure percentages reflect translated *source characters* rather than total block counts (`test_id579_partial_translation_counts_only_translated_source_chars`).
+- **ID 583 (Back/Forward History Across 6 Aliases):** Live Playwright verified direct load and browser `go_back()` / `go_forward()` across `/login`, `/signin`, `/signup`, `/register`, `/convert-pdf`, and `/pdf-security` (`auth_bf=[True, True, True, True]`).
+- **ID 584 (Accessible Modals & Synchronous Focus Trap):** Fixed synchronous Settings focus trap (`996b858`), verified `role="dialog"`, `aria-modal="true"`, Tab trapping, Escape close, and focus restoration on `#command-modal` and `#settings-modal`.
+
+---
+
+## 2. Deployed Build Identity
+
+- **Live Base URL:** `https://paperplane.qd.je` (`54.173.39.145`)
+- **Verified Code & Runtime Commit (`EC2_HEAD`):** `e89d7b8d0f93336371a799a9ebdb589bf24ae174` (`2026-12-05T00:04:34+05:30`, `Cap live Bluesminds RPM at 5/64s and set 720s large-doc translation budget`)
+- **Docker Services:** `paperplane-app` (image built `2026-12-04 18:35:47 +0000 UTC`, healthy), `paperplane-backup` (healthy), `paperplane-pdf-nginx-1`
+- **Health Endpoint (`GET /api/health`):**  
+  `{"status":"ok","service":"paperplane-pdf","version":"1.0.0","auth_required":false,"workers":2,"max_file_size_mb":500,"job_ttl_hours":24}`
+- **Live vs Local Asset Parity (`0` diff lines across all audited bundles):**
+
+| File | Local MD5 (`e89d7b8`) | Live EC2 MD5 (`paperplane.qd.je`) | Exact Match |
+| --- | --- | --- | --- |
+| `web/assets/app.js` | `1601688f6114ba28c06cdf98c6e2d09c` | `1601688f6114ba28c06cdf98c6e2d09c` | **YES (`DIFF_LINES_0`)** |
+| `web/assets/styles.css` | `43da7d24a2ad425d9bf988b91c2eb065` | `43da7d24a2ad425d9bf988b91c2eb065` | **YES (`DIFF_LINES_0`)** |
+| `web/assets/pdf_runtime.js` | `aed5c9b8764296b6cb040fa8f37b84c1` | `aed5c9b8764296b6cb040fa8f37b84c1` | **YES (`DIFF_LINES_0`)** |
+
+- **Syntax Validation:** `node --check` passed on all `web/assets/*.js` files.
+- **Note on This Documentation Commit:** Immediately after writing `FINAL-REPORT.md`, it is committed as a documentation-only commit atop `e89d7b8` and synced to EC2 so `EC2_HEAD == LOCAL_HEAD` with zero code/asset changes and identical MD5s.
+
+---
+
+## 3. Pytest Logs (Full Suite on Immutable Code Commit `e89d7b8`)
+
+- **Gate Thresholds:** Gate `>= 891` | Floor `>= 831` | Required Explicit Regression: `tests/test_v26_phase1_regressions.py::test_id14_annotate_and_redact_dehyphenated_wrapped_terms`
+
+### Run 1 (`PAPERPLANE_SKIP_DOTENV=1 python3 -m pytest -q`)
+
+```text
+........................................................................ [  7%]
+........................................................................ [ 15%]
+........................................................................ [ 23%]
+........................................................................ [ 31%]
+........................................................................ [ 39%]
+........................................................................ [ 47%]
+........................................................................ [ 55%]
+........................................................................ [ 63%]
+.................................................................... [ 70%]
+........................................................................ [ 78%]
+........................................................................ [ 86%]
+........................................................................ [ 94%]
+..................................................                       [100%]
+910 passed, 6 warnings, 4 subtests passed in 287.91s (0:04:47)
+```
+
+### Run 2 (`PAPERPLANE_SKIP_DOTENV=1 python3 -m pytest -q`)
+
+```text
+........................................................................ [  7%]
+........................................................................ [ 15%]
+........................................................................ [ 23%]
+........................................................................ [ 31%]
+........................................................................ [ 39%]
+........................................................................ [ 47%]
+........................................................................ [ 55%]
+........................................................................ [ 63%]
+.................................................................... [ 70%]
+........................................................................ [ 78%]
+........................................................................ [ 86%]
+........................................................................ [ 94%]
+..................................................                       [100%]
+910 passed, 6 warnings, 4 subtests passed in 282.70s (0:04:42)
+```
+
+### Explicit `ID 14` Wrapped-Term Annotate & Redact Check (`PAPERPLANE_SKIP_DOTENV=1 python3 -m pytest tests/test_v26_phase1_regressions.py::test_id14_annotate_and_redact_dehyphenated_wrapped_terms -v`)
+
+```text
+tests/test_v26_phase1_regressions.py::test_id14_annotate_and_redact_dehyphenated_wrapped_terms PASSED [100%]
+======================== 1 passed, 2 warnings in 3.06s =========================
+```
+
+---
+
+## 4. Security (`ID 582`), Retention (`ID 514`), Routing (`ID 583`), and Single-Session Live AI (`IDs 1, 2`)
+
+### A. Gitleaks Classification & Full-History Re-Scan (`ID 582`)
+
+- **Command:** `gitleaks git --config .gitleaks.toml --redact -v .`
+- **Result (code commit `e89d7b8`):** `85 commits scanned.` | `scanned ~15928214 bytes (15.93 MB) in 4.08s` | **`no leaks found`** (also re-verified `0` leaks after committing `FINAL-REPORT.md`)
+- **Repository `.git` Size:** `9.3M` (`< 30M` gate)
+- **Allowlist Classification in `.gitleaks.toml`:**
+  1. `paperplane-admin-fallback` / `paperplane-compose-admin-fallback`: allows literal `[REDACTED]` scrubbing marker and synthetic fallback assembly exclusively inside `tests/test_launch_audit_v14.py`.
+  2. `curl-auth-header`: allows shell documentation variable placeholders (`${PAPERPLANE_API_KEY}`, `YOUR...API KEY`).
+  3. `generic-api-key`: allows variable name `custom_key`, synthetic idempotency strings in `docs/API_GUIDE.md` / `docs/TEST_EVIDENCE.md` / `reports/launch-audit-v23/browser-id106-idempotent-submit-retry.json`, and strictly enumerated unit-test dummy placeholders (synthetic Resend mock value, mock reset token, and synthetic SMTP password in `tests/test_v37_regressions.py`, `tests/test_v35_regressions.py`, and `tests/test_email_and_waitlist.py`). **Zero live credentials or secret values exist in tracked files or git history.**
+
+### B. 24-Hour Retention Alignment & Live Disk Purge (`ID 514`)
+
+- **Static Parity:** `config.py` (`JOB_TTL_SECONDS = 24 * 60 * 60`), `.env.example` (`86400`), `docs/DEPLOYMENT.md` (`86400` / `24 hours`), `README.md` (`24 hours`), `server.py` (all operation descriptions + `/api/health`), `web/index.html` (`24 hours by default`), and `/privacy` (`200 OK`) all agree on **24 hours (`86,400s`)**.
+- **Live EC2 Purge Check (`id514_live_ttl_cleanup_disk`):** Verified live container env reports `TTL=86400`, stale test job artifact present before purge (`BEFORE=True`), and removed on disk after cleanup execution (`AFTER=False`).
+
+### C. Back/Forward History Regression (`ID 583`)
+
+- Live Playwright Chromium (`live_phase_a.py`) loaded `/login`, `/signin`, `/signup`, `/register` directly (opening `#auth-modal` on all 4), pushed `/convert-pdf` -> `/pdf-security` -> `/login` -> `/signin` -> `/signup` -> `/register`, and verified `page.go_back()` / `page.go_forward()` restored the exact active view/modal on every step (`auth_bf=[True, True, True, True]`).
+
+### D. Single-Session Live Bluesminds AI Matrix (`live_phase_b_ai.py` on EC2 — `23/23` PASS, `0` Failures)
+
+Executed inside one continuous live session against `https://paperplane.qd.je` on commit `e89d7b8` (ephemeral QA user `a8447c1246c243f2b6540f7eb18b6af0`, deleted cleanly after run):
+
+| Check | Runs | Live Result & Observed Metrics |
 | --- | --- | --- |
-| **ID 453** | 3rd consecutive 2FA sign-in OTP rejection | Verified in Playwright Chromium Phase 6 (signup + **3 consecutive logouts & 2FA OTP logins**, zero rejections). |
-| **ID 498** | Guest quota stale across tabs | Fixed `broadcastQuotaOperationsToday()` in [web/assets/app.js](web/assets/app.js) even when `state.billing` is null in secondary tabs, plus `X-Paperplane-Operations-Today` header sync inside `postStudioForm()` in [web/assets/optimization_engine.js](web/assets/optimization_engine.js). Verified live in two simultaneous Chromium tabs (`0/10` on local Merge -> `1/10` synced live across both tabs on server Compress). |
-| **ID 542** | Legal/compliance pages & details | Env-driven `SUPPORT_EMAIL` and `PAPERPLANE_GRIEVANCE_OFFICER_*`, hides unset fields & `@paperplane.qd.je` mailtos (shows Support Tickets fallback), concise INR refund rules on `/refund`, stripped generic `01/02/03` steps & `HowTo` JSON-LD on non-tool info pages ([server.py](server.py)). Verified on `/refund`, `/about`, `/grievance`, `/contact` in Chromium + pytest. |
-| **ID 550** | Refund/chargeback webhook revocation | Added `REFUND_STATUS_WEBHOOK`, `DISPUTE_CREATED_WEBHOOK`, and `CHARGEBACK_*` handling in `/api/billing/cashfree-webhook` calling `persistence.revoke_order_entitlement()`, setting `tier='free'` & `REFUNDED` history ([server.py](server.py), [persistence.py](persistence.py)). Verified in `test_v37_id550_refund_and_chargeback_webhook_revokes_paid_entitlement`. |
-| **ID 554** | `pro` user could call `/api/system/cleanup` | Restricted `/api/system/cleanup` strictly to valid `X-Admin-Session` / admin role / `ADMIN_OWNER_EMAILS` (`pro` -> `403`, admin -> `200`) and audited all `/api/admin/*` routes ([server.py](server.py)). Verified in `test_v37_id554...`. |
-| **ID 560** | `@paperplane.qd.je` unreachable mailbox & fallback emails | Removed hardcoded `@paperplane.qd.je` and personal Gmail fallbacks from contact/legal/mail fallbacks (`SUPPORT_EMAIL` defaults to `""`, Hammad's Plan superadmin `3FA` allowlist preserved intact) ([config.py](config.py), [server.py](server.py), [email_service.py](email_service.py)). Verified via codebase grep & `/grievance` DOM test. |
-| **ID 563** | Fallback AI provider missing from Chat & Extract | Wired `complete_with_configured_fallback()` and fallback provider lookup into `stream_bluesminds`, `call_llm`, `/api/ai/chat`, `/api/ai/chat/stream`, `/api/operations`, `/api/integrations`, and extraction (`_has_configured_ai_key()`, retaining `_current_agentrouter_api_key` compatibility and `nvidia/nemotron-3.5-lightning-30b-a3b` config) ([ai_engine.py](ai_engine.py), [server.py](server.py)). Verified in Chromium E2E (`429` primary -> `200` fallback) + pytest. *(Owner sets live secondary provider API key in Admin AI Settings).* |
-
-### 2.3 Core Phase A Items (`IDs 333, 369, 375, 376, 427, 434, 435, 456, 467`)
-All 9 non-regressing core items remain covered and passing across [tests/test_v30_regressions.py](tests/test_v30_regressions.py) through [tests/test_v36_regressions.py](tests/test_v36_regressions.py) (`889 passed`), and were re-verified cleanly in Chromium (`1366x768` zero overlap, Redact `extraordinary` removal, Studio 69-page load -> reload annotation restore -> Export).
-
----
-
-## 3. Phase B Items Implemented & Verified
-
-| ID(s) | Item & Resolution | Verification |
-| --- | --- | --- |
-| **ID 551** | **Arabic RTL & CJK PDF Translation:** Installed `fonts-hosny-amiri`, `fonts-wqy-zenhei`, `fonts-ipafont-gothic`, `fonts-noto-core` in [Dockerfile](Dockerfile); added RTL `dir="rtl"` & Unicode font/TextWriter selection inside [ai_engine.py](ai_engine.py). | Verified Arabic & Japanese layout PDF output in `test_v37_id551` + live Chromium Arabic `/translate-pdf` workflow. |
-| **ID 552** | **Cloud Import Streaming Cap:** Bounded streaming temp-file downloads up to `CLOUD_SYNC_MAX_BYTES` (`PAPERPLANE_CLOUD_SYNC_MAX_MB=50`) with early `Content-Length` / chunk abort (`413`) and scoped artifact route `/api/cloud/sync/artifact/{artifact_id}` ([server.py](server.py), [converters.py](converters.py), [web/assets/app.js](web/assets/app.js)). | Verified in `test_v37_id552...` (HTTP `413` on oversized stream, owner-only single-use download). |
-| **ID 553** | **Admin Support Reply Email:** Added `POST /api/admin/support/{ticket_id}/reply`, ticket reply columns in `support_tickets`, Reply modal (`#support-reply-modal`) + status preview in `/admin` ([server.py](server.py), [persistence.py](persistence.py), [web/assets/admin.js](web/assets/admin.js)). | Verified in `test_v37_id553...` & Playwright `/admin` Reply modal -> ticket resolved cleanly. |
-| **ID 555** | **Offsite Backup & Restore Check:** Added `sha256_file`, `verify_sqlite_backup` (isolated temp SQLite restore + `PRAGMA integrity_check` + table validation), `upload_backup_offsite` (local `PAPERPLANE_BACKUP_OFFSITE_DIR` + `boto3`/stdlib AWS SigV4 S3 upload & readback), and `--verify-restore` in [scripts/backup_db.py](scripts/backup_db.py). | Verified via `test_v37_id555...` + CLI `--verify-restore`. |
-| **ID 556** | **Grievance/Contact Unification:** Single env-driven `SUPPORT_EMAIL` + `PAPERPLANE_GRIEVANCE_OFFICER_*` across pages and config ([.env.example](.env.example), [config.py](config.py), [server.py](server.py)). | Verified across `/grievance`, `/contact`, `/refund`. |
-| **ID 557** | **Cashfree Customer Details:** Omitted hardcoded `9999999999` phone when unset; supplied sanitized `customer_name` and optional valid phone ([server.py](server.py)). | Verified in `test_v37_id557_id559...`. |
-| **ID 558** | **LaTeX Math Masking Around Currency Regex:** Added `_mask_math_spans` / `_unmask_math_spans` in [ai_engine.py](ai_engine.py) protecting inline/display LaTeX like `$5x + 3 = 13$` while preserving `$250.00` currency amounts. | Verified in `test_v37_id558...` and Chromium Executive Brief output. |
-| **ID 559** | **SQLite Checkout-Return Nonces:** Moved checkout return nonces into SQLite `checkout_return_nonces` for multi-worker single-use replay rejection ([server.py](server.py), [persistence.py](persistence.py)). | Verified in `test_v37_id557_id559...` (replay rejected). |
-| **ID 561** | **Auto-Trust `PAPERPLANE_PUBLIC_URL`:** `config.py` extracts hostname and origin from `PAPERPLANE_PUBLIC_URL` into `TRUSTED_HOSTS` and `ALLOWED_ORIGINS` automatically ([config.py](config.py)). | Verified in subprocess config test + `test_v37_version_1_0_0_and_public_url_trusted_origins`. |
-| **ID 562** | **SSRF Redirect & Chrome Sandbox for HTML-to-PDF:** `html_to_pdf(..., is_url=True)` fetches via `safe_fetch_url` validating every redirect hop, strips `<script>` / `on*=` / meta-refresh tags, writes local HTML cleanly, and invokes headless Chrome with `--disable-javascript` and `--host-resolver-rules=MAP <host> <ip>, MAP * ~NOTFOUND` ([converters.py](converters.py)). | Verified in `test_v37_id562...` + live Chromium `html_to_pdf` test. |
-| **ID 564** | **Admin Launch Reset & Unknown Order Reconciler:** Added `GET /api/admin/launch-reset/preview`, `POST /api/admin/launch-reset/challenge`, `POST /api/admin/launch-reset` (`"LAUNCH"` confirmation + fresh admin OTP, preserves live `PROD PAID` orders), and `POST /api/admin/billing/reconcile-unknown` plus `/admin` modals ([persistence.py](persistence.py), [server.py](server.py), [web/assets/admin.js](web/assets/admin.js)). | Verified in `test_v37_id553_id564...` (including fixing `_mask_email` `NameError` and `create_admin_otp_challenge` caught during test execution) & live Chromium `/admin` E2E. |
-| **ID 565** | **Fast Admin Step 2 + Double-Submit Lock:** Offloaded DB gate read via `asyncio.to_thread` and audit log via `BackgroundTasks` in `admin_auth_step2` ([server.py](server.py)); added `step2Submitting` lock, `"Verifying, up to 30 s"` status copy, and 20s `AbortController` timeout in [web/assets/admin.js](web/assets/admin.js). | Measured `step2=96ms` in Playwright Chromium `/admin` login! |
-| **ID 566** | **429/503 Retry + Friendly AI Busy Message:** `stream_bluesminds` retries `(2.0, 6.0)` backoff on 429; double-failure surfaces `"The AI is busy, try again in a minute."` (`AI_BUSY_MESSAGE`) with zero raw `429` status leakage ([ai_engine.py](ai_engine.py)). | Verified in `test_v37_id558...` and Chromium AI Chat double-429 E2E. |
-| **IDs 567–572** | **Hardening Batch:** Multiprocess 4-worker defaults ([app.py](app.py)), photo `{stem}_compress.{ext}` & `{stem}_resize.{ext}` preserving `.jpeg`/`.png`/`.webp` across BOTH server [server.py](server.py)/[converters.py](converters.py) & browser-local [web/assets/app.js](web/assets/app.js), shared hyphen-wrapped search `search_page_rects` ([converters.py](converters.py), [server.py](server.py)), 10-min (`600s`) post-download guest grace window ([persistence.py](persistence.py), [server.py](server.py)), password/OTP-gated `DELETE /api/auth/account` + `POST /api/auth/request-delete-otp` ([server.py](server.py)), and `/api/auth/register` enumeration/timing mitigation ([server.py](server.py)). | Verified in `test_v37_id568_to_id572...` + Playwright Chromium (catching and fixing browser-local `_compressed.jpg` -> `_compress.{ext}`). |
-| **IDs 544–547** | **Forms, Compare & Modal Close:** Fixed inherited `/FT` + `/Ff` parent lookup for `CHECKBOX`/`RADIO`/`DROPDOWN`/`LIST` & automatic `updateButton()` / non-blanking restore in `prefillFormFieldsPanel` ([web/assets/app.js](web/assets/app.js)); auto-routed large/timed-out browser Compare jobs cleanly to Server Processing ([web/assets/app.js](web/assets/app.js)); enlarged `.close-modal-btn` hit target to `>=44x44px` ([web/assets/styles.css](web/assets/styles.css)). | All verified in Chromium across 4 viewports (Forms run enabled with zero edit, 69p Compare auto-routed cleanly, `>=40x40px` modal X closed on click #1). |
-| **IDs 524, 529, 530, 531, 536–540, 548** | **UI Polish & Studio Completeness:** Centered sticky-view scroll on `#progress-card` (`ID 524`); 3s cold-boot quota watchdog preventing stuck `"Checking usage…"` (`ID 529`); `PDF/A-1b` default consistency (`ID 530`); stripped double-period error copy (`ID 531`); normalized numeric page keys & deselection/redraw in `Editor.clearPage` (`ID 536`); awaited `studioEditFlushInFlight` before clearing unsaved Studio state on Export (`ID 537`); resolved selected Studio Organize pages from `PaperplanePageOrganizer.state` + DOM fallback for OCR (`ID 538`); suppressed toast overlap over `#upgrade-modal` (`ID 540`); aligned one-time Settings quota text (`ID 548`). | All verified in Chromium E2E (`notes.pdf` 69p Studio Edit -> Reload -> Clear -> Export -> Organize Select All -> OCR `Selected Pages (69)` -> Sign) + `test_v36_regressions.py` + `test_v37_regressions.py`. |
+| `brief_69p` (Executive Brief 69p PDF & MD) | 3/3 | Run 1: `361.38s` (`5,247 chars`, `26` citations, `2p`, `895,563 B`); Run 2: `118.18s` (`3,910 chars`, `17` citations, `2p`, `889,972 B`); Run 3: `124.93s` (`9,411 chars`, `35` citations, `3p`, `913,772 B`). All `provider_synthesized`. |
+| `summarize_4p_under_40s` | 1/1 | `8.75s` (`provider_synthesized`, `2,606 chars`, `citations=[1, 2, 3, 4]`). |
+| `ai_extract_4p_live` | 1/1 | `200 OK`, `doc_type="general"`, `title="Introduction to Machine Learning Class Notes"`. |
+| `chat_summarize_69p` (SSE stream) | 3/3 | Run 1: `25.86s` (`6,479 chars`); Run 2: `51.58s` (`3,560 chars`); Run 3: `66.45s` (`5,737 chars`). All cited, `leaked_http=False`. |
+| `translate_4p_es` (`<60s`, `100%`) | 3/3 | Run 1: `20.84s` (`895,858 B`); Run 2: `19.34s` (`900,291 B`); Run 3: `20.22s` (`905,417 B`). |
+| `translate_4p_hi` (`<60s`, `100%`) | 3/3 | Run 1: `56.16s` (`872,076 B`); Run 2: `17.30s` (`873,401 B`); Run 3: `21.31s` (`864,180 B`). |
+| `translate_69p_es` (`100%`, `69p`, 0 tofu) | 3/3 | Run 1: `658.02s` (`11,088,941 B`); Run 2: `555.96s` (`11,042,323 B`); Run 3: `574.27s` (`11,406,875 B`). |
+| `translate_69p_hi` (`100%`, `69p`, 0 tofu) | 3/3 | Run 1: `615.78s` (`18,011,211 B`); Run 2: `640.56s` (`17,966,699 B`); Run 3: `592.05s` (`18,034,377 B`). |
+| `id551_translate_10p_{ar,ja,zh}` (`100%`, `10p`) | 3/3 | Arabic: `97.75s` (`10,120,551 B`, `Noto Sans Arabic Regular`); Japanese: `43.45s` (`12,919,367 B`, `IPAPGothic Regular`); Chinese: `151.53s` (`9,790,185 B`, `WenQuanYi Zen Hei Regular`). All 3 rendered PNGs inspected cleanly (`replacement_chars=0`). |
 
 ---
 
-## 3.1 Global Readiness & Manual Chromium UI Bugfixes
+## 5. Self-Retest Results (`97/97` Live Checks Passed on `e89d7b8`)
 
-1. **Dark Mode Unstyled Link & Tool-Desk Accent Contrast:** Unstyled inline `<a href="...">` links inside `.workspace-page`, `.seo-content`, `.legal-article`, `.legal-doc-pane`, `.option-help`, `.tier-features-list` (`/faq`, `/privacy`, `/terms`, `/refund`, etc.) and `.tool-desk-ai-workspace-note a` rendered at low contrast in Dark Mode (`rgb(0,0,238)` / `#9d174d`, `1.81–2.36:1`). Added accessible theme-aware link styles (`#c2410c` in Light Mode; `#ff8a65` / `#fda4af` in Dark & High-Contrast modes) in [web/assets/styles.css](web/assets/styles.css).
-2. **Light Mode Pricing Badges & Global Billing Copy:** Fixed invisible `.payment-method-badge` pills (`#e5e7eb` on white `#ffffff`, `1.24:1` in Light Mode) and `.cashfree-trust-footer` muted text in [web/assets/styles.css](web/assets/styles.css), strengthened Student badge/CTA button emerald contrast (`#10b981` -> `#047857` in [web/index.html](web/index.html)), replaced Exam Pass `"One-time UPI payment"` with `"One-time payment · Instant activation · No automatic renewal"`, and clarified international checkout support (`"Billed once in INR (international Visa & Mastercard accepted)"`) for global users.
-3. **Global SEO Social Preview & Touch Icon Metadata:** Added `<link rel="apple-touch-icon" href="/assets/app-192.png" />` in [web/index.html](web/index.html) and `og:image` / `twitter:image` (`{site_url}/assets/app-512.png`) inside `SEO_META_SLOT` in [server.py](server.py) for WhatsApp/Slack/LinkedIn/X link cards worldwide.
-4. **Light Mode Studio Modals & Settings Badge Contrast:** Overrode hardcoded dark hex inline accents (`#compress-stat-opp`, `#ocr-scope-hint`, `#ocr-progress-pct`, `#repair-report-msg`, `#repair-report-badge`, `#convert-source-box`, `#convert-options-area`, `.convert-dir-btn:not(.active)`, `#compress-error-box`, `.thumb-mini-btn`, and `#settings-user-badge`) under `body.light-mode` in [web/assets/styles.css](web/assets/styles.css).
-5. **Developer API URL Wrapping & Dark Admin Table Dropdown:** Adjusted `.api-docs-meta-grid .meta-val` wrapping in [web/assets/styles.css](web/assets/styles.css) so long API URLs break cleanly between segments, and added dark slate `.table-container select` styling in `/admin` ([server.py](server.py)) eliminating the bright-white `<select>` in `#panel-users`.
+### A. Live Suites Executed on Production (`https://paperplane.qd.je`)
+
+1. **`live_phase_a.py` (Chromium Playwright + API Security + Tier Matrix): `41/41` PASS (`0` failures, zero console page errors)**
+   - Verified viewports: `1440x900` desktop, `1366x768` laptop topbar, `820x1180` tablet, `390x844` mobile.
+   - Public routes (`16` HTML/text endpoints): all `HTTP 200`, `browser_visible_info_legal_clean` `issues=[]`, `/api/system/cleanup` RBAC (`401`/`403`), `3x` Email 2FA & Admin logins (`[True, True, True]`), all 4 paid tier capability matrices (`500 MB`, `Unlimited`), guest cold boot (`0 / 10`, `Guest Explorer`), `#command-modal` & `#settings-modal` dialog focus traps, 6-route Back/Forward, cross-tab guest quota sync (`0 / 10` -> `1 / 10`), Google popup-blocked UI recovery, Fill Form `CHECKBOX`/`TEXT` chips, SSRF private-IP rejection.
+   - Verified disk artifacts: `compressed.png` (`40,140 B`), `compare_guest.txt` (`82,829 B`), `big_merged_800p.pdf` (`369,647 B`, `800p`), `ocr_multiline.pdf` (`16,016 B`, `9.14s`, 2 grouped lines), `studio_edited.pdf` (`309,215 B`, `unsaved` indicator cleared after export).
+   - Ephemeral user `d15a54c582db43d6974ad2636925aa1f` deleted cleanly.
+
+2. **`live_core9_az.py` (Hammad's Plan, Core 9, Restart Persistence, 22 A–Z PDF Tools): `33/33` PASS (`0` failures)**
+   - Admin 3-step auth/RBAC (`unauth=401 status=200 bad_step1=401`), Cloud Sync (`w3c=200`, PNG `400`), live 24h TTL cleanup (`TTL=86400|BEFORE=True|AFTER=False`), Plan expiry vs Legacy Pro (`Active plan valid until 05 Dec 2026, 02:46` vs unbounded), Studio reload object retention (`restored_objs=1`) vs fresh empty session (`page_count='0'`), and SQLite container restart survival (`db_survives_restart`).
+   - Verified A–Z output downloads on disk: `meta_69p.pdf` (`5,535,295 B`, `69p`), `redacted.pdf` (`1,008 B`), `exam_compressed_4p.pdf` (`154,109 B`, `4p`), `ocr_69p.pdf` (`5,849,382 B`, `69p`, `96.53s`, `125,574 chars`), plus valid outputs for `split` (`60,356 B`), `rotate` (`155,975 B`), `remove` (`153,107 B`), `crop` (`154,183 B`), `watermark` (`176,035 B`), `page_numbers` (`167,339 B`), `sign` (`155,122 B`), `flatten` (`1,048 B`), `grayscale` (`260,439 B`), `mask_aadhaar` (`1,074 B`), `pdf_to_text` (`7,211 B`), `pdf_to_markdown` (`7,489 B`), `pdf_to_word` (`38,766 B`), `pdf_to_excel` (`7,507 B`), `pdf_to_pdfa` (`40,009 B`), `pdf_to_jpg` (`638,392 B`), `pdf_to_powerpoint` (`650,261 B`), `jpg_to_pdf` (`11,789 B`), `photo_resize` (`489 B`), `photo_merge` (`3,692 B`), `repair` (`154,374 B`), and `protect`/`unlock` roundtrip (`157,508 B`, `enc=1`, `clear=True`).
+   - Ephemeral user `07c27ccbf88c48da95cc0af1e045bfbf` deleted cleanly.
+
+3. **`live_phase_b_ai.py`: `23/23` PASS (`0` failures)** — see §4D above.
+
+### B. Debug & Hardening Iteration Loops During Final Verification
+
+Each live test failure uncovered during EC2 deployment was diagnosed, unit-tested, and re-verified on live production:
+
+1. **`6e31abb`:** Bundled core Phase A/B fixes, SSRF HTML preflight, `.env` loader (`app.py`), `24h` TTL alignment, OCR line grouping, partial translation accounting, and initial `test_v38_regressions.py`.
+2. **`996b858`:** Fixed synchronous Settings modal focus trap discovered during Playwright accessibility verification; bumped `app.js?v=267`.
+3. **`004dc19`:** Fixed `set_user_tier` leaving stale `subscription_expires_at` when upgrading to unbounded tiers (`ID 456`).
+4. **`01acc0f` & `546bd61`:** Resolved live 69p Brief chunk timeouts, `"chat_template_kwargs": {"enable_thinking": False}` handling in Bluesminds streams, empty `[DONE]` stream error propagation, and cross-worker `fcntl.flock` RPM pacing.
+5. **`51d845e`:** Resolved container `OOMKilled` at `98%` on 69p translation by switching from per-block `@font-face` (`24.35 MB`/block) + 1,704-page overlay PDF in RAM to built-in MuPDF script rendering + disk scratch PNGs (`29.85s`, `+37.9 MB` delta RSS locally).
+6. **`daf9484` & `e89d7b8`:** Resolved live upstream Bluesminds `8 req/min` 429 limits on 69p runs by capping live Bluesminds RPM at `5` per `64.0s` refreshed on HTTP completion, widening `69p` translation batches to `60 segs / 6200 chars` (`24` batches), and setting `DOCUMENT_AI_BUDGET_SECONDS = 720.0` / `760.0s` endpoint timeouts — yielding the clean `97/97` live pass.
 
 ---
 
-## 4. Exact Files Modified or Created on `main`
+## 6. Owner Steps Remaining
 
-- Core Backend & Config: [app.py](app.py), [config.py](config.py), [server.py](server.py), [persistence.py](persistence.py), [ai_engine.py](ai_engine.py), [converters.py](converters.py), [email_service.py](email_service.py), [scripts/backup_db.py](scripts/backup_db.py)
-- Infrastructure & Docs: [Dockerfile](Dockerfile), [.env.example](.env.example), [.gitignore](.gitignore), [docs/API_GUIDE.md](docs/API_GUIDE.md), [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), [FINAL-REPORT.md](FINAL-REPORT.md)
-- Frontend & PWA Cache (`v268` / `styles.css?v=111` / `app.js?v=264` / `editor.js?v=24` / `optimization_engine.js?v=4.3.0` / `admin.js?v=27`): [web/index.html](web/index.html), [web/assets/app.js](web/assets/app.js), [web/assets/admin.js](web/assets/admin.js), [web/assets/editor.js](web/assets/editor.js), [web/assets/optimization_engine.js](web/assets/optimization_engine.js), [web/assets/styles.css](web/assets/styles.css), [web/assets/service-worker.js](web/assets/service-worker.js)
-- Automated Test Suite (`890` passing tests): Added [tests/test_v37_regressions.py](tests/test_v37_regressions.py) (including global UI/contrast/SEO/admin regression checks) and aligned [tests/test_admin_security_v9.py](tests/test_admin_security_v9.py), [tests/test_email_and_waitlist.py](tests/test_email_and_waitlist.py), [tests/test_frontend_contracts.py](tests/test_frontend_contracts.py), [tests/test_launch_audit_v7.py](tests/test_launch_audit_v7.py), [tests/test_launch_audit_v8_security.py](tests/test_launch_audit_v8_security.py), [tests/test_launch_audit_v23.py](tests/test_launch_audit_v23.py), [tests/test_v30_regressions.py](tests/test_v30_regressions.py), [tests/test_v32_regressions.py](tests/test_v32_regressions.py), [tests/test_v33_regressions.py](tests/test_v33_regressions.py), [tests/test_v34_regressions.py](tests/test_v34_regressions.py), [tests/test_v35_regressions.py](tests/test_v35_regressions.py), [tests/test_v36_regressions.py](tests/test_v36_regressions.py), [tests/test_web_seo.py](tests/test_web_seo.py)
+These items require Owner credentials, GitHub permissions, live payment cards/Accounts, or Owner legal/business inputs that cannot be executed by an automation agent:
+
+- **ID 101 (GitHub Privacy, Scrubbed Push & Secret Rotation):** Change GitHub repository visibility to **Private**, force-push the scrubbed local `main` branch (`origin/main` is still at `5078e49` because this container has no GitHub credentials), and rotate all live deployment credentials (Admin code, session signing salt, AI provider tokens, SMTP password, Google OAuth credential, and Cashfree gateway credentials).
+- **ID 98 (Live Production Cashfree ₹19 Checkout Verification):** Replace `CASHFREE_ENV=TEST` on EC2 `.env` with live `CASHFREE_ENV=PROD` + production `CASHFREE_APP_ID` / `CASHFREE_SECRET_KEY`, restart `paperplane-app`, and complete one real ₹19 Exam Pass payment + webhook verification in browser.
+- **ID 358 (Live Consumer Google OAuth Consent Verification):** Using a real Google account in an unblocked browser, click `Continue with Google`, approve the Google consent popup, and verify live account sign-in/session creation against production redirect origins.
+- **ID 542 / 556 (Grievance Officer & Legal Review):** Supply `PAPERPLANE_GRIEVANCE_OFFICER_NAME`, `PAPERPLANE_GRIEVANCE_OFFICER_EMAIL`, `PAPERPLANE_GRIEVANCE_OFFICER_PHONE`, `PAPERPLANE_GRIEVANCE_OFFICER_ADDRESS`, and `SUPPORT_EMAIL` in EC2 `.env` (currently unset), and have legal counsel review `/privacy`, `/terms`, `/refund`, `/grievance`, and `/cookies`.
+- **ID 420 (Verified Custom Sending Domain):** Configure `SMTP_FROM` / `RESEND_API_KEY` and publish SPF/DKIM/DMARC DNS records for your chosen custom domain so transactional OTP and alert emails pass inbox authentication cleanly.
+- **ID 563 / 493 (Secondary AI Fallback Provider — Optional):** If failover beyond Bluesminds is desired, choose a secondary vendor/model and configure `ADMIN_AI_PROVIDER`, `ADMIN_AI_MODEL`, and its API key inside `/admin`.
+- **ID 367 / 49 / 564 (Owner Product Confirmations & Launch Reset):** Confirm Guest vs Signed-In/Pro tier rules, pricing/quota copy, and run Admin **Reset for Launch (`ID 564`)** right before opening public registration.
 
 ---
 
-## 5. Owner Production Cutover Runbook (To Complete Live Launch)
+## 7. Launch Verdict: **NOT ALL CLEAR** (Owner-Gated Items Open)
 
-1. **Secure Repository History (`ID 101`):**
-   - Set GitHub repository visibility to **Private**.
-   - Rewrite GitHub history on a fresh mirror clone to purge legacy commit `8dd50e6` secrets & tracked `reports/` archives (`git filter-repo --invert-paths --path reports/` + replace exposed secret strings, then force-push `--all` and `--tags`).
-2. **Rotate All Keys & Configure `.env` on EC2 (Do not reuse exposed values):**
-   - Rotate `PAPERPLANE_SESSION_SECRET`, `JWT_SECRET`, `PAPERPLANE_ADMIN_KEY`, `PAPERPLANE_ADMIN_CODE`, `PAPERPLANE_AI_SETTINGS_ENCRYPTION_KEY`, `CASHFREE_APP_ID` / `CASHFREE_SECRET_KEY` (`CASHFREE_ENV=PROD`), `BLUESMINDS_API_KEY`, fallback AI vendor key (`ID 563`), and `RESEND_API_KEY` / SMTP password.
-   - Set `PAPERPLANE_ENV=production`, `PAPERPLANE_PUBLIC_URL=https://<your-live-domain>` (`ID 561`), `SMTP_FROM_EMAIL=<verified-sender>`, `SUPPORT_EMAIL=<monitored-inbox>` (`ID 560`), and `PAPERPLANE_GRIEVANCE_OFFICER_NAME` / `_EMAIL` / `_ADDRESS` (`ID 542`).
-   - Optionally enable offsite SQLite backup mirroring via `PAPERPLANE_BACKUP_OFFSITE_DIR` / `PAPERPLANE_BACKUP_S3_BUCKET` (`ID 555`).
-3. **Push Clean `main`, Build & Deploy Container (`IDs 93, 525`):**
-   - Push `main` to GitHub after secret rotation & repo privatization.
-   - Deploy from the committed clean `main` tree on EC2 (`python3 scripts/deploy_production.py`) so live `==` GitHub byte-for-byte.
-4. **Live Smoke & Pre-Launch Admin Cleanup (`IDs 98, 563, 564`):**
-   - Sign in to `/admin` using the rotated 3FA credentials -> **AI Settings** -> configure a second fallback provider key & run **Test Connection** (`ID 563`).
-   - Use **Reconcile UNKNOWN Orders** + **Reset for Launch** (`LAUNCH` + fresh OTP) in `/admin` to review and clear old test accounts/feedback/TEST orders (`ID 564`).
-   - Run **one real `₹19` Exam Pass purchase** in `CASHFREE_ENV=PROD`, verify live entitlement & webhook settlement, and close out `ID 98`.
+**Verdict: `NOT ALL CLEAR` for unattended immediate public launch**, strictly because of the Owner-only actions enumerated in Section 6:
+1. **`ID 98`:** Live EC2 `.env` is still configured with `CASHFREE_ENV='TEST'` (no real ₹19 `PROD` payment verified).
+2. **`ID 101`:** GitHub repository privacy toggle, `git push --force` of scrubbed `main` (`origin/main` remains at `5078e49`), and final secret rotation await Owner credentials.
+3. **`ID 358`:** Interactive end-to-end Google OAuth user login requires a real human Google account check.
+4. **`IDs 542, 420, 563`:** `PAPERPLANE_GRIEVANCE_OFFICER_*`, `SUPPORT_EMAIL`, custom mail domain DNS, and optional secondary fallback AI provider await Owner values.
+
+**All software engineering, stability, performance, security scan (`0` Gitleaks leaks), double `pytest` (`910/910` twice), and live EC2 QA verification gates (`97/97` live browser, A–Z tool, and Bluesminds AI checks on `e89d7b8`) are `100%` PASS.** Once the Owner executes Section 6, no code blockers remain for `v1.0.0`.
+
+---
+
+## 8. What the Owner Does Next
+
+1. **Secure GitHub & Rotate Keys (`ID 101`):** Make the GitHub repository Private, `git push --force origin main` from a credentialed machine so remote `main` matches the scrubbed history, and rotate all secrets (`ADMIN_CODE`, session key, SMTP, Bluesminds, Google OAuth, Cashfree PROD).
+2. **Update EC2 `.env` & Restart (`~/paperplane-pdf/.env`):** Set `CASHFREE_ENV=PROD` + live Cashfree keys, `PAPERPLANE_GRIEVANCE_OFFICER_{NAME,EMAIL,PHONE,ADDRESS}`, `SUPPORT_EMAIL`, custom-domain `SMTP_FROM`/`SMTP_FROM_EMAIL` (with SPF/DKIM/DMARC active), rotated secrets, and optional fallback AI credentials; run `docker compose up -d --build`.
+3. **Run Owner Launch Reset (`ID 564`) & Smoke Tests (`IDs 98, 358`):** Log into `/admin`, verify fallback AI if set, run **Reset for Launch** (confirming `LAUNCH`), verify `GET /api/health` returns `version: "1.0.0"`, test one real Google login, and complete one real ₹19 Exam Pass payment before opening public traffic.
