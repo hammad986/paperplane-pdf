@@ -1069,7 +1069,7 @@ def set_user_tier(
                 payment_customer_id = COALESCE(?, payment_customer_id),
                 cashfree_order_id = COALESCE(?, cashfree_order_id),
                 payment_method = COALESCE(?, payment_method),
-                subscription_expires_at = COALESCE(?, subscription_expires_at)
+                subscription_expires_at = ?
             WHERE id = ?
             """,
             (tier, status, customer_id, cashfree_order_id, payment_method, expires_at, user_id)

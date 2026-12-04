@@ -254,6 +254,18 @@ def test_id578_open_dispute_preserves_entitlement_decided_loss_revokes(monkeypat
     assert persistence.get_user_tier(user_id) == "free"
 
 
+def test_id456_set_user_tier_clears_stale_expiry_on_unbounded_plan():
+    email = f"id456_{secrets.token_hex(6)}@example.invalid"
+    user_id = persistence.create_user(email, secrets.token_urlsafe(20))
+    persistence.set_user_tier(user_id, "exam_pass", expires_at=time.time() + 3600)
+    assert persistence.get_user(user_id)["subscription_expires_at"] is not None
+
+    persistence.set_user_tier(user_id, "pro", status="active", expires_at=None)
+    updated = persistence.get_user(user_id)
+    assert updated["tier"] == "pro"
+    assert updated["subscription_expires_at"] is None
+
+
 def test_id579_partial_translation_counts_only_translated_source_chars(tmp_path, monkeypatch):
     output = tmp_path / "out.pdf"
     monkeypatch.setattr(ai_engine, "AI_KILL_SWITCH", False)
