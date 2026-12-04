@@ -846,10 +846,11 @@ def _open_ai_request(request: urllib.request.Request, timeout: float):
 
 
 _ORIGINAL_OPEN_AI_REQUEST = _open_ai_request
-_BLUESMINDS_RPM_LIMIT = 7
+_BLUESMINDS_RPM_LIMIT = 6
 _BLUESMINDS_RPM_WINDOW_SECONDS = 64.0
 _BLUESMINDS_RPM_STATE_PATH = Path(tempfile.gettempdir()) / "paperplane_bluesminds_rpm.json"
 _AI_DOC_DEADLINE = threading.local()
+_AI_LAST_SLOT_TS = threading.local()
 
 
 @contextmanager
@@ -893,7 +894,7 @@ def _acquire_live_bluesminds_slot(
     _state_path: Path | None = None,
     _force: bool = False,
 ) -> float:
-    """Reserve one cross-worker slot in Bluesminds' 7-req/64s rolling window."""
+    """Reserve one cross-worker slot in Bluesminds' 6-req/64s rolling window."""
     if not _force and not _is_live_bluesminds(provider):
         return 0.0
     if wait_budget_s is None:
@@ -939,6 +940,7 @@ def _acquire_live_bluesminds_slot(
                         "cooldown_until": cooldown_until,
                     }))
                     fh.flush()
+                    _AI_LAST_SLOT_TS.ts = (path, now)
                     return slept
             finally:
                 if fcntl is not None:
@@ -949,6 +951,50 @@ def _acquire_live_bluesminds_slot(
         sleep_chunk = min(wait_s + 0.05, max(0.05, remaining_budget))
         time.sleep(sleep_chunk)
         slept += sleep_chunk
+
+
+def _refresh_live_bluesminds_slot_completion(provider: str | None, *, _force: bool = False) -> None:
+    if not _force and not _is_live_bluesminds(provider):
+        return
+    slot_info = getattr(_AI_LAST_SLOT_TS, "ts", None)
+    if not slot_info:
+        return
+    _AI_LAST_SLOT_TS.ts = None
+    path, start_ts = slot_info
+    now = time.time()
+    if now <= start_ts + 0.5:
+        return
+    cutoff = now - _BLUESMINDS_RPM_WINDOW_SECONDS
+    try:
+        with path.open("a+", encoding="utf-8") as fh:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                fh.seek(0)
+                raw = fh.read().strip()
+                try:
+                    state = json.loads(raw) if raw else {}
+                except ValueError:
+                    state = {}
+                if not isinstance(state, dict):
+                    state = {}
+                timestamps = [
+                    (now if abs(float(ts) - float(start_ts)) < 1e-4 else float(ts))
+                    for ts in (state.get("timestamps") or [])
+                    if isinstance(ts, (int, float)) and cutoff < float(ts) <= now + 5.0
+                ]
+                fh.seek(0)
+                fh.truncate()
+                fh.write(json.dumps({
+                    "timestamps": sorted(timestamps)[-32:],
+                    "cooldown_until": float(state.get("cooldown_until") or 0.0),
+                }))
+                fh.flush()
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
 
 
 def _recent_bluesminds_slot_count(*, _state_path: Path | None = None) -> int:
@@ -993,7 +1039,7 @@ def _bluesminds_429_cooldown_seconds(
             body = raw.decode("utf-8", errors="ignore").lower() if isinstance(raw, bytes) else str(raw).lower()
         except Exception:
             body = ""
-    if ("maximum" in body and "minute" in body) or "total request limit" in body or _recent_bluesminds_slot_count(_state_path=_state_path) >= 6:
+    if any(tok in body for tok in ("maximum", "minute", "request limit", "rate limit", "too many", "quota")) or _recent_bluesminds_slot_count(_state_path=_state_path) >= 5:
         return 64.0
     if retry_after:
         try:
@@ -1095,22 +1141,25 @@ def stream_bluesminds(system_prompt: str, user_prompt: str, timeout_seconds: flo
                 provider_name,
                 wait_budget_s=(66.0 if stream_timeout >= 25 else 4.0),
             )
-            with _open_ai_request(req, timeout=stream_timeout) as response:
-                for raw_line in response:
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        break
-                    try:
-                        packet = json.loads(data)
-                        delta = packet.get("choices", [{}])[0].get("delta", {}).get("content")
-                        if isinstance(delta, str) and delta:
-                            received_content = True
-                            yield delta
-                    except (ValueError, IndexError, AttributeError, TypeError):
-                        continue
+            try:
+                with _open_ai_request(req, timeout=stream_timeout) as response:
+                    for raw_line in response:
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            packet = json.loads(data)
+                            delta = packet.get("choices", [{}])[0].get("delta", {}).get("content")
+                            if isinstance(delta, str) and delta:
+                                received_content = True
+                                yield delta
+                        except (ValueError, IndexError, AttributeError, TypeError):
+                            continue
+            finally:
+                _refresh_live_bluesminds_slot_completion(provider_name)
             if received_content:
                 return
             raise ValueError("Empty streaming response")
@@ -1471,11 +1520,14 @@ def _provider_request(
         request = urllib.request.Request(endpoint, data=body, headers=headers)
         try:
             started = time.monotonic()
-            with _open_ai_request(request, timeout=request_timeout) as response:
-                data = json.loads(response.read().decode("utf-8"))
-                logger.debug("AI provider host=%s attempt=%d timeout=%.1fs HTTP=%s elapsed=%.1fs",
-                             provider_host, attempt + 1, request_timeout, getattr(response, "status", None),
-                             time.monotonic() - started)
+            try:
+                with _open_ai_request(request, timeout=request_timeout) as response:
+                    data = json.loads(response.read().decode("utf-8"))
+                    logger.debug("AI provider host=%s attempt=%d timeout=%.1fs HTTP=%s elapsed=%.1fs",
+                                 provider_host, attempt + 1, request_timeout, getattr(response, "status", None),
+                                 time.monotonic() - started)
+            finally:
+                _refresh_live_bluesminds_slot_completion(provider)
             if not isinstance(data, dict):
                 raise ValueError("Invalid provider response")
             if provider == "anthropic":
@@ -2407,7 +2459,7 @@ def _guard_ai_output(answer: str) -> str:
 
 SUMMARY_PAGE_LIMIT = 120
 SUMMARY_CALL_TIMEOUT_SECONDS = 30.0
-DOCUMENT_AI_BUDGET_SECONDS = 510.0
+DOCUMENT_AI_BUDGET_SECONDS = 620.0
 SUMMARY_CHUNK_PAGE_COUNT = 12
 SUMMARY_CHUNK_CHAR_BUDGET = 20_400
 
@@ -2515,6 +2567,7 @@ def _summarize_pdf_impl(
         "Return exactly one document-level Executive Summary. Never add a currency, unit, date, decision, "
         "or absence claim not explicitly supported by the cited source text."
     )
+    summary_call_timeout = 48.0 if _current_live_bluesminds() else SUMMARY_CALL_TIMEOUT_SECONDS
     if len(page_texts) <= 12:
         full_text = "\n\n".join(f"--- Page {number} ---\n{text}" for number, text in page_texts)
         _report_ai_progress(progress_callback, 40, "Synthesizing executive brief…")
@@ -2522,7 +2575,7 @@ def _summarize_pdf_impl(
             summary = _call_llm_single_with_fast_retry(
                 system_prompt,
                 f"DOCUMENT CONTENT:\n\n{full_text}",
-                timeout_seconds=_bounded_document_timeout(deadline, SUMMARY_CALL_TIMEOUT_SECONDS),
+                timeout_seconds=_bounded_document_timeout(deadline, summary_call_timeout),
                 temperature=0.0,
                 deadline=deadline,
             )
@@ -2533,14 +2586,15 @@ def _summarize_pdf_impl(
             live_bm = _current_live_bluesminds()
             if ("429" in err_lower or "rate limit" in err_lower) and (deadline - time.monotonic()) > (80.0 if live_bm else 25.0):
                 if live_bm:
-                    _record_live_bluesminds_429(64.0)
+                    if _live_bluesminds_cooldown_remaining() <= 0.5:
+                        _record_live_bluesminds_429(64.0)
                 else:
                     time.sleep(min(16.0, max(5.0, (deadline - time.monotonic()) * 0.08)))
                 try:
                     summary = _call_llm_single_with_fast_retry(
                         system_prompt,
                         f"DOCUMENT CONTENT:\n\n{full_text}",
-                        timeout_seconds=_bounded_document_timeout(deadline, SUMMARY_CALL_TIMEOUT_SECONDS),
+                        timeout_seconds=_bounded_document_timeout(deadline, summary_call_timeout),
                         temperature=0.0,
                         deadline=deadline,
                     )
@@ -2636,7 +2690,7 @@ def _summarize_pdf_impl(
             remaining_calls = max(1, chunk_count - idx + 1)
             try:
                 timeout = _bounded_document_timeout(
-                    deadline, SUMMARY_CALL_TIMEOUT_SECONDS, remaining_calls=remaining_calls
+                    deadline, summary_call_timeout, remaining_calls=remaining_calls
                 )
                 note = _call_llm_single_with_fast_retry(
                     system_prompt,
@@ -2772,7 +2826,7 @@ def _summarize_pdf_impl(
             if has_offline_section or ai_section_count == 0:
                 raise RuntimeError("No complete live AI section synthesis available")
             _wait_for_brief_window()
-            timeout = _bounded_document_timeout(deadline, SUMMARY_CALL_TIMEOUT_SECONDS)
+            timeout = _bounded_document_timeout(deadline, summary_call_timeout)
             logger.info(
                 "Sending Executive Brief synthesis request (pages=%d, sections=%d, ai_sections=%d, chars=%d, timeout=%.1fs)",
                 len(page_texts),
@@ -2801,7 +2855,7 @@ def _summarize_pdf_impl(
                     summary = _call_llm_single_with_fast_retry(
                         system_prompt,
                         final_prompt,
-                        timeout_seconds=_bounded_document_timeout(deadline, SUMMARY_CALL_TIMEOUT_SECONDS),
+                        timeout_seconds=_bounded_document_timeout(deadline, summary_call_timeout),
                         temperature=0.0,
                         deadline=deadline,
                     )
@@ -3592,10 +3646,17 @@ def _call_llm_single_with_fast_retry(
             tok in err_lower for tok in ("502", "503", "temporarily", "empty", "invalid response")
         )
         remaining_budget = (deadline - time.monotonic()) if deadline is not None else float(timeout_seconds)
-        if not is_transient or elapsed > min(10.0, float(timeout_seconds) * 0.45) or remaining_budget < 8.0:
-            raise
-        backoff = min(3.5, max(1.2, remaining_budget * 0.15)) if is_rate_limit else min(1.0, max(0.2, remaining_budget * 0.1))
-        time.sleep(backoff)
+        live_bm = is_rate_limit and _current_live_bluesminds()
+        if live_bm:
+            cd_rem = _live_bluesminds_cooldown_remaining()
+            if remaining_budget < cd_rem + 25.0:
+                raise
+            backoff = 0.05
+        else:
+            if not is_transient or elapsed > min(10.0, float(timeout_seconds) * 0.45) or remaining_budget < 8.0:
+                raise
+            backoff = min(3.5, max(1.2, remaining_budget * 0.15)) if is_rate_limit else min(1.0, max(0.2, remaining_budget * 0.1))
+            time.sleep(backoff)
         retry_timeout = (
             _bounded_document_timeout(deadline, float(timeout_seconds))
             if deadline is not None
@@ -3784,7 +3845,7 @@ def _translate_text_batch(
         live_bm = _current_live_bluesminds()
         for attempt_idx in range(total_tries):
             _wait_translation_pacer(deadline)
-            single_timeout = _bounded_document_timeout(deadline, min(TRANSLATION_CALL_TIMEOUT_SECONDS, 60.0))
+            single_timeout = _bounded_document_timeout(deadline, min(TRANSLATION_CALL_TIMEOUT_SECONDS, 65.0))
             try:
                 response = call_llm(
                     system_prompt,
@@ -4165,7 +4226,7 @@ def _translate_pdf_layout_impl(
                 cursor = position + len(chunk)
             block_segments.append(ids)
         if TRANSLATION_BATCH_SIZE == 16 and len(segments) > 48:
-            batches = _build_translation_batches(segments, max_segments=52, max_characters=5500)
+            batches = _build_translation_batches(segments, max_segments=60, max_characters=6200)
         elif TRANSLATION_BATCH_SIZE == 16 and len(segments) > 16:
             batches = _build_translation_batches(segments, max_segments=16, max_characters=3800)
         else:

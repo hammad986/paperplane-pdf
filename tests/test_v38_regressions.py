@@ -634,7 +634,7 @@ def test_v38_bluesminds_rolling_rpm_pacer_enforces_7_slot_cap_and_429_cooldown(t
     monkeypatch.setattr(ai_engine.time, "time", fake_time)
     monkeypatch.setattr(ai_engine.time, "sleep", fake_sleep)
 
-    for _ in range(7):
+    for _ in range(6):
         assert ai_engine._acquire_live_bluesminds_slot("bluesminds", wait_budget_s=10.0, _state_path=state_file, _force=True) == 0.0
 
     with pytest.raises(TimeoutError, match="exceeds budget"):
