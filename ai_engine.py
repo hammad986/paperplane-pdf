@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows local fallback
+    fcntl = None
+import gc
 import io
 import inspect
 from html import escape
@@ -7,6 +13,7 @@ import json
 import math
 import os
 import re
+import tempfile
 import time
 import datetime as dt
 from email.utils import parsedate_to_datetime
@@ -838,6 +845,155 @@ def _open_ai_request(request: urllib.request.Request, timeout: float):
     return opener.open(request, timeout=timeout)
 
 
+_ORIGINAL_OPEN_AI_REQUEST = _open_ai_request
+_BLUESMINDS_RPM_LIMIT = 7
+_BLUESMINDS_RPM_WINDOW_SECONDS = 64.0
+_BLUESMINDS_RPM_STATE_PATH = Path(tempfile.gettempdir()) / "paperplane_bluesminds_rpm.json"
+_AI_DOC_DEADLINE = threading.local()
+
+
+@contextmanager
+def _document_ai_deadline(deadline: float):
+    prev = getattr(_AI_DOC_DEADLINE, "deadline", None)
+    _AI_DOC_DEADLINE.deadline = deadline
+    try:
+        yield
+    finally:
+        _AI_DOC_DEADLINE.deadline = prev
+
+
+def _is_live_bluesminds(provider: str | None) -> bool:
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return False
+    orig_call = globals().get("_ORIGINAL_CALL_LLM", call_llm)
+    orig_trans = globals().get("_ORIGINAL_TRANSLATE_TEXT_BATCH")
+    curr_trans = globals().get("_translate_text_batch")
+    return (
+        str(provider or "").strip().lower() == "bluesminds"
+        and _open_ai_request is _ORIGINAL_OPEN_AI_REQUEST
+        and orig_call is call_llm
+        and orig_trans in (None, curr_trans)
+    )
+
+
+def _current_live_bluesminds() -> bool:
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return False
+    try:
+        creds = _runtime_ai_config()
+    except Exception:
+        return False
+    return _is_live_bluesminds(creds.get("provider"))
+
+
+def _acquire_live_bluesminds_slot(
+    provider: str | None,
+    *,
+    wait_budget_s: float | None = None,
+    _state_path: Path | None = None,
+    _force: bool = False,
+) -> float:
+    """Reserve one cross-worker slot in Bluesminds' 7-req/64s rolling window."""
+    if not _force and not _is_live_bluesminds(provider):
+        return 0.0
+    if wait_budget_s is None:
+        doc_deadline = getattr(_AI_DOC_DEADLINE, "deadline", None)
+        wait_budget_s = max(0.0, (doc_deadline - time.monotonic()) - 18.0) if doc_deadline is not None else 66.0
+    path = _state_path or _BLUESMINDS_RPM_STATE_PATH
+    slept = 0.0
+    while True:
+        wait_s = 0.0
+        now = time.time()
+        cutoff = now - _BLUESMINDS_RPM_WINDOW_SECONDS
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a+", encoding="utf-8") as fh:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                fh.seek(0)
+                raw = fh.read().strip()
+                try:
+                    state = json.loads(raw) if raw else {}
+                except ValueError:
+                    state = {}
+                if not isinstance(state, dict):
+                    state = {}
+                timestamps = [
+                    float(ts) for ts in (state.get("timestamps") or [])
+                    if isinstance(ts, (int, float)) and cutoff < float(ts) <= now + 5.0
+                ]
+                cooldown_until = float(state.get("cooldown_until") or 0.0)
+                if cooldown_until > now + 90.0:
+                    cooldown_until = now + 90.0
+                if cooldown_until > now:
+                    wait_s = cooldown_until - now
+                elif len(timestamps) >= _BLUESMINDS_RPM_LIMIT:
+                    oldest = min(timestamps)
+                    wait_s = max(0.15, (oldest + _BLUESMINDS_RPM_WINDOW_SECONDS) - now)
+                else:
+                    timestamps.append(now)
+                    fh.seek(0)
+                    fh.truncate()
+                    fh.write(json.dumps({
+                        "timestamps": sorted(timestamps)[-32:],
+                        "cooldown_until": cooldown_until,
+                    }))
+                    fh.flush()
+                    return slept
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        remaining_budget = max(0.0, float(wait_budget_s) - slept)
+        if wait_s > remaining_budget:
+            raise TimeoutError(f"Bluesminds rate-limit wait ({wait_s:.1f}s) exceeds budget ({remaining_budget:.1f}s)")
+        sleep_chunk = min(wait_s + 0.05, max(0.05, remaining_budget))
+        time.sleep(sleep_chunk)
+        slept += sleep_chunk
+
+
+def _record_live_bluesminds_429(
+    wait_seconds: float = 64.0,
+    *,
+    _state_path: Path | None = None,
+    _force: bool = False,
+) -> None:
+    if not _force and os.getenv("PYTEST_CURRENT_TEST"):
+        return
+    path = _state_path or _BLUESMINDS_RPM_STATE_PATH
+    now = time.time()
+    cutoff = now - _BLUESMINDS_RPM_WINDOW_SECONDS
+    cooldown = now + max(5.0, min(90.0, float(wait_seconds)))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+", encoding="utf-8") as fh:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            fh.seek(0)
+            raw = fh.read().strip()
+            try:
+                state = json.loads(raw) if raw else {}
+            except ValueError:
+                state = {}
+            if not isinstance(state, dict):
+                state = {}
+            timestamps = [
+                float(ts) for ts in (state.get("timestamps") or [])
+                if isinstance(ts, (int, float)) and cutoff < float(ts) <= now + 5.0
+            ]
+            timestamps.append(now)
+            prev_cd = float(state.get("cooldown_until") or 0.0)
+            fh.seek(0)
+            fh.truncate()
+            fh.write(json.dumps({
+                "timestamps": sorted(timestamps)[-32:],
+                "cooldown_until": max(prev_cd, cooldown),
+            }))
+            fh.flush()
+        finally:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def stream_bluesminds(system_prompt: str, user_prompt: str, timeout_seconds: float = 50) -> Iterator[str]:
     """Yield genuine content deltas from the configured OpenAI-compatible stream."""
     if AI_KILL_SWITCH:
@@ -845,7 +1001,8 @@ def stream_bluesminds(system_prompt: str, user_prompt: str, timeout_seconds: flo
     active_credentials = _runtime_ai_config()
     if active_credentials.get("configuration_error"):
         raise RuntimeError(active_credentials["configuration_error"])
-    if active_credentials.get("provider") in {"anthropic", "gemini"}:
+    provider_name = str(active_credentials.get("provider") or "bluesminds").lower()
+    if provider_name in {"anthropic", "gemini"}:
         yield _provider_request(system_prompt, user_prompt, active_credentials, timeout_seconds=timeout_seconds, max_attempts=3)
         return
     api_key = active_credentials.get("api_key") or ""
@@ -853,32 +1010,47 @@ def stream_bluesminds(system_prompt: str, user_prompt: str, timeout_seconds: flo
         raise ValueError("AI provider is not configured")
     base = (active_credentials.get("base_url") or BLUESMINDS_BASE_URL or "https://api.bluesminds.com/v1").rstrip("/")
     endpoint = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
-    payload = {
-        "model": active_credentials.get("model") or BLUESMINDS_MODEL or "openai/gpt-oss-20b",
+    model_name = active_credentials.get("model") or BLUESMINDS_MODEL or "openai/gpt-oss-20b"
+    payload: dict[str, Any] = {
+        "model": model_name,
         "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
         "temperature": 0.2,
         "max_tokens": BLUESMINDS_MAX_OUTPUT_TOKENS or 4096,
         "stream": True,
     }
-    req = urllib.request.Request(
-        endpoint,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json", "Accept": "text/event-stream", "User-Agent": "Paperplane-PDF/1.0"},
-    )
+    model_lower = str(model_name).lower()
+    if provider_name in {"bluesminds", "nvidia"} or any(tag in model_lower for tag in ("nemotron", "qwen")):
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+
+    def build_stream_req() -> urllib.request.Request:
+        return urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json", "Accept": "text/event-stream", "User-Agent": "Paperplane-PDF/1.0"},
+        )
+
+    req = build_stream_req()
     attempts = 3
     retry_delays = (2.0, 6.0)
     last_error: BaseException | None = None
-    for attempt in range(attempts):
+    attempt = 0
+    stripped_thinking_fallback = False
+    stream_timeout = max(5, min(90, timeout_seconds))
+    while attempt < attempts:
         received_content = False
         try:
-            with _open_ai_request(req, timeout=max(5, min(60, timeout_seconds))) as response:
+            _acquire_live_bluesminds_slot(
+                provider_name,
+                wait_budget_s=(66.0 if stream_timeout >= 25 else 4.0),
+            )
+            with _open_ai_request(req, timeout=stream_timeout) as response:
                 for raw_line in response:
                     line = raw_line.decode("utf-8", errors="replace").strip()
                     if not line.startswith("data:"):
                         continue
                     data = line[5:].strip()
                     if data == "[DONE]":
-                        return
+                        break
                     try:
                         packet = json.loads(data)
                         delta = packet.get("choices", [{}])[0].get("delta", {}).get("content")
@@ -887,13 +1059,34 @@ def stream_bluesminds(system_prompt: str, user_prompt: str, timeout_seconds: flo
                             yield delta
                     except (ValueError, IndexError, AttributeError, TypeError):
                         continue
-            return
+            if received_content:
+                return
+            raise ValueError("Empty streaming response")
         except urllib.error.HTTPError as exc:
             logger.warning("AI streaming provider returned HTTP %s (attempt %d/%d)", exc.code, attempt + 1, attempts)
             last_error = exc
+            if (
+                exc.code in (400, 422)
+                and "chat_template_kwargs" in payload
+                and not stripped_thinking_fallback
+            ):
+                stripped_thinking_fallback = True
+                payload.pop("chat_template_kwargs", None)
+                req = build_stream_req()
+                continue
+            if exc.code == 429 and _is_live_bluesminds(provider_name):
+                _record_live_bluesminds_429(64.0)
+                fallback_answer = complete_with_configured_fallback(
+                    system_prompt, user_prompt, exc, timeout_seconds=timeout_seconds
+                )
+                if fallback_answer:
+                    yield fallback_answer
+                    return
+                raise RuntimeError(AI_BUSY_MESSAGE) from exc
             retryable = exc.code in (408, 429, 500, 502, 503, 504)
             if retryable and not received_content and attempt + 1 < attempts:
                 time.sleep(retry_delays[min(attempt, len(retry_delays) - 1)])
+                attempt += 1
                 continue
             if received_content:
                 raise RuntimeError("AI service could not be reached or timed out. Please try again.") from exc
@@ -906,11 +1099,13 @@ def stream_bluesminds(system_prompt: str, user_prompt: str, timeout_seconds: flo
                     return
                 raise RuntimeError(AI_BUSY_MESSAGE) from exc
             raise RuntimeError(AI_BUSY_MESSAGE) from exc
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError) as exc:
             logger.warning("AI streaming provider connection failed: %s", exc)
             last_error = exc
-            if not received_content and attempt + 1 < attempts:
+            rate_wait_exhausted = isinstance(exc, TimeoutError) and "rate-limit wait" in str(exc)
+            if not rate_wait_exhausted and not received_content and attempt + 1 < attempts:
                 time.sleep(retry_delays[min(attempt, len(retry_delays) - 1)])
+                attempt += 1
                 continue
             if not received_content:
                 fallback_answer = complete_with_configured_fallback(
@@ -919,6 +1114,10 @@ def stream_bluesminds(system_prompt: str, user_prompt: str, timeout_seconds: flo
                 if fallback_answer:
                     yield fallback_answer
                     return
+            if rate_wait_exhausted:
+                raise RuntimeError(AI_BUSY_MESSAGE) from exc
+            if isinstance(exc, ValueError):
+                raise RuntimeError("AI service returned an empty or invalid response. Please try again.") from exc
             raise RuntimeError("AI service could not be reached or timed out. Please try again.") from exc
 
 
@@ -1140,7 +1339,6 @@ def _provider_request(
     retry_delays = (2.0, 6.0) if attempts == 3 else (0.4, 2.0, 5.0, 8.0)
     total_backoff = sum(retry_delays[:max(0, attempts - 1)])
     per_attempt_timeout = max(0.1, (total_timeout - total_backoff) / attempts)
-    request_deadline = time.monotonic() + total_timeout
     headers = {"Content-Type": "application/json", "User-Agent": "Paperplane-PDF/1.0"}
     if provider in {"bluesminds", "openrouter", "deepseek", "openai_compatible", "nvidia"}:
         endpoint = f"{base_url}/chat/completions" if base_url.endswith("/v1") else f"{base_url}/v1/chat/completions"
@@ -1200,6 +1398,10 @@ def _provider_request(
                     pass
         return retry_delays[min(attempt, len(retry_delays) - 1)]
 
+    doc_deadline = getattr(_AI_DOC_DEADLINE, "deadline", None)
+    slot_wait_budget = max(0.0, (doc_deadline - time.monotonic()) - 18.0) if doc_deadline is not None else (66.0 if total_timeout >= 25.0 else 4.0)
+    _acquire_live_bluesminds_slot(provider, wait_budget_s=slot_wait_budget)
+    request_deadline = time.monotonic() + total_timeout
     attempt = 0
     stripped_thinking_fallback = False
     while attempt < attempts:
@@ -1249,6 +1451,17 @@ def _provider_request(
                 body = json.dumps(payload).encode("utf-8")
                 if (request_deadline - time.monotonic()) > 1.0:
                     continue
+            if error.code == 429 and _is_live_bluesminds(provider):
+                retry_after = error.headers.get("Retry-After") if error.headers else None
+                wait_s = max(64.0, retry_delay(attempt, retry_after))
+                _record_live_bluesminds_429(wait_s)
+                doc_deadline = getattr(_AI_DOC_DEADLINE, "deadline", None)
+                if attempt + 1 < attempts and doc_deadline is not None and (doc_deadline - time.monotonic()) > (wait_s + 20.0):
+                    _acquire_live_bluesminds_slot(provider, wait_budget_s=(doc_deadline - time.monotonic()) - 18.0)
+                    request_deadline = time.monotonic() + total_timeout
+                    attempt += 1
+                    continue
+                raise RuntimeError(f"AI service returned HTTP {error.code}. Please try again.") from error
             if attempt + 1 < attempts and error.code in (408, 429, 500, 502, 503, 504):
                 retry_after = error.headers.get("Retry-After") if error.headers else None
                 future_attempts = attempts - attempt - 1
@@ -2135,7 +2348,7 @@ def _guard_ai_output(answer: str) -> str:
 
 SUMMARY_PAGE_LIMIT = 120
 SUMMARY_CALL_TIMEOUT_SECONDS = 30.0
-DOCUMENT_AI_BUDGET_SECONDS = 480.0
+DOCUMENT_AI_BUDGET_SECONDS = 510.0
 SUMMARY_CHUNK_PAGE_COUNT = 12
 SUMMARY_CHUNK_CHAR_BUDGET = 20_400
 
@@ -2189,6 +2402,26 @@ def summarize_pdf(
 ) -> str | tuple[str, list[int]]:
     """Summarizes document into executive overview and bulleted key takeaways."""
     deadline = time.monotonic() + DOCUMENT_AI_BUDGET_SECONDS
+    with _document_ai_deadline(deadline):
+        return _summarize_pdf_impl(
+            pdf_path=pdf_path,
+            max_pages=max_pages,
+            include_citations=include_citations,
+            progress_callback=progress_callback,
+            deadline=deadline,
+        )
+
+
+def _summarize_pdf_impl(
+    pdf_path: Path,
+    max_pages: int | None = None,
+    *,
+    include_citations: bool = False,
+    progress_callback: Any = None,
+    deadline: float | None = None,
+) -> str | tuple[str, list[int]]:
+    if deadline is None:
+        deadline = time.monotonic() + DOCUMENT_AI_BUDGET_SECONDS
     _report_ai_progress(progress_callback, 15, "Extracting document pages for synthesis…")
     with fitz.open(str(pdf_path)) as doc:
         page_limit = min(doc.page_count, max_pages) if max_pages and max_pages > 0 else doc.page_count
@@ -2238,8 +2471,12 @@ def summarize_pdf(
                 raise RuntimeError("Provider returned safety-classifier JSON instead of an executive brief.")
         except Exception as error:
             err_lower = _error_chain_text(error).lower()
-            if ("429" in err_lower or "rate limit" in err_lower) and (deadline - time.monotonic()) > 25.0:
-                time.sleep(min(16.0, max(5.0, (deadline - time.monotonic()) * 0.08)))
+            live_bm = _current_live_bluesminds()
+            if ("429" in err_lower or "rate limit" in err_lower) and (deadline - time.monotonic()) > (80.0 if live_bm else 25.0):
+                if live_bm:
+                    _record_live_bluesminds_429(64.0)
+                else:
+                    time.sleep(min(16.0, max(5.0, (deadline - time.monotonic()) * 0.08)))
                 try:
                     summary = _call_llm_single_with_fast_retry(
                         system_prompt,
@@ -2277,7 +2514,7 @@ def summarize_pdf(
         provider_missing = (call_llm is _ORIGINAL_CALL_LLM) and (AI_KILL_SWITCH or not _has_configured_ai_key())
 
         def _wait_for_brief_window() -> None:
-            if not brief_rate_limited.is_set():
+            if not brief_rate_limited.is_set() or _current_live_bluesminds():
                 return
             with rate_limit_lock:
                 wait_s = max(0.0, brief_cooldown_until - time.monotonic())
@@ -2289,6 +2526,9 @@ def summarize_pdf(
         def _note_brief_429(attempt_round: int = 0) -> None:
             nonlocal brief_cooldown_until
             brief_rate_limited.set()
+            if _current_live_bluesminds():
+                _record_live_bluesminds_429(64.0)
+                return
             backoff_s = min(15.0, 5.0 + attempt_round * 2.5)
             with rate_limit_lock:
                 brief_cooldown_until = max(brief_cooldown_until, time.monotonic() + backoff_s)
@@ -3482,9 +3722,10 @@ def _translate_text_batch(
         max_retries = 1 if getattr(_TRANSLATION_SINGLE_ATTEMPT, "active", False) else 2
         total_tries = 1 + max_retries
         response = ""
+        live_bm = _current_live_bluesminds()
         for attempt_idx in range(total_tries):
             _wait_translation_pacer(deadline)
-            single_timeout = _bounded_document_timeout(deadline, min(TRANSLATION_CALL_TIMEOUT_SECONDS, 42.0))
+            single_timeout = _bounded_document_timeout(deadline, min(TRANSLATION_CALL_TIMEOUT_SECONDS, 55.0))
             try:
                 response = call_llm(
                     system_prompt,
@@ -3504,11 +3745,18 @@ def _translate_text_batch(
                 )
                 is_live_llm = call_llm is _ORIGINAL_CALL_LLM
                 if hit_429:
-                    _note_translation_pacer_429((16.0 + attempt_idx * 6.0) if is_live_llm else (2.5 + attempt_idx * 1.5))
+                    if live_bm:
+                        _record_live_bluesminds_429(64.0)
+                    else:
+                        _note_translation_pacer_429((16.0 + attempt_idx * 6.0) if is_live_llm else (2.5 + attempt_idx * 1.5))
                 remaining = deadline - time.monotonic()
-                if not transient or attempt_idx + 1 >= total_tries or remaining <= 10.0:
+                min_remaining_needed = 78.0 if (hit_429 and live_bm) else 10.0
+                if not transient or attempt_idx + 1 >= total_tries or remaining <= min_remaining_needed:
                     raise RuntimeError(f"Translation provider failed ({failure_class}).") from error
-                backoff = min((18.0 if is_live_llm else 3.5) if hit_429 else 1.5, max(0.3, remaining - 8.0))
+                backoff = (
+                    0.25 if (hit_429 and live_bm)
+                    else min((18.0 if is_live_llm else 3.5) if hit_429 else 1.5, max(0.3, remaining - 8.0))
+                )
                 time.sleep(backoff)
 
     translations = _parse_translation_batch(response, [block_id for block_id, _ in blocks])
@@ -3725,8 +3973,31 @@ def translate_pdf_layout(
     3. Translates the block text to the target language via LLM or intelligent translator.
     4. Overlays translated text into the exact coordinates with auto-scaled typography.
     """
-    target_language = target_lang or target_language
     deadline = time.monotonic() + DOCUMENT_AI_BUDGET_SECONDS
+    with _document_ai_deadline(deadline):
+        return _translate_pdf_layout_impl(
+            pdf_path=pdf_path,
+            output_path=output_path,
+            target_language=target_language,
+            target_lang=target_lang,
+            report=report,
+            progress_callback=progress_callback,
+            deadline=deadline,
+        )
+
+
+def _translate_pdf_layout_impl(
+    pdf_path: Path,
+    output_path: Path,
+    target_language: str = "es",
+    target_lang: str | None = None,
+    report: dict[str, Any] | None = None,
+    progress_callback: Any = None,
+    deadline: float | None = None,
+) -> Path:
+    target_language = target_lang or target_language
+    if deadline is None:
+        deadline = time.monotonic() + DOCUMENT_AI_BUDGET_SECONDS
     report_data = report if report is not None else {}
     report_data.update({
         "target_language": target_language,
@@ -3777,7 +4048,7 @@ def translate_pdf_layout(
                 cursor = position + len(chunk)
             block_segments.append(ids)
         if TRANSLATION_BATCH_SIZE == 16 and len(segments) > 48:
-            batches = _build_translation_batches(segments, max_segments=28, max_characters=4800)
+            batches = _build_translation_batches(segments, max_segments=52, max_characters=5500)
         elif TRANSLATION_BATCH_SIZE == 16 and len(segments) > 16:
             batches = _build_translation_batches(segments, max_segments=12, max_characters=2800)
         else:
@@ -3786,11 +4057,12 @@ def translate_pdf_layout(
             call_llm is _ORIGINAL_CALL_LLM
             and _translate_text_batch is _ORIGINAL_TRANSLATE_TEXT_BATCH
         )
+        live_bm_mode = is_live_translation and _current_live_bluesminds()
         translated_segments: dict[int, str] = {}
         batch_failures: list[tuple[int, list[int], str]] = []
         rate_limit_triggered = threading.Event()
         pacing_lock = threading.Lock()
-        pacing_state = {"cooldown_until": 0.0, "next_at": 0.0, "interval": 1.9 if (is_live_translation and len(batches) > 12) else 1.4}
+        pacing_state = {"cooldown_until": 0.0, "next_at": 0.0, "interval": 0.35 if (live_bm_mode and len(batches) > 12) else (1.9 if (is_live_translation and len(batches) > 12) else 1.4)}
         completed_batches = 0
         max_reported_pct = 15
 
@@ -3823,7 +4095,10 @@ def translate_pdf_layout(
             rate_limit_triggered.set()
             with pacing_lock:
                 now = time.monotonic()
-                if is_live_translation:
+                if live_bm_mode:
+                    # Global rolling-window pacer enforces the 64s Bluesminds cooldown cleanly.
+                    pacing_state["interval"] = min(2.0, max(0.5, pacing_state["interval"]))
+                elif is_live_translation:
                     pacing_state["interval"] = min(5.0, max(2.2, pacing_state["interval"] + 0.5))
                     pacing_state["cooldown_until"] = max(pacing_state["cooldown_until"], now + 18.0)
                 else:
@@ -3833,7 +4108,7 @@ def translate_pdf_layout(
 
         def _clear_translation_429() -> None:
             with pacing_lock:
-                floor = 1.6 if (is_live_translation and len(batches) > 12) else 0.8
+                floor = 0.35 if live_bm_mode else (1.6 if (is_live_translation and len(batches) > 12) else 0.8)
                 pacing_state["interval"] = max(floor, pacing_state["interval"] * 0.9)
 
         with ThreadPoolExecutor(max_workers=max_workers,
@@ -3883,7 +4158,7 @@ def translate_pdf_layout(
         }
         large_recovery_mode = TRANSLATION_BATCH_SIZE == 16 and len(all_missing_ids) > 16
         all_failures_429 = bool(batch_failures) and all("429" in reason for _, _, reason in batch_failures)
-        repair_group_size = ((24 if all_failures_429 else 10) if large_recovery_mode else max(1, min(2, TRANSLATION_BATCH_SIZE // 4)))
+        repair_group_size = ((32 if all_failures_429 else 16) if large_recovery_mode else max(1, min(2, TRANSLATION_BATCH_SIZE // 4)))
         max_repair_requests = (
             max(TRANSLATION_MAX_REPAIR_REQUESTS, min(400, len(all_missing_ids) + 48))
             if large_recovery_mode
@@ -3893,8 +4168,10 @@ def translate_pdf_layout(
         repaired_ids: set[int] = set()
         repair_requests = 0
         rate_limited_cooldown_applied = False
-        if all_rate_limited and len(batches) > 1 and (deadline - time.monotonic()) > 20.0:
-            time.sleep(min(20.0 if is_live_translation else 16.0, max(2.0, (deadline - time.monotonic()) * 0.1)))
+        live_bluesminds_active = _current_live_bluesminds()
+        if all_rate_limited and len(batches) > 1 and (deadline - time.monotonic()) > (80.0 if live_bluesminds_active else 20.0):
+            if not live_bluesminds_active:
+                time.sleep(min(20.0 if is_live_translation else 16.0, max(2.0, (deadline - time.monotonic()) * 0.1)))
             rate_limited_cooldown_applied = True
             all_rate_limited = False
         while repair_requests < max_repair_requests and not all_rate_limited:
@@ -3902,7 +4179,8 @@ def translate_pdf_layout(
             if remaining_budget <= 12.0:
                 break
             if rate_limit_triggered.is_set() and not rate_limited_cooldown_applied:
-                time.sleep(min(18.0 if is_live_translation else 4.0, max(0.0, remaining_budget - 15.0)))
+                if not live_bluesminds_active:
+                    time.sleep(min(18.0 if is_live_translation else 4.0, max(0.0, remaining_budget - 15.0)))
                 rate_limited_cooldown_applied = True
             repair_batches: list[tuple[int, list[tuple[int, str]]]] = []
             for batch_number, batch in enumerate(batches, start=1):
@@ -4158,6 +4436,7 @@ def translate_pdf_layout(
                 if spare >= 0:
                     overlay = trial_overlay
                     break
+                overlays.delete_page(trial_overlay.number)
             if overlay is None or spare < 0:
                 continue
             placed.append((number, bounds, translation, overlay.number, rotation))
@@ -4178,14 +4457,17 @@ def translate_pdf_layout(
         # ToUnicode map for its generated PDF text. Rasterize only translated
         # text boxes, then add an invisible standards-based Unicode text layer
         # below with ReportLab's embedded TrueType font.
-        overlay_scale = 3 if len(placed) > 200 else 4
+        overlay_scale = 2 if len(placed) > 350 else (3 if len(placed) > 150 else 4)
         overlay_matrix = fitz.Matrix(overlay_scale, overlay_scale)
-        for number, bounds, _, overlay_number, rotation in placed:
+        for idx_placed, (number, bounds, _, overlay_number, rotation) in enumerate(placed, start=1):
             page = out_doc[number]
             text_page = overlays[overlay_number]
             rendered = text_page.get_pixmap(matrix=overlay_matrix, alpha=True)
             page.insert_image(bounds, stream=rendered.tobytes("png"), overlay=True, rotate=rotation)
+            rendered = None
             report_data["blocks_translated"] += 1
+            if idx_placed % 250 == 0:
+                gc.collect()
 
         _emit_monotonic_progress(98, "Finalizing translated PDF layers…")
 

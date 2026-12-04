@@ -573,3 +573,77 @@ def test_id583_id584_id575_id544_id540_id547_id529_playwright_ui(tmp_path):
     finally:
         uv_server.should_exit = True
         thread.join(timeout=5)
+
+
+def test_v38_stream_bluesminds_disables_thinking_and_rejects_empty_done_stream(monkeypatch):
+    from urllib.error import HTTPError
+    import ai_engine
+
+    monkeypatch.setattr(ai_engine, "AI_KILL_SWITCH", False)
+    monkeypatch.setattr(ai_engine, "complete_with_configured_fallback", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        ai_engine,
+        "_runtime_ai_config",
+        lambda: {
+            "provider": "bluesminds",
+            "api_key": "test-key",
+            "base_url": "https://api.bluesminds.com/v1",
+            "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+            "fallback": {},
+        },
+    )
+
+    seen_payloads = []
+
+    class EmptyDoneStream:
+        def __enter__(self): return self
+        def __exit__(self, *_args): return False
+        def __iter__(self):
+            yield b'data: {"choices":[{"delta":{"reasoning_content":"thinking..."}}]}\n'
+            yield b'data: [DONE]\n'
+
+    def fake_open(req, timeout=30):
+        seen_payloads.append(json.loads(req.data.decode("utf-8")))
+        if len(seen_payloads) == 1:
+            raise HTTPError("https://api.bluesminds.com/v1/chat/completions", 400, "Bad Request", {}, io.BytesIO(b"{}"))
+        return EmptyDoneStream()
+
+    monkeypatch.setattr(ai_engine, "_open_ai_request", fake_open)
+    monkeypatch.setattr(ai_engine.time, "sleep", lambda *_a, **_kw: None)
+
+    with pytest.raises(RuntimeError, match="empty or invalid response"):
+        list(ai_engine.stream_bluesminds("sys", "summarize"))
+    assert seen_payloads[0].get("chat_template_kwargs") == {"enable_thinking": False}
+    assert "chat_template_kwargs" not in seen_payloads[1]
+
+
+def test_v38_bluesminds_rolling_rpm_pacer_enforces_7_slot_cap_and_429_cooldown(tmp_path, monkeypatch):
+    import ai_engine
+
+    state_file = tmp_path / "bm_rpm.json"
+    fake_now = {"t": 1000.0}
+    slept = []
+
+    def fake_time():
+        return fake_now["t"]
+
+    def fake_sleep(secs):
+        slept.append(round(secs, 2))
+        fake_now["t"] += secs
+
+    monkeypatch.setattr(ai_engine.time, "time", fake_time)
+    monkeypatch.setattr(ai_engine.time, "sleep", fake_sleep)
+
+    for _ in range(7):
+        assert ai_engine._acquire_live_bluesminds_slot("bluesminds", wait_budget_s=10.0, _state_path=state_file, _force=True) == 0.0
+
+    with pytest.raises(TimeoutError, match="exceeds budget"):
+        ai_engine._acquire_live_bluesminds_slot("bluesminds", wait_budget_s=5.0, _state_path=state_file, _force=True)
+
+    waited = ai_engine._acquire_live_bluesminds_slot("bluesminds", wait_budget_s=70.0, _state_path=state_file, _force=True)
+    assert waited >= 63.0
+    assert slept and slept[0] >= 63.0
+
+    ai_engine._record_live_bluesminds_429(64.0, _state_path=state_file, _force=True)
+    with pytest.raises(TimeoutError, match="exceeds budget"):
+        ai_engine._acquire_live_bluesminds_slot("bluesminds", wait_budget_s=30.0, _state_path=state_file, _force=True)
