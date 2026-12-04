@@ -637,7 +637,7 @@ def test_global_ui_readiness_seo_dark_light_contrast_and_admin_select():
     admin_html = client.get("/admin").text
     assert ".table-container select {" in admin_html
     sw_js = (ROOT / "web" / "assets" / "service-worker.js").read_text(encoding="utf-8")
-    assert "paperplane-shell-v270" in sw_js
+    assert "paperplane-shell-v271" in sw_js
     assert "'/assets/styles.css?v=113'" in sw_js
 
 

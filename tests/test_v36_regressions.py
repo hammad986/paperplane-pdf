@@ -279,7 +279,7 @@ def test_v36_frontend_contracts_and_asset_sync():
 
     # Synchronized cache-busting versions
     assert 'href="/assets/styles.css?v=113"' in index_html
-    assert 'src="/assets/app.js?v=266"' in index_html
+    assert 'src="/assets/app.js?v=267"' in index_html
     assert 'src="/assets/conversion_engine.js?v=5.2.5"' in index_html
     assert 'src="/assets/editor.js?v=25"' in index_html
     assert 'src="/assets/page_organizer.js?v=31"' in index_html
@@ -287,8 +287,8 @@ def test_v36_frontend_contracts_and_asset_sync():
     assert 'src="/assets/security_forms.js?v=6.3.0"' in index_html
     assert 'src="/assets/pdf_runtime.js?v=33"' in index_html
     assert "local_pdf_worker.js?v=37" in runtime_js
-    assert "const CACHE_NAME = 'paperplane-shell-v270';" in sw_js
-    assert "'/assets/app.js?v=266'" in sw_js
+    assert "const CACHE_NAME = 'paperplane-shell-v271';" in sw_js
+    assert "'/assets/app.js?v=267'" in sw_js
     assert "'/assets/conversion_engine.js?v=5.2.5'" in sw_js
     assert "'/assets/local_pdf_worker.js?v=37'" in sw_js
 

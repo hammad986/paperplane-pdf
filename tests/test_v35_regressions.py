@@ -233,9 +233,9 @@ def test_v35_frontend_and_asset_sync_contracts():
 
     # Asset cache sync
     assert 'href="/assets/styles.css?v=113"' in index_html
-    assert 'src="/assets/app.js?v=266"' in index_html
+    assert 'src="/assets/app.js?v=267"' in index_html
     assert 'src="/assets/page_organizer.js?v=31"' in index_html
-    assert "const CACHE_NAME = 'paperplane-shell-v270';" in sw_js
+    assert "const CACHE_NAME = 'paperplane-shell-v271';" in sw_js
 
 
 def test_id2_summarize_pdf_retries_429_sections_and_recovers_live_synthesis(tmp_path, monkeypatch):

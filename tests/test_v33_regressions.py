@@ -217,11 +217,11 @@ def test_v33_frontend_contracts_and_cache_versions():
     assert "translation-retry-btn" in app_js
     assert "service-status-live-detail" in app_js
     assert ".studio-canvas-area { padding-bottom: calc(196px" in styles
-    assert "const CACHE_NAME = 'paperplane-shell-v270';" in sw_js
+    assert "const CACHE_NAME = 'paperplane-shell-v271';" in sw_js
     assert "'/assets/pdf_runtime.js?v=33'" in sw_js
     assert 'href="/assets/styles.css?v=113"' in index_html
     assert 'src="/assets/pdf_runtime.js?v=33"' in index_html
-    assert 'src="/assets/app.js?v=266"' in index_html
+    assert 'src="/assets/app.js?v=267"' in index_html
 
 
 def test_id514_expired_job_files_are_deleted_after_24h_ttl(tmp_path, monkeypatch):

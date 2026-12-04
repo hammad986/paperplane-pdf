@@ -3604,13 +3604,31 @@ function openSettingsModal(defaultTab = 'account') {
   syncClientSideControls();
   switchSettingsTab(defaultTab);
   if (!modal.classList.contains('workspace-inline-panel')) {
-    requestAnimationFrame(() => {
+    const focusSettingsDialog = () => {
       const target = modal.querySelector('.settings-tab-btn.active') || $('#close-settings-modal') || dialogFocusableElements(modal)[0];
       target?.focus?.();
+    };
+    focusSettingsDialog();
+    requestAnimationFrame(() => {
+      if (!modal.hidden && !modal.contains(document.activeElement)) {
+        focusSettingsDialog();
+      }
     });
   }
 }
 $('#settings-modal')?.addEventListener('keydown', event => handleDialogFocusTrap($('#settings-modal'), event, closeSettingsModal));
+document.addEventListener('keydown', event => {
+  for (const [modal, closeFn] of [
+    [$('#settings-modal'), closeSettingsModal],
+    [$('#command-modal'), closeCommandPalette],
+  ]) {
+    if (!modal || modal.hidden || modal.classList.contains('workspace-inline-panel')) continue;
+    if (!modal.contains(document.activeElement)) {
+      handleDialogFocusTrap(modal, event, closeFn);
+    }
+    break;
+  }
+});
 
 function switchSettingsTab(tabName) {
   const buttons = $$('.settings-tab-btn');

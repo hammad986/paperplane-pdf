@@ -321,8 +321,8 @@ def test_id374_id451_id499_id504_id496_studio_and_mobile_contracts():
     assert "Sign Out of Paperplane" in index_html
 
     sw_js = (ROOT / "web" / "assets" / "service-worker.js").read_text(encoding="utf-8")
-    assert "const CACHE_NAME = 'paperplane-shell-v270';" in sw_js
-    assert "'/assets/app.js?v=266'" in sw_js
+    assert "const CACHE_NAME = 'paperplane-shell-v271';" in sw_js
+    assert "'/assets/app.js?v=267'" in sw_js
     assert "'/assets/styles.css?v=113'" in sw_js
     app_js = (ROOT / "web" / "assets" / "app.js").read_text(encoding="utf-8")
     assert "function isStudioPdfDocAlive(doc)" in app_js
