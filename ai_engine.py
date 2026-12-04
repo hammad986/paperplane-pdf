@@ -846,7 +846,7 @@ def _open_ai_request(request: urllib.request.Request, timeout: float):
 
 
 _ORIGINAL_OPEN_AI_REQUEST = _open_ai_request
-_BLUESMINDS_RPM_LIMIT = 6
+_BLUESMINDS_RPM_LIMIT = 5
 _BLUESMINDS_RPM_WINDOW_SECONDS = 64.0
 _BLUESMINDS_RPM_STATE_PATH = Path(tempfile.gettempdir()) / "paperplane_bluesminds_rpm.json"
 _AI_DOC_DEADLINE = threading.local()
@@ -2459,7 +2459,7 @@ def _guard_ai_output(answer: str) -> str:
 
 SUMMARY_PAGE_LIMIT = 120
 SUMMARY_CALL_TIMEOUT_SECONDS = 30.0
-DOCUMENT_AI_BUDGET_SECONDS = 620.0
+DOCUMENT_AI_BUDGET_SECONDS = 720.0
 SUMMARY_CHUNK_PAGE_COUNT = 12
 SUMMARY_CHUNK_CHAR_BUDGET = 20_400
 
