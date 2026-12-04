@@ -1077,18 +1077,40 @@ def set_user_tier(
         connection.commit()
 
 
-def has_active_higher_tier_for_exam_pass(user: dict | sqlite3.Row | None, now: float | None = None) -> tuple[bool, str]:
-    """Return whether user holds an active 30-day or legacy plan that an Exam Pass must not overwrite (ID 549)."""
+_PLAN_TIER_RANK = {
+    "free": 0,
+    "exam_pass": 1,       # Rs 19 (24 hours)
+    "student_pro": 2,     # Rs 49 (30 days)
+    "pro": 3,             # Rs 250 Legacy Pro
+    "developer": 4,       # Rs 299 Legacy Developer
+    "cyber_cafe": 4,      # Rs 299 (30 days) All-In-One Pro & Developer
+    "student_annual": 5,  # Rs 399 (365 days)
+}
+
+
+def has_active_higher_tier_for_plan(
+    user: dict | sqlite3.Row | None,
+    target_tier: str,
+    now: float | None = None,
+) -> tuple[bool, str]:
+    """Return whether user holds an active higher-value plan that target_tier must not downgrade (IDs 549, 577)."""
     if not user:
         return False, ""
     ts = time.time() if now is None else now
-    tier = str(user["tier"] or "free").lower()
-    status = str(user["subscription_status"] or "").lower()
-    exp = user["subscription_expires_at"]
-    if tier in {"student_pro", "cyber_cafe", "pro", "developer"} and status in {"active", "trialing", ""}:
+    keys = set(user.keys()) if hasattr(user, "keys") else set()
+    tier = str((user["tier"] if "tier" in keys else None) or "free").lower()
+    target = str(target_tier or "free").lower()
+    status = str((user["subscription_status"] if "subscription_status" in keys else None) or "").lower()
+    exp = user["subscription_expires_at"] if "subscription_expires_at" in keys else None
+    if _PLAN_TIER_RANK.get(tier, 0) > _PLAN_TIER_RANK.get(target, 0) and status in {"active", "trialing", ""}:
         if exp is None or float(exp) > ts:
             return True, tier
     return False, ""
+
+
+def has_active_higher_tier_for_exam_pass(user: dict | sqlite3.Row | None, now: float | None = None) -> tuple[bool, str]:
+    """Return whether user holds an active 30-day or legacy plan that an Exam Pass must not overwrite (ID 549)."""
+    return has_active_higher_tier_for_plan(user, "exam_pass", now=now)
 
 
 def verify_user_password(user_id: str, password: str) -> bool:
@@ -1132,21 +1154,26 @@ def settle_billing_order(user_id: str, order_id: str, tier: str, method: str, pa
         ).fetchone()
         if not user:
             return False
-        if tier == "exam_pass":
-            has_higher, existing_tier = has_active_higher_tier_for_exam_pass(user, now)
-            if has_higher:
-                connection.execute(
-                    """INSERT OR IGNORE INTO billing_events (id, event_type, customer_id, payload, created_at)
-                       VALUES (?, 'cashfree.exam_pass_blocked_active_plan', ?, ?, ?)""",
-                    (
-                        f"{order_id}:exam_blocked",
-                        user_id,
-                        json.dumps({"order_id": order_id, "existing_tier": existing_tier, "attempted_tier": tier, "payment": payment}),
-                        now,
-                    ),
-                )
-                connection.commit()
-                return False
+        has_higher, existing_tier = has_active_higher_tier_for_plan(user, tier, now)
+        if has_higher:
+            event_name = (
+                "cashfree.exam_pass_blocked_active_plan"
+                if tier == "exam_pass"
+                else "cashfree.downgrade_blocked_active_plan"
+            )
+            event_suffix = "exam_blocked" if tier == "exam_pass" else "downgrade_blocked"
+            connection.execute(
+                f"""INSERT OR IGNORE INTO billing_events (id, event_type, customer_id, payload, created_at)
+                   VALUES (?, '{event_name}', ?, ?, ?)""",
+                (
+                    f"{order_id}:{event_suffix}",
+                    user_id,
+                    json.dumps({"order_id": order_id, "existing_tier": existing_tier, "attempted_tier": tier, "payment": payment}),
+                    now,
+                ),
+            )
+            connection.commit()
+            return False
         marker = connection.execute(
             """INSERT OR IGNORE INTO billing_events (id, event_type, customer_id, payload, created_at)
                VALUES (?, 'cashfree.order_verified', ?, ?, ?)""",
@@ -1304,8 +1331,15 @@ def get_user_billing_history(user_id: str, limit: int = 25) -> list[dict]:
         curr = payload.get("currency") or payload.get("order_currency") or order_obj.get("order_currency")
         if curr:
             entry["currency"] = str(curr).upper()
-        if event_type in {"cashfree.order_refunded", "refund_status_webhook", "dispute_created_webhook", "chargeback_webhook", "chargeback_created_webhook"}:
+        if event_type == "cashfree.order_refunded":
             entry["status"] = "refunded"
+        elif event_type == "refund_status_webhook":
+            if str((payload.get("refund") or {}).get("refund_status") or "").upper() in {"", "SUCCESS", "PROCESSED", "COMPLETED"}:
+                entry["status"] = "refunded"
+        elif event_type in {"dispute_created_webhook", "chargeback_webhook", "chargeback_created_webhook"}:
+            d_status = str((payload.get("dispute") or {}).get("dispute_status") or payload.get("dispute_status") or "").upper()
+            if d_status in {"LOST", "MERCHANT_LOST", "CLOSED_LOST", "CLOSED_CUSTOMER_FAVOR", "CUSTOMER_WON", "CHARGEBACK_LOST", "RESOLVED_CUSTOMER_FAVOR", "ACCEPTED"}:
+                entry["status"] = "refunded"
         elif event_type in {"cashfree.order_verified", "cashfree.demo_order_activated", "payment_success_webhook", "cashfree.payment_success_webhook"}:
             if entry["status"] == "pending":
                 entry["status"] = "paid"

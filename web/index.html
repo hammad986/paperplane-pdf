@@ -15,7 +15,7 @@
   
 
   <script src="/assets/theme-init.js?v=13"></script>
-  <link rel="stylesheet" href="/assets/styles.css?v=112" />
+  <link rel="stylesheet" href="/assets/styles.css?v=113" />
 
 </head>
 <body class="light-mode auth-pending">
@@ -250,7 +250,7 @@
         </section>
         <section id="view-faq" class="workspace-page" hidden>
           <h1>Frequently asked questions</h1>
-          <details><summary>Where are files processed?</summary><p>Merge, Split / extract, Remove pages, Rotate PDF, Page Organizer, Scan to PDF, JPG/PNG to PDF, PDF-to-JPG, Grayscale PDF, Crop PDF, Add Text & Stamps, Sign PDF, Fill PDF Forms, Flatten PDF forms, Edit PDF Metadata, PDF-to-Text, Compare PDF text, PDF-to-Markdown (basic), PDF-to-Word (text-first), Page Numbers, text and image watermarks, basic Annotate PDF text markup for exact single-block phrases (not sticky notes or rectangles), and photo tools can run in your browser when browser processing is selected. Grayscale renders colored pages at 150 DPI and may remove searchable text; already-grayscale files stay unchanged. Browser-local Scan to PDF skips automatic contrast/sharpness enhancement; choose temporary server processing for enhancement. Non-PNG/JPEG image watermarks and other tasks use temporary server processing after your choice; expired job files are removed on the configured cleanup schedule (2-hour retention by default).</p></details>
+          <details><summary>Where are files processed?</summary><p>Merge, Split / extract, Remove pages, Rotate PDF, Page Organizer, Scan to PDF, JPG/PNG to PDF, PDF-to-JPG, Grayscale PDF, Crop PDF, Add Text & Stamps, Sign PDF, Fill PDF Forms, Flatten PDF forms, Edit PDF Metadata, PDF-to-Text, Compare PDF text, PDF-to-Markdown (basic), PDF-to-Word (text-first), Page Numbers, text and image watermarks, basic Annotate PDF text markup for exact single-block phrases (not sticky notes or rectangles), and photo tools can run in your browser when browser processing is selected. Grayscale renders colored pages at 150 DPI and may remove searchable text; already-grayscale files stay unchanged. Browser-local Scan to PDF skips automatic contrast/sharpness enhancement; choose temporary server processing for enhancement. Non-PNG/JPEG image watermarks and other tasks use temporary server processing after your choice; expired job files are removed on the configured cleanup schedule (24-hour retention by default).</p></details>
           <details><summary>What PDF operations are available?</summary><p>The catalog covers organizing, compression, conversion, editing, security, and document intelligence workflows.</p></details>
           <details><summary>Does Paperplane work on phones?</summary><p>Yes. The public web workspace is responsive and uses touch-sized controls on mobile browsers.</p></details>
           <details><summary>Where can I check plan prices and usage limits?</summary><p><a href="/pricing">Pricing</a> lists current plan prices. File-size and usage limits depend on your account and the tool; check the limit shown in the workspace before starting a job.</p></details>
@@ -1045,7 +1045,7 @@
                 </div>
                 <div>
                   <h3>Data Privacy &amp; Temporary Processing</h3>
-                  <p>Server-powered job files are scheduled for automatic deletion after the configured retention period (2 hours by default). Browser-local operations and Studio workspace recovery stay on your device until cleared.</p>
+                  <p>Server-powered job files are scheduled for automatic deletion after the configured retention period (24 hours by default). Browser-local operations and Studio workspace recovery stay on your device until cleared.</p>
                   <p>Merge, Split / extract, Remove pages, Rotate PDF, Page Organizer, Scan to PDF, JPG/PNG to PDF, PDF-to-JPG, Grayscale PDF, Crop PDF, Add Text & Stamps, Sign PDF, Fill PDF Forms, Flatten PDF forms, Edit PDF Metadata, PDF-to-Text, Compare PDF text, PDF-to-Markdown (basic), PDF-to-Word (text-first), Page Numbers, text and image watermarks, basic Annotate PDF text markup for exact single-block phrases (not sticky notes or rectangles), and the photo tools can run in your browser. Grayscale may rasterize colored pages and remove searchable text; already-grayscale PDFs are preserved. PNG and JPEG image watermarks up to 25 MiB can also run locally; other image formats and tools use temporary server processing.</p>
                 </div>
               </div>
@@ -1056,7 +1056,7 @@
                   <p>Paperplane processes only the minimum data needed to operate document workflows, enforce plan quotas, and secure user accounts:</p>
                   <ul>
                     <li><strong>Account Credentials:</strong> When signing in with email/OTP or Google OAuth, we store your email address, verification status, plan tier, and an HttpOnly session token. Passwords are salted and hashed with PBKDF2 (210,000 iterations).</li>
-                    <li><strong>Temporary Job Files:</strong> Uploaded files and generated results are stored in isolated temporary server job directories and deleted automatically on schedule after the configured retention period (2 hours by default). Browser-saved Studio and AI Docs work remains on your device until cleared.</li>
+                    <li><strong>Temporary Job Files:</strong> Uploaded files and generated results are stored in isolated temporary server job directories and deleted automatically on schedule after the configured retention period (24 hours by default). Browser-saved Studio and AI Docs work remains on your device until cleared.</li>
                     <li><strong>Usage &amp; Anti-Abuse Counters:</strong> Daily server-operation counts are tracked per signed-in user or signed guest token and IP address to apply Free Tier and rate limits fairly.</li>
                   </ul>
                 </section>
@@ -1178,7 +1178,7 @@
                 </section>
                 <section>
                   <h3>2. Temporary Files &amp; Billing Records</h3>
-                  <p>Uploaded PDFs and generated results are automatically deleted on schedule after the configured retention period (2 hours by default). Statutory billing ledger entries retained for accounting/audit integrity have personal identifiers redacted upon account removal.</p>
+                  <p>Uploaded PDFs and generated results are automatically deleted on schedule after the configured retention period (24 hours by default). Statutory billing ledger entries retained for accounting/audit integrity have personal identifiers redacted upon account removal.</p>
                 </section>
                 <section>
                   <h3>3. Manual Assistance</h3>
@@ -1861,29 +1861,30 @@ async function convertFileInBrowser(file, operation = 'compress') {
        ==================================================================== -->
 
   <!-- Command Palette Modal (Ctrl+K) -->
-  <div class="command-backdrop" id="command-modal" hidden>
+  <div class="command-backdrop" id="command-modal" role="dialog" aria-modal="true" aria-labelledby="command-modal-title" hidden>
     <div class="command-modal">
       <div class="command-search-header">
-        <span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg></span>
+        <span id="command-modal-title" class="visually-hidden">Search Paperplane PDF tools and workspace commands</span>
+        <span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg></span>
         <input type="text" id="command-input" aria-label="Search tools and commands" placeholder="Type a tool name or action (e.g. merge, compress, word, ocr)..." autocomplete="off" />
-        <button type="button" class="close-modal-btn" id="close-command-btn"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+        <button type="button" class="close-modal-btn" id="close-command-btn" aria-label="Close command palette"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
       </div>
       <div class="command-results-list" id="command-results"></div>
     </div>
   </div>
 
   <!-- Modal: Comprehensive Workspace Settings (Gear Icon) -->
-  <div class="modal-backdrop" id="settings-modal" hidden>
+  <div class="modal-backdrop" id="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title" hidden>
     <div class="modal-card settings-modal-card">
       <div class="modal-header">
         <div style="display: flex; align-items: center; gap: 10px;">
-          <span class="header-icon-svg"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span>
+          <span class="header-icon-svg" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span>
           <div>
-            <h3 style="margin: 0; font-size: 18px; font-weight: 800;">Paperplane Settings</h3>
+            <h3 id="settings-modal-title" style="margin: 0; font-size: 18px; font-weight: 800;">Paperplane Settings</h3>
             <span style="font-size: 11px; color: var(--text-muted); font-family: var(--font-mono);">PREFERENCES & WORKSPACE</span>
           </div>
         </div>
-        <button class="close-modal-btn" id="close-settings-modal"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+        <button type="button" class="close-modal-btn" id="close-settings-modal" aria-label="Close settings modal"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
       </div>
 
        <div class="settings-layout">
@@ -2099,7 +2100,7 @@ async function convertFileInBrowser(file, operation = 'compress') {
            <div class="settings-card-item privacy-settings-card">
              <span class="settings-eyebrow">DATA CONTROL</span>
              <h4>Ephemeral encrypted storage</h4>
-             <p>Temporary server job files expire after the configured retention period (2 hours by default). Browser-saved Studio and AI Docs work remains on this device until you clear it. Browser-local processing is available for Merge, Split / extract, Remove pages, Rotate PDF, Page Organizer, Scan to PDF, JPG/PNG to PDF, PDF-to-JPG, Grayscale PDF, Crop PDF, Add Text & Stamps, Sign PDF, Fill PDF Forms, Flatten PDF forms, Edit PDF Metadata, PDF-to-Text, Compare PDF text, PDF-to-Markdown (basic), PDF-to-Word (text-first), Page Numbers, text and image watermarks, basic Annotate PDF text markup for exact single-block phrases (not sticky notes or rectangles), and the photo tools. Grayscale renders colored pages at 150 DPI and may remove searchable text; the original is kept unchanged when the PDF is already grayscale. Non-PNG/JPEG image watermarks use temporary server processing after your choice.</p>
+             <p>Temporary server job files expire after the configured retention period (24 hours by default). Browser-saved Studio and AI Docs work remains on this device until you clear it. Browser-local processing is available for Merge, Split / extract, Remove pages, Rotate PDF, Page Organizer, Scan to PDF, JPG/PNG to PDF, PDF-to-JPG, Grayscale PDF, Crop PDF, Add Text & Stamps, Sign PDF, Fill PDF Forms, Flatten PDF forms, Edit PDF Metadata, PDF-to-Text, Compare PDF text, PDF-to-Markdown (basic), PDF-to-Word (text-first), Page Numbers, text and image watermarks, basic Annotate PDF text markup for exact single-block phrases (not sticky notes or rectangles), and the photo tools. Grayscale renders colored pages at 150 DPI and may remove searchable text; the original is kept unchanged when the PDF is already grayscale. Non-PNG/JPEG image watermarks use temporary server processing after your choice.</p>
              <div class="settings-privacy-toggle-row">
                <div>
                  <strong>Use browser processing</strong>
@@ -3149,6 +3150,16 @@ async function convertFileInBrowser(file, operation = 'compress') {
             <small style="color: var(--text-muted); font-size: 11px;">Iteratively optimizes to approach target limit.</small>
           </div>
         </div>
+
+        <div id="compress-progress-box" style="display: none; margin-top: 14px; padding: 12px; background: rgba(35, 49, 52, 0.7); border-radius: 8px; border: 1px solid var(--studio-border);">
+          <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 6px;">
+            <span id="compress-progress-status">Compressing PDF…</span>
+            <span id="compress-progress-pct" style="color: #38bdf8; font-weight: 700;">Working</span>
+          </div>
+          <div class="progress-bar-wrap" style="height: 6px; background: rgba(255,255,255,0.1); border-radius: 3px; overflow: hidden;">
+            <div id="compress-progress-bar" style="width: 35%; height: 100%; background: #38bdf8; transition: width 0.2s;"></div>
+          </div>
+        </div>
       </div>
       <div class="modal-footer">
         <button type="button" class="btn-cancel" id="btn-cancel-compress">Cancel</button>
@@ -3868,13 +3879,13 @@ async function convertFileInBrowser(file, operation = 'compress') {
   <!-- Phase 5 Professional PDF Conversion Engine -->
   <script src="/assets/conversion_engine.js?v=5.2.5" defer></script>
   <!-- Phase 4 Compression, Repair & OCR Engine -->
-  <script src="/assets/optimization_engine.js?v=4.3.0" defer></script>
+  <script src="/assets/optimization_engine.js?v=4.4.0" defer></script>
   <!-- Phase 3 Professional Page Management Engine -->
   <script src="/assets/page_organizer.js?v=31" defer></script>
   <!-- Phase 2 Professional Editor Engine -->
-<script src="/assets/editor.js?v=24" defer></script>
+<script src="/assets/editor.js?v=25" defer></script>
   <!-- Application Controller -->
-  <script src="/assets/app.js?v=265" defer></script>
+  <script src="/assets/app.js?v=266" defer></script>
   <!-- Floating Customer Feedback Widget -->
   <script src="/assets/feedback.js?v=22" defer></script>
 </body>

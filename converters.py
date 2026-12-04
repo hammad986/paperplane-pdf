@@ -943,6 +943,70 @@ def _run_chrome_html_file_to_pdf(
         subprocess.run(command, check=True, timeout=60, env=chrome_env)
 
 
+_RAW_HTML_ATTR_URL_RE = re.compile(
+    r"""(?ix)
+    (?:
+        \b(?:src|href|action|poster|data|background|formaction|cite)\s*=\s*(?:["']([^"']+)["']|([^\s>]+))
+        | url\(\s*(?:["']([^"']+)["']|([^)\s]+))\s*\)
+        | <meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*content\s*=\s*["'][^"']*url=([^"';\s>]+)
+        | \b(?:fetch|open|assign|replace)\s*\(\s*["']([^"']+)["']
+    )
+    """
+)
+_RAW_HTML_LITERAL_NET_URL_RE = re.compile(
+    r"""(?i)\b(?:https?|file|ftp|gopher|php|jar)://[^\s"'<>()]+"""
+)
+
+
+def _validate_raw_html_ssrf(raw_html: str) -> str:
+    """Validate all embedded network references in raw HTML and return strict Chrome host resolver rules (ID 573)."""
+    text = str(raw_html or "")
+    candidates: list[str] = []
+    for match in _RAW_HTML_ATTR_URL_RE.finditer(text):
+        for group in match.groups():
+            if group:
+                candidates.append(group.strip())
+    for match in _RAW_HTML_LITERAL_NET_URL_RE.finditer(text):
+        candidates.append(match.group(0).strip())
+
+    pinned_entries: list[str] = []
+    seen_hosts: set[str] = set()
+    for raw_url in candidates:
+        lowered = raw_url.lower()
+        if lowered.startswith(("data:", "blob:", "mailto:", "tel:", "about:", "#")):
+            continue
+        if lowered.startswith("//"):
+            normalized = "https:" + raw_url
+        elif re.match(r"^[a-z][a-z0-9+.-]*://", lowered):
+            if not lowered.startswith(("http://", "https://")):
+                raise ValueError("This address is not allowed (private or internal network). Enter a public HTTP or HTTPS URL.")
+            normalized = raw_url
+        else:
+            continue
+
+        safe, reason = is_safe_url(normalized)
+        if not safe:
+            if any(k in reason.lower() for k in ("forbidden", "private/internal", "metadata")):
+                raise ValueError("This address is not allowed (private or internal network). Enter a public HTTP or HTTPS URL.")
+            raise ValueError(f"Security Guard: {reason}")
+        parsed = urllib.parse.urlsplit(normalized)
+        host = (parsed.hostname or "").strip().lower()
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        try:
+            pinned_ips = _resolve_public_host_ips(host, port)
+        except ValueError as err:
+            lowered_err = str(err).lower()
+            if any(k in lowered_err for k in ("forbidden", "private/internal", "metadata")):
+                raise ValueError("This address is not allowed (private or internal network). Enter a public HTTP or HTTPS URL.") from err
+            raise
+        if host and pinned_ips and host not in seen_hosts:
+            seen_hosts.add(host)
+            pinned_entries.append(f"MAP {host} {pinned_ips[0]}")
+
+    pinned_entries.append("MAP * ~NOTFOUND")
+    return ", ".join(pinned_entries)
+
+
 def html_to_pdf(url_or_content: str, output: Path, is_url: bool = True) -> Path:
     """Renders an HTML URL or raw HTML content into a PDF using Headless Chrome with SSRF guards."""
     chrome = find_chrome_executable()
@@ -1001,12 +1065,20 @@ def html_to_pdf(url_or_content: str, output: Path, is_url: bool = True) -> Path:
         )
         return output
     else:
-        # Raw HTML content
+        # Raw HTML content: validate embedded URLs against SSRF rules, disable JS, and enforce DNS pinning.
+        pinned_rules = _validate_raw_html_ssrf(url_or_content)
         if chrome:
             temp_dir = Path(tempfile.mkdtemp())
             temp_pdf = temp_dir / "output.pdf"
             try:
-                _run_chrome_html_file_to_pdf(chrome, url_or_content, temp_pdf, html_filename="snippet.html")
+                _run_chrome_html_file_to_pdf(
+                    chrome,
+                    url_or_content,
+                    temp_pdf,
+                    disable_js=True,
+                    host_resolver_rules=pinned_rules,
+                    html_filename="snippet.html",
+                )
                 if temp_pdf.exists() and temp_pdf.stat().st_size > 0:
                     shutil.move(str(temp_pdf), str(output))
                     return output
@@ -2297,6 +2369,65 @@ def classify_pdf_page(page: fitz.Page) -> dict:
     }
 
 
+def _ocr_single_page_worker(args: tuple[str, int, int, str, str]) -> tuple[int, list[tuple], str | None]:
+    """Run Tesseract OCR on one PDF page in an isolated worker process."""
+    source_path, page_idx, safe_dpi, language, tessdata_str = args
+    os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+    try:
+        with fitz.open(source_path) as worker_doc:
+            page = worker_doc[page_idx]
+            tp = page.get_textpage_ocr(
+                language=language,
+                dpi=safe_dpi,
+                full=True,
+                tessdata=tessdata_str,
+            )
+            words = list(tp.extractWORDS() or [])
+            return page_idx, words, None
+    except Exception as exc:
+        return page_idx, [], str(exc)
+
+
+def _insert_grouped_ocr_words(page: fitz.Page, words: list[tuple]) -> int:
+    """Group OCR word boxes into visual reading lines and insert invisible text."""
+    grouped_lines: dict[tuple[int, int], list[tuple]] = {}
+    for w in words:
+        # w: (x0, y0, x1, y1, word, block_no, line_no, word_no)
+        if str(w[4] or "").strip():
+            grouped_lines.setdefault((int(w[5]), int(w[6])), []).append(w)
+
+    ordered_groups = sorted(
+        grouped_lines.items(),
+        key=lambda item: (min(float(w[1]) for w in item[1]), item[0][0], item[0][1]),
+    )
+    chars_added = 0
+    for _key, line_words in ordered_groups:
+        ordered_words = sorted(line_words, key=lambda w: (int(w[7]), float(w[0])))
+        word_tokens = [str(w[4]).strip() for w in ordered_words if str(w[4] or "").strip()]
+        if not word_tokens:
+            continue
+        line_text = " ".join(word_tokens)
+        chars_added += sum(len(tok) for tok in word_tokens)
+        line_x0 = min(float(w[0]) for w in ordered_words)
+        line_x1 = max(float(w[2]) for w in ordered_words)
+        y1_values = sorted(float(w[3]) for w in ordered_words)
+        baseline_y = y1_values[len(y1_values) // 2]
+        heights = sorted(max(1.0, float(w[3]) - float(w[1])) for w in ordered_words)
+        fontsize = max(5.0, heights[len(heights) // 2] * 0.85)
+        box_w = max(8.0, line_x1 - line_x0)
+        rendered_w = fitz.get_text_length(line_text, fontname="helv", fontsize=fontsize)
+        if rendered_w > box_w * 1.15 and rendered_w > 0:
+            fontsize = max(4.0, fontsize * (box_w / rendered_w))
+        # render_mode=3 is PDF standard for invisible text (neither stroke nor fill)
+        page.insert_text(
+            fitz.Point(line_x0, baseline_y),
+            line_text,
+            fontsize=fontsize,
+            render_mode=3,
+        )
+    return chars_added
+
+
 def ocr_pdf(
     source: Path,
     output: Path,
@@ -2346,6 +2477,7 @@ def ocr_pdf(
     pages_failed = 0
     total_extracted_chars = 0
 
+    ocr_tasks: list[tuple[int, int, dict]] = []
     for page_idx in range(total_pages):
         page_num = page_idx + 1
         if page_num not in target_pages:
@@ -2360,39 +2492,54 @@ def ocr_pdf(
             pages_already_searchable += 1
             continue
 
+        max_pt = max(float(page.rect.width or 0), float(page.rect.height or 0), 1.0)
+        safe_dpi = max(72, min(int(dpi or 150), 300))
+        if (max_pt * safe_dpi / 72.0) > 2600.0:
+            safe_dpi = max(72, int(2600.0 * 72.0 / max_pt))
+        ocr_tasks.append((page_idx, safe_dpi, classification))
+
+    parallel_results: dict[int, tuple[list[tuple], str | None]] = {}
+    is_native_ocr_method = getattr(fitz.Page.get_textpage_ocr, "__module__", "").startswith(("fitz", "pymupdf"))
+    if len(ocr_tasks) >= 8 and is_native_ocr_method and not os.environ.get("PYTEST_CURRENT_TEST"):
         try:
-            os.environ.setdefault("OMP_THREAD_LIMIT", "1")
-            max_pt = max(float(page.rect.width or 0), float(page.rect.height or 0), 1.0)
-            safe_dpi = max(72, min(int(dpi or 150), 300))
-            if (max_pt * safe_dpi / 72.0) > 2600.0:
-                safe_dpi = max(72, int(2600.0 * 72.0 / max_pt))
-            # PyMuPDF C++ Tesseract OCR textpage
-            tp = page.get_textpage_ocr(
-                language=language,
-                dpi=safe_dpi,
-                full=True,
-                tessdata=str(TESSDATA_DIR)
-            )
-            words = tp.extractWORDS()
+            import concurrent.futures
+            import multiprocessing
+
+            mp_ctx = multiprocessing.get_context("spawn")
+            worker_args = [
+                (str(source), p_idx, p_dpi, language, str(TESSDATA_DIR))
+                for p_idx, p_dpi, _ in ocr_tasks
+            ]
+            max_workers = min(2, max(1, os.cpu_count() or 1))
+            with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers, mp_context=mp_ctx) as pool:
+                for p_idx, words, err_msg in pool.map(_ocr_single_page_worker, worker_args):
+                    parallel_results[p_idx] = (words, err_msg)
+        except Exception as parallel_err:
+            logger.warning("Parallel OCR pool unavailable, falling back to sequential mode: %s", parallel_err)
+            parallel_results.clear()
+
+    os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+    for page_idx, safe_dpi, classification in ocr_tasks:
+        page = doc[page_idx]
+        try:
+            if page_idx in parallel_results:
+                words, err_msg = parallel_results[page_idx]
+                if err_msg:
+                    raise RuntimeError(err_msg)
+            else:
+                tp = page.get_textpage_ocr(
+                    language=language,
+                    dpi=safe_dpi,
+                    full=True,
+                    tessdata=str(TESSDATA_DIR),
+                )
+                words = tp.extractWORDS()
 
             if words:
                 pages_ocrd += 1
-                for w in words:
-                    # w: (x0, y0, x1, y1, word, block_no, line_no, word_no)
-                    rect = fitz.Rect(w[0], w[1], w[2], w[3])
-                    word_str = w[4]
-                    total_extracted_chars += len(word_str)
-                    fontsize = max(5, rect.height * 0.85)
-                    # render_mode=3 is PDF standard for invisible text (neither stroke nor fill)
-                    page.insert_text(
-                        fitz.Point(rect.x0, rect.y1),
-                        word_str + " ",
-                        fontsize=fontsize,
-                        render_mode=3
-                    )
-            else:
-                if classification["already_searchable"]:
-                    pages_already_searchable += 1
+                total_extracted_chars += _insert_grouped_ocr_words(page, words)
+            elif classification["already_searchable"]:
+                pages_already_searchable += 1
         except Exception:
             pages_failed += 1
 

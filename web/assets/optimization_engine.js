@@ -309,6 +309,17 @@
           applyBtn.disabled = true;
           applyBtn.textContent = 'Compressing…';
           if (errorBox) { errorBox.hidden = true; errorBox.textContent = ''; }
+          const compProgBox = document.getElementById('compress-progress-box');
+          const compProgStatus = document.getElementById('compress-progress-status');
+          const compProgPct = document.getElementById('compress-progress-pct');
+          const compProgBar = document.getElementById('compress-progress-bar');
+          if (compProgBox) {
+            compProgBox.style.display = 'block';
+            compProgBox.scrollIntoView?.({ behavior: 'auto', block: 'nearest' });
+          }
+          if (compProgStatus) compProgStatus.textContent = `Compressing PDF with ${preset} preset…`;
+          if (compProgPct) compProgPct.textContent = 'Working';
+          if (compProgBar) compProgBar.style.width = '45%';
           window.showToast(`Compressing PDF with ${preset} preset…`, 'info');
           const unsavedSnapshot = this._snapshotUnsavedEdits();
 
@@ -319,6 +330,10 @@
             if (targetKb) form.append('target_size_kb', targetKb);
 
             const resp = await postStudioForm('/api/studio/compress', form, 'Compression');
+
+            if (compProgBar) compProgBar.style.width = '90%';
+            if (compProgPct) compProgPct.textContent = '90%';
+            if (compProgStatus) compProgStatus.textContent = 'Loading compressed PDF into Studio…';
 
             const origSize = parseInt(resp.headers.get('X-Original-Size') || '0', 10);
             const outSize = parseInt(resp.headers.get('X-Output-Size') || '0', 10);
@@ -364,15 +379,20 @@
             }
           } catch (err) {
             const cleanErrMsg = String(err?.message || 'Unknown error').replace(/\.+\s*$/, '');
+            const compProgBox = document.getElementById('compress-progress-box');
+            if (compProgBox) compProgBox.style.display = 'none';
             if (errorBox) {
               errorBox.textContent = `Compression failed: ${cleanErrMsg}. Your original PDF is still open. Retry when ready.`;
               errorBox.hidden = false;
+              errorBox.scrollIntoView?.({ behavior: 'auto', block: 'nearest' });
             }
             applyBtn.textContent = 'Retry Compression →';
             if (!err?.quotaModalOpened) {
               window.showToast(`Compression error: ${cleanErrMsg}`, 'error');
             }
           } finally {
+            const compProgBox = document.getElementById('compress-progress-box');
+            if (compProgBox && modal?.hidden) compProgBox.style.display = 'none';
             applyBtn.disabled = false;
             if (applyBtn.textContent === 'Compressing…') applyBtn.textContent = applyLabel;
           }
@@ -401,7 +421,7 @@
       if (!resolvedSelected.length) {
         const domSelected = new Set();
         document.querySelectorAll(
-          '#studio-thumbnails-container .organizer-thumb-card.selected, #organizer-grid .organizer-thumb-card.selected, #studio-thumbnails-container .studio-thumb-card.selected'
+          '#studio-thumbnails-container .organizer-thumb-card.selected, #organizer-grid .organizer-thumb-card.selected, #studio-thumbnails-container .studio-thumb-card.selected, #studio-thumbnails-container .thumb-card.selected'
         ).forEach(el => {
           const p = Number(el.dataset?.page || el.getAttribute?.('data-page'));
           if (Number.isInteger(p) && p > 0) domSelected.add(p);
@@ -413,6 +433,14 @@
           const p = Number(cb.dataset?.page || card?.dataset?.page);
           if (Number.isInteger(p) && p > 0) domSelected.add(p);
         });
+        if (!domSelected.size) {
+          const badgeMatch = document.getElementById('batch-selection-count')?.textContent?.match(/\d+/);
+          const badgeCount = badgeMatch ? Number(badgeMatch[0]) : 0;
+          const totalPages = Number(orgState?.totalCount || window.state?.studio?.totalCount || 0);
+          if (badgeCount > 0 && totalPages > 0 && badgeCount >= totalPages) {
+            for (let pageNo = 1; pageNo <= totalPages; pageNo++) domSelected.add(pageNo);
+          }
+        }
         resolvedSelected = [...domSelected].sort((a, b) => a - b);
       } else {
         resolvedSelected = [...new Set(resolvedSelected.map(n => Number(n)).filter(n => Number.isInteger(n) && n > 0))].sort((a, b) => a - b);
@@ -537,7 +565,7 @@
               if (progressStatus) progressStatus.textContent = `Recognizing text with Tesseract (${lang.toUpperCase()})... ${secs}s elapsed`;
             }, 3000);
 
-            const resp = await postStudioForm('/api/studio/ocr', form, 'OCR', { timeoutMs: 420000 });
+            const resp = await postStudioForm('/api/studio/ocr', form, 'OCR', { timeoutMs: 600000 });
             if (ocrProgressTimer) {
               window.clearInterval(ocrProgressTimer);
               ocrProgressTimer = null;

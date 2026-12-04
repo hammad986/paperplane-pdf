@@ -867,6 +867,7 @@ def stream_bluesminds(system_prompt: str, user_prompt: str, timeout_seconds: flo
     )
     attempts = 3
     retry_delays = (2.0, 6.0)
+    last_error: BaseException | None = None
     for attempt in range(attempts):
         received_content = False
         try:
@@ -889,16 +890,35 @@ def stream_bluesminds(system_prompt: str, user_prompt: str, timeout_seconds: flo
             return
         except urllib.error.HTTPError as exc:
             logger.warning("AI streaming provider returned HTTP %s (attempt %d/%d)", exc.code, attempt + 1, attempts)
+            last_error = exc
             retryable = exc.code in (408, 429, 500, 502, 503, 504)
             if retryable and not received_content and attempt + 1 < attempts:
                 time.sleep(retry_delays[min(attempt, len(retry_delays) - 1)])
                 continue
-            raise RuntimeError(f"AI service returned HTTP {exc.code}. Please try again.") from exc
+            if received_content:
+                raise RuntimeError("AI service could not be reached or timed out. Please try again.") from exc
+            if retryable:
+                fallback_answer = complete_with_configured_fallback(
+                    system_prompt, user_prompt, exc, timeout_seconds=timeout_seconds
+                )
+                if fallback_answer:
+                    yield fallback_answer
+                    return
+                raise RuntimeError(AI_BUSY_MESSAGE) from exc
+            raise RuntimeError(AI_BUSY_MESSAGE) from exc
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
             logger.warning("AI streaming provider connection failed: %s", exc)
+            last_error = exc
             if not received_content and attempt + 1 < attempts:
                 time.sleep(retry_delays[min(attempt, len(retry_delays) - 1)])
                 continue
+            if not received_content:
+                fallback_answer = complete_with_configured_fallback(
+                    system_prompt, user_prompt, exc, timeout_seconds=timeout_seconds
+                )
+                if fallback_answer:
+                    yield fallback_answer
+                    return
             raise RuntimeError("AI service could not be reached or timed out. Please try again.") from exc
 
 
@@ -2003,9 +2023,14 @@ def chat_with_pdf(pdf_path: Path, question: str, filename: str | None = None) ->
     if provider_unavailable:
         answer = _offline_rag_fallback(system_prompt, user_prompt)
     else:
-        answer = _guard_ai_output(
-            call_llm(_PAPERPLANE_SYSTEM_PROMPT + " " + system_prompt, user_prompt, timeout_seconds=50)
-        )
+        try:
+            answer = _guard_ai_output(
+                call_llm(_PAPERPLANE_SYSTEM_PROMPT + " " + system_prompt, user_prompt, timeout_seconds=50)
+            )
+        except Exception as exc:
+            if is_ai_busy_error(exc):
+                raise RuntimeError(AI_BUSY_MESSAGE) from exc
+            raise
         if is_safety_classifier_output(answer):
             answer = _offline_rag_fallback(system_prompt, user_prompt)
     if not citation_chunks:
@@ -2262,7 +2287,7 @@ def summarize_pdf(
         def _note_brief_429(attempt_round: int = 0) -> None:
             nonlocal brief_cooldown_until
             brief_rate_limited.set()
-            backoff_s = min(12.0, 6.0 + attempt_round * 3.0)
+            backoff_s = min(15.0, 5.0 + attempt_round * 2.5)
             with rate_limit_lock:
                 brief_cooldown_until = max(brief_cooldown_until, time.monotonic() + backoff_s)
 
@@ -2292,7 +2317,7 @@ def summarize_pdf(
                 local_note = _offline_rag_fallback(system_prompt, f"DOCUMENT CONTENT:\n\n{chunk_text}")
                 return idx, f"Local extractive notes from [Pages {first_page}-{last_page}]:\n{local_note}", False, False
             if attempt_round == 0 and chunk_count > 3 and idx > 0 and not brief_rate_limited.is_set():
-                time.sleep(min(0.4, 0.15 * (idx % 3)))
+                time.sleep(min(0.65, 0.25 * idx))
             _wait_for_brief_window()
             chunk_prompt = (
                 f"DOCUMENT SECTION, pages {first_page}-{last_page}:\n\n{chunk_text}\n\n"
@@ -2355,7 +2380,7 @@ def summarize_pdf(
                         f"Analyzed section {completed_chunks} of {len(chunks_spec)}…",
                     )
             pending_retry = sorted(recoverable_indices)
-            for recovery_round in range(2):
+            for recovery_round in range(4):
                 if not pending_retry or (deadline - time.monotonic()) <= 20.0:
                     break
                 next_pending: list[int] = []
@@ -2364,7 +2389,7 @@ def summarize_pdf(
                         break
                     _report_ai_progress(
                         progress_callback,
-                        min(85, 81 + recovery_round * 2 + int(2 * pos / max(1, len(pending_retry)))),
+                        min(85, 81 + recovery_round + int(2 * pos / max(1, len(pending_retry)))),
                         f"Retrying section {pos} of {len(pending_retry)} with AI provider…",
                     )
                     _wait_for_brief_window()
@@ -2622,13 +2647,31 @@ def _extract_metadata_with_agentrouter(
                 "detected_topics": [], "key_entities": [],
             },
         }
-        response = call_agentrouter(
-            system_prompt,
+        extract_prompt = (
             f"Return an object matching this schema for document type '{doc_type}':\n"
-            f"{json.dumps(schema, ensure_ascii=False)}\n\nDOCUMENT TEXT:\n{full_text[:24000]}",
-            timeout_seconds=24.0,
-            max_attempts=3,
+            f"{json.dumps(schema, ensure_ascii=False)}\n\nDOCUMENT TEXT:\n{full_text[:24000]}"
         )
+        try:
+            response = call_agentrouter(
+                system_prompt,
+                extract_prompt,
+                timeout_seconds=24.0,
+                max_attempts=1,
+            )
+        except Exception as err:
+            err_lower = _error_chain_text(err).lower()
+            transient = is_ai_busy_error(err) or any(tok in err_lower for tok in ("429", "500", "502", "503", "timeout", "empty", "invalid"))
+            if not transient:
+                logger.warning("Smart Metadata upstream failed (%s): %s", type(err).__name__, _safe_provider_failure_label(err))
+                return None
+            logger.warning("Smart Metadata retrying once after transient failure (%s)", _safe_provider_failure_label(err))
+            time.sleep(1.5 if "429" in err_lower else 0.5)
+            response = call_agentrouter(
+                system_prompt,
+                extract_prompt,
+                timeout_seconds=24.0,
+                max_attempts=1,
+            )
         extracted = _parse_json_object(response)
         if not extracted:
             return None
@@ -2674,7 +2717,8 @@ def _extract_metadata_with_agentrouter(
         extracted["retrieval_method"] = "Paperplane AI structured extraction"
         extracted["csv_export"] = _generate_clean_csv(extracted)
         return extracted
-    except Exception:
+    except Exception as exc:
+        logger.warning("Smart Metadata upstream fallback (%s)", _safe_provider_failure_label(exc))
         return None
 
 
@@ -3318,6 +3362,27 @@ def _parse_translation_batch(response: str, expected_ids: list[int]) -> dict[int
 
 
 _TRANSLATION_SINGLE_ATTEMPT = threading.local()
+_TRANSLATION_PACER_LOCK = threading.Lock()
+_TRANSLATION_PACER_COOLDOWN_UNTIL = 0.0
+
+
+def _note_translation_pacer_429(wait_s: float = 2.8) -> None:
+    global _TRANSLATION_PACER_COOLDOWN_UNTIL
+    with _TRANSLATION_PACER_LOCK:
+        _TRANSLATION_PACER_COOLDOWN_UNTIL = max(_TRANSLATION_PACER_COOLDOWN_UNTIL, time.monotonic() + min(8.0, max(1.0, wait_s)))
+
+
+def _wait_translation_pacer(deadline: float | None = None) -> None:
+    with _TRANSLATION_PACER_LOCK:
+        until = _TRANSLATION_PACER_COOLDOWN_UNTIL
+    now = time.monotonic()
+    if until <= now:
+        return
+    delay = until - now
+    if deadline is not None:
+        delay = min(delay, max(0.0, (deadline - now) - 8.0))
+    if delay > 0.05:
+        time.sleep(delay)
 
 
 def _translate_text_batch(
@@ -3330,26 +3395,14 @@ def _translate_text_batch(
         return {}
 
     payload = [{"id": block_id, "text": text[:1600]} for block_id, text in blocks]
+    payload_json = json.dumps(payload, ensure_ascii=False)
     system_prompt = (
         "You are a professional document translator. Translate every item into "
         f"{target_language}. Return ONLY valid JSON in the form "
         '{"translations":[{"id":1,"text":"..."}]}. Preserve item ids, meaning, numbers, and line breaks.'
     )
-    try:
-        timeout = TRANSLATION_CALL_TIMEOUT_SECONDS
-        if deadline is not None:
-            timeout = _bounded_document_timeout(deadline, min(timeout, 45.0))
-        allow_retry = (float(timeout) >= 18.0) and not getattr(_TRANSLATION_SINGLE_ATTEMPT, "active", False)
-        response = call_llm(
-            system_prompt,
-            json.dumps(payload, ensure_ascii=False),
-            timeout_seconds=timeout,
-            max_attempts=(2 if allow_retry else 1),
-        )
-        if is_safety_classifier_output(response):
-            raise RuntimeError("Translation provider returned safety-classifier JSON instead of translations.")
-    except Exception as error:
-        # Preserve only the safe failure class/status; never expose provider bodies.
+
+    def _classify_and_log(error: Exception) -> str:
         err_chain = _error_chain_text(error)
         status_match = re.search(r"\bHTTP\s+(\d{3})\b", err_chain, re.IGNORECASE)
         if status_match:
@@ -3366,7 +3419,51 @@ def _translate_text_batch(
             target_language,
             failure_class,
         )
-        raise RuntimeError(f"Translation provider failed ({failure_class}).") from error
+        return failure_class
+
+    if deadline is None:
+        try:
+            response = call_llm(
+                system_prompt,
+                payload_json,
+                timeout_seconds=TRANSLATION_CALL_TIMEOUT_SECONDS,
+                max_attempts=2,
+            )
+            if is_safety_classifier_output(response):
+                raise RuntimeError("Translation provider returned safety-classifier JSON instead of translations.")
+        except Exception as error:
+            raise RuntimeError(f"Translation provider failed ({_classify_and_log(error)}).") from error
+    else:
+        max_retries = 1 if getattr(_TRANSLATION_SINGLE_ATTEMPT, "active", False) else 2
+        total_tries = 1 + max_retries
+        response = ""
+        for attempt_idx in range(total_tries):
+            _wait_translation_pacer(deadline)
+            single_timeout = _bounded_document_timeout(deadline, min(TRANSLATION_CALL_TIMEOUT_SECONDS, 42.0))
+            try:
+                response = call_llm(
+                    system_prompt,
+                    payload_json,
+                    timeout_seconds=single_timeout,
+                    max_attempts=1,
+                )
+                if is_safety_classifier_output(response):
+                    raise RuntimeError("Translation provider returned safety-classifier JSON instead of translations.")
+                break
+            except Exception as error:
+                failure_class = _classify_and_log(error)
+                err_lower = _error_chain_text(error).lower()
+                hit_429 = "429" in err_lower or "rate limit" in err_lower
+                transient = hit_429 or is_ai_busy_error(error) or any(
+                    tok in err_lower for tok in ("408", "500", "502", "503", "504", "timeout", "timed out", "empty", "invalid")
+                )
+                if hit_429:
+                    _note_translation_pacer_429(2.5 + attempt_idx * 1.5)
+                remaining = deadline - time.monotonic()
+                if not transient or attempt_idx + 1 >= total_tries or remaining <= 10.0:
+                    raise RuntimeError(f"Translation provider failed ({failure_class}).") from error
+                backoff = min(3.5 if hit_429 else 1.5, max(0.3, remaining - 8.0))
+                time.sleep(backoff)
 
     translations = _parse_translation_batch(response, [block_id for block_id, _ in blocks])
     if not translations:
@@ -3631,16 +3728,16 @@ def translate_pdf_layout(
                 cursor = position + len(chunk)
             block_segments.append(ids)
         if TRANSLATION_BATCH_SIZE == 16 and len(segments) > 48:
-            batches = _build_translation_batches(segments, max_segments=45, max_characters=7500)
-        elif TRANSLATION_BATCH_SIZE == 16 and len(segments) > 12:
-            batches = _build_translation_batches(segments, max_segments=16, max_characters=7000)
+            batches = _build_translation_batches(segments, max_segments=14, max_characters=3200)
+        elif TRANSLATION_BATCH_SIZE == 16 and len(segments) > 16:
+            batches = _build_translation_batches(segments, max_segments=12, max_characters=2800)
         else:
             batches = _build_translation_batches(segments)
         translated_segments: dict[int, str] = {}
         batch_failures: list[tuple[int, list[int], str]] = []
         rate_limit_triggered = threading.Event()
         pacing_lock = threading.Lock()
-        pacing_state = {"cooldown_until": 0.0, "next_at": 0.0, "interval": 5.8}
+        pacing_state = {"cooldown_until": 0.0, "next_at": 0.0, "interval": 1.4}
         completed_batches = 0
         max_reported_pct = 15
 
@@ -3651,14 +3748,10 @@ def translate_pdf_layout(
             _report_ai_progress(progress_callback, clamped, msg)
 
         _emit_monotonic_progress(15, f"Translating {len(batches)} document batches…")
-        max_workers = (
-            max(TRANSLATION_MAX_PARALLEL_BATCHES, 2)
-            if len(batches) > 12
-            else (min(4, len(batches)) if TRANSLATION_BATCH_SIZE == 16 else min(TRANSLATION_MAX_PARALLEL_BATCHES, len(batches)))
-        )
+        max_workers = min(max(1, TRANSLATION_MAX_PARALLEL_BATCHES), len(batches))
 
         def _wait_translation_slot() -> bool:
-            if (deadline - time.monotonic()) <= 12.0:
+            if (deadline - time.monotonic()) <= 10.0:
                 return False
             if not rate_limit_triggered.is_set():
                 return True
@@ -3668,7 +3761,7 @@ def translate_pdf_layout(
                 pacing_state["next_at"] = slot + pacing_state["interval"]
                 delay = max(0.0, slot - now)
             if delay > 0.0:
-                if (deadline - time.monotonic()) <= delay + 12.0:
+                if (deadline - time.monotonic()) <= delay + 10.0:
                     return False
                 time.sleep(delay)
             return True
@@ -3677,24 +3770,22 @@ def translate_pdf_layout(
             rate_limit_triggered.set()
             with pacing_lock:
                 now = time.monotonic()
-                pacing_state["interval"] = min(8.0, max(5.8, pacing_state["interval"] + 0.4))
-                pacing_state["cooldown_until"] = max(pacing_state["cooldown_until"], now + 16.0)
+                pacing_state["interval"] = min(4.0, max(1.4, pacing_state["interval"] + 0.3))
+                pacing_state["cooldown_until"] = max(pacing_state["cooldown_until"], now + 4.5)
                 pacing_state["next_at"] = max(pacing_state["next_at"], pacing_state["cooldown_until"])
+
+        def _clear_translation_429() -> None:
+            with pacing_lock:
+                pacing_state["interval"] = max(0.8, pacing_state["interval"] * 0.8)
 
         with ThreadPoolExecutor(max_workers=max_workers,
                                 thread_name_prefix="translation") as pool:
             def run_batch(index_and_batch: tuple[int, list[tuple[int, str]]]):
-                idx, b = index_and_batch
+                _idx, b = index_and_batch
                 if rate_limit_triggered.is_set():
                     if not _wait_translation_slot():
                         raise RuntimeError("Translation provider failed (network timeout or connection error).")
-                elif len(batches) > 12 and idx > 1:
-                    time.sleep(0.8)
-                _TRANSLATION_SINGLE_ATTEMPT.active = rate_limit_triggered.is_set()
-                try:
-                    return _translate_text_batch(b, target_language, deadline=deadline)
-                finally:
-                    _TRANSLATION_SINGLE_ATTEMPT.active = False
+                return _translate_text_batch(b, target_language, deadline=deadline)
 
             future_batches = {
                 pool.submit(run_batch, (index, batch)): (index, batch)
@@ -3707,6 +3798,7 @@ def translate_pdf_layout(
                 try:
                     batch_translations = future.result() or {}
                     translated_segments.update(batch_translations)
+                    _clear_translation_429()
                 except Exception as error:
                     safe_failure = str(error)[:180]
                     if "429" in safe_failure:
@@ -3879,19 +3971,20 @@ def translate_pdf_layout(
                 time.sleep(min(backoff_s, max(0.0, (deadline - time.monotonic()) - 12.0)))
                 retry_groups = [
                     missing_after_repair[i:i + 4]
-                    for i in range(0, min(len(missing_after_repair), 120), 4)
+                    for i in range(0, len(missing_after_repair), 4)
                 ]
                 _emit_monotonic_progress(
                     89,
                     f"Retrying missing blocks (round {extra_round}/2, {len(missing_after_repair)} remaining)…",
                 )
+                consecutive_extra_fails = 0
                 for group in retry_groups:
-                    if (deadline - time.monotonic()) <= 12.0:
+                    if (deadline - time.monotonic()) <= 12.0 or consecutive_extra_fails >= 4:
                         break
                     requested_ids.update(bid for bid, _ in group)
                     repair_requests += 1
                     try:
-                        _TRANSLATION_SINGLE_ATTEMPT.active = True
+                        _TRANSLATION_SINGLE_ATTEMPT.active = (extra_round > 1) or ((deadline - time.monotonic()) <= 25.0)
                         try:
                             repaired = _translate_text_batch(group, target_language, deadline=deadline)
                         finally:
@@ -3900,7 +3993,9 @@ def translate_pdf_layout(
                             if bid not in translated_segments and str(val).strip():
                                 translated_segments[bid] = str(val).strip()
                                 repaired_ids.add(bid)
+                        consecutive_extra_fails = 0
                     except Exception:
+                        consecutive_extra_fails += 1
                         continue
                 missing_after_repair = [seg for seg in segments if seg[0] not in translated_segments]
 
@@ -3930,6 +4025,22 @@ def translate_pdf_layout(
             ]
             report_data["fallback_used"] = True
         segment_text_by_id = dict(segments)
+        translated_source_chars_by_block = {
+            index: (
+                len(blocks[index][2])
+                if all(segment_id in translated_segments for segment_id, _ in ids)
+                else min(
+                    len(blocks[index][2]),
+                    sum(
+                        len(separator) + len(segment_text_by_id.get(segment_id, ""))
+                        for segment_id, separator in ids
+                        if segment_id in translated_segments
+                    ),
+                )
+            )
+            for index, ids in enumerate(block_segments)
+            if ids and any(segment_id in translated_segments for segment_id, _ in ids)
+        }
         translated = {
             index: "".join(
                 separator + (translated_segments.get(segment_id) or segment_text_by_id.get(segment_id, ""))
@@ -3941,7 +4052,7 @@ def translate_pdf_layout(
 
         # Copy the actual page contents so that text successfully translated can
         # be removed from the searchable layer rather than hidden under a box.
-        _report_ai_progress(progress_callback, 85, "Preparing translated PDF layout…")
+        _emit_monotonic_progress(92, "Preparing translated PDF layout…")
         out_doc.insert_pdf(doc, links=True, annots=True)
 
         lang_norm = str(target_language or "").strip().lower()
@@ -3993,11 +4104,11 @@ def translate_pdf_layout(
                 continue
             placed.append((number, bounds, translation, overlay.number, rotation))
             placed_block_ids.add(index)
-            placed_source_chars += len(blocks[index][2])
-            changed_source_chars += len(source_text) * _translation_change_fraction(source_text, translation)
+            placed_source_chars += translated_source_chars_by_block.get(index, 0)
+            changed_source_chars += translated_source_chars_by_block.get(index, 0) * _translation_change_fraction(source_text, translation)
             report_data["blocks_rotated"] += int(bool(rotation))
 
-        _report_ai_progress(progress_callback, 90, "Replacing source text blocks with translations…")
+        _emit_monotonic_progress(95, "Replacing source text blocks with translations…")
         # Redact only blocks for which a replacement fitted. Keep images and
         # vector artwork, and leave failed/untranslated blocks intact.
         for number, bounds, _, _, _ in placed:
@@ -4018,7 +4129,7 @@ def translate_pdf_layout(
             page.insert_image(bounds, stream=rendered.tobytes("png"), overlay=True, rotate=rotation)
             report_data["blocks_translated"] += 1
 
-        _report_ai_progress(progress_callback, 94, "Finalizing translated PDF layers…")
+        _emit_monotonic_progress(98, "Finalizing translated PDF layers…")
 
         report_data["blocks_preserved"] = report_data["blocks_seen"] - report_data["blocks_translated"]
         total_source_chars = sum(len(source_text) for _, _, source_text in blocks)

@@ -1217,13 +1217,18 @@ function showToast(message, type = 'success', duration = 3500) {
 
     const runButton = $('#run-button');
     const mobileNav = $('.mobile-workspace-bar');
+    const cookieBanner = $('#cookie-consent-banner');
     const runRect = runButton?.getBoundingClientRect();
     const navRect = mobileNav?.getBoundingClientRect();
+    const cookieRect = cookieBanner && !cookieBanner.hidden ? cookieBanner.getBoundingClientRect() : null;
     let bottomBoundary = window.innerHeight - 8;
     if (runRect && getComputedStyle(runButton).position === 'fixed' && runRect.height > 0) {
       bottomBoundary = Math.min(bottomBoundary, runRect.top - 8);
     }
     if (navRect && navRect.height > 0) bottomBoundary = Math.min(bottomBoundary, navRect.top - 8);
+    if (cookieRect && cookieRect.height > 0 && cookieRect.top < window.innerHeight) {
+      bottomBoundary = Math.min(bottomBoundary, cookieRect.top - 8);
+    }
 
     const aboveTop = actionsRect.top - toastRect.height - 8;
     const belowTop = actionsRect.bottom + 8;
@@ -1231,7 +1236,7 @@ function showToast(message, type = 'success', duration = 3500) {
       toast.style.setProperty('--toast-download-top', `${Math.ceil(belowTop)}px`);
       return;
     }
-    if (aboveTop >= 8 && aboveTop + toastRect.height <= window.innerHeight - 8) {
+    if (aboveTop >= 8 && aboveTop + toastRect.height <= bottomBoundary && aboveTop + toastRect.height <= window.innerHeight - 8) {
       toast.style.setProperty('--toast-download-top', `${Math.ceil(aboveTop)}px`);
       return;
     }
@@ -1456,6 +1461,7 @@ function broadcastQuotaOperationsToday(usageToday, { emitStorage = true } = {}) 
   if (!Number.isFinite(parsedOps) || parsedOps < 0) return;
   if (isPaidTierData(state.user) || isPaidTierData(state.billing)) return;
   state.dailyUsage = parsedOps;
+  _recentQuotaCheck = { ts: 0, scope: '', result: null };
   state.billing = {
     ...(state.billing && typeof state.billing === 'object'
       ? state.billing
@@ -3454,16 +3460,17 @@ async function checkAuthStatus({ explicitAuthTransition = false, fromOtherTab = 
     if ($('#quota-text')?.textContent.trim() === 'Checking usage…') {
       renderAuthShell({ authenticated: false, usage_today: state.dailyUsage || 0 });
     }
-  }, 3000);
+    document.body.classList.remove('auth-pending', 'auth-restoring');
+  }, 1500);
   try {
     let meResult;
     let billingResult;
     const fetchAuthState = () => Promise.allSettled([
       paperplaneNativeFetch('/api/auth/me', {
-        credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(8000)
+        credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(3500)
       }),
       paperplaneNativeFetch('/api/billing/status', {
-        credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(4500)
+        credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(3500)
       })
     ]);
     [meResult, billingResult] = await fetchAuthState();
@@ -3537,18 +3544,73 @@ async function checkAuthStatus({ explicitAuthTransition = false, fromOtherTab = 
 // Settings Modal Controller (Tabbed Architecture)
 // ----------------------------------------------------------------------
 
+let settingsModalOpener = null;
+let commandModalOpener = null;
+
+function dialogFocusableElements(modal) {
+  if (!modal) return [];
+  return [...modal.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])')]
+    .filter(el => !el.hidden && el.getClientRects().length > 0);
+}
+
+function handleDialogFocusTrap(modal, event, closeFn) {
+  if (!modal || modal.hidden) return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    closeFn?.();
+    return;
+  }
+  if (event.key !== 'Tab') return;
+  const focusable = dialogFocusableElements(modal);
+  if (!focusable.length) {
+    event.preventDefault();
+    modal.querySelector('.modal-card, .command-card')?.focus?.();
+    return;
+  }
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (event.shiftKey && (document.activeElement === first || !modal.contains(document.activeElement))) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && (document.activeElement === last || !modal.contains(document.activeElement))) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
+function dismissTransientToasts() {
+  document.querySelectorAll('.toast-notice').forEach(el => el.remove());
+}
+
 function closeSettingsModal() {
   const modal = $('#settings-modal');
-  if (modal && !modal.classList.contains('workspace-inline-panel')) modal.hidden = true;
+  if (modal && !modal.classList.contains('workspace-inline-panel')) {
+    if (modal.hidden) return;
+    modal.hidden = true;
+    const opener = settingsModalOpener;
+    settingsModalOpener = null;
+    if (opener?.isConnected && !opener.closest('[hidden]')) opener.focus();
+  }
 }
 
 function openSettingsModal(defaultTab = 'account') {
   const modal = $('#settings-modal');
   if (!modal) return;
+  dismissTransientToasts();
+  if (!modal.classList.contains('workspace-inline-panel') && modal.hidden && document.activeElement instanceof HTMLElement && document.activeElement !== document.body) {
+    settingsModalOpener = document.activeElement;
+  }
   modal.hidden = false;
   syncClientSideControls();
   switchSettingsTab(defaultTab);
+  if (!modal.classList.contains('workspace-inline-panel')) {
+    requestAnimationFrame(() => {
+      const target = modal.querySelector('.settings-tab-btn.active') || $('#close-settings-modal') || dialogFocusableElements(modal)[0];
+      target?.focus?.();
+    });
+  }
 }
+$('#settings-modal')?.addEventListener('keydown', event => handleDialogFocusTrap($('#settings-modal'), event, closeSettingsModal));
 
 function switchSettingsTab(tabName) {
   const buttons = $$('.settings-tab-btn');
@@ -3784,27 +3846,41 @@ if ($('#theme-toggle')) {
 // Command Palette & Global Search (Ctrl+K)
 // ----------------------------------------------------------------------
 
+function closeCommandPalette() {
+  const modal = $('#command-modal');
+  if (!modal || modal.hidden) return;
+  modal.hidden = true;
+  const opener = commandModalOpener;
+  commandModalOpener = null;
+  if (opener?.isConnected && !opener.closest('[hidden]')) opener.focus();
+}
+
 function openCommandPalette() {
-  $('#command-modal').hidden = false;
+  const modal = $('#command-modal');
+  if (!modal) return;
+  dismissTransientToasts();
+  if (modal.hidden && document.activeElement instanceof HTMLElement && document.activeElement !== document.body) {
+    commandModalOpener = document.activeElement;
+  }
+  modal.hidden = false;
   $('#command-input').value = '';
   $('#command-input').focus();
   renderCommandResults('');
 }
 
 function closeAllModals() {
-  if ($('#command-modal')) $('#command-modal').hidden = true;
+  closeCommandPalette();
   closeSettingsModal();
   if ($('#auth-modal')) $('#auth-modal').hidden = true;
-  if ($('#cloud-modal')) $('#cloud-modal').hidden = true;
+  closeCloudModal();
   if ($('#upgrade-modal')) $('#upgrade-modal').hidden = true;
   if ($('#error-modal')) $('#error-modal').hidden = true;
 }
 
 if ($('#sidebar-search-trigger')) $('#sidebar-search-trigger').onclick = openCommandPalette;
 if ($('#topbar-search-btn')) $('#topbar-search-btn').onclick = openCommandPalette;
-if ($('#close-command-btn')) $('#close-command-btn').onclick = () => {
-  if ($('#command-modal')) $('#command-modal').hidden = true;
-};
+if ($('#close-command-btn')) $('#close-command-btn').onclick = closeCommandPalette;
+$('#command-modal')?.addEventListener('keydown', event => handleDialogFocusTrap($('#command-modal'), event, closeCommandPalette));
 
 window.onkeydown = e => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -5661,7 +5737,7 @@ function renderOptions() {
   } else if (state.operation === 'rotate') {
     fields += selectField('degrees', 'Rotation Angle', [90, 180, 270]);
   } else if (state.operation === 'compare') {
-    fields += '<div class="option-field option-field-wide"><small class="option-help">Browser processing compares selectable text on this device only; it does not compare page layout or images. Scanned PDFs need OCR, and files above the browser limits require Server Processing.</small></div>';
+    fields += '<div class="option-field option-field-wide"><small class="option-help">Browser processing compares selectable text on this device when possible; scans need OCR, and comparisons exceeding browser limits automatically switch to Server Processing (counts toward daily quota on free plans).</small></div>';
   } else if (state.operation === 'pdf_to_word') {
     fields += '<div class="option-field option-field-wide"><small class="option-help" id="pdf-to-word-capability-copy"></small></div>';
   } else if (state.operation === 'pdf_to_markdown') {
@@ -6455,7 +6531,7 @@ async function prefillFormFieldsPanel(targetFile) {
               const val = dict.get?.(PDFLib.PDFName.of(keyName)) || dict.lookup?.(PDFLib.PDFName.of(keyName));
               if (val !== undefined && val !== null) return val;
               const parentRef = dict.get?.(PDFLib.PDFName.of('Parent'));
-              dict = parentRef ? (pdfDoc.context?.lookup?.(parentRef) || dict.lookup?.(PDFLib.PDFName.of('Parent'))) : null;
+              dict = parentRef ? (doc.context?.lookup?.(parentRef) || dict.lookup?.(PDFLib.PDFName.of('Parent'))) : null;
             }
           } catch { /* ignore dictionary lookup error */ }
           return null;
@@ -7364,6 +7440,12 @@ $('#job-form').onsubmit = async e => {
           }
           const autoRouteCompare = localOperation === 'compare'
             && /choose server processing|too large for the browser|timed out after/i.test(message);
+          if (autoRouteCompare && isKnownQuotaExhaustedForServerTool('compare') && sameLocalRequest()) {
+            showQuotaExhaustedGate(
+              `This large comparison exceeds browser-local limits and requires Server Processing. ${getExhaustedQuotaMessage()}`
+            );
+            return;
+          }
           if ((ownerOnlyRestricted || autoRouteCompare) && sameLocalRequest()) {
             state.serverFallbackForCurrentRun = true;
             retryWithServer = true;
@@ -8508,7 +8590,38 @@ async function encodePhoto(canvas, targetBytes, maxQuality = 0.95, mimeType = 'i
     mimeType, mimeType === 'image/png' ? undefined : quality
   ));
   const highest = await encode(maxQuality);
-  if (!targetBytes || highest.size <= targetBytes || mimeType === 'image/png') return highest;
+  if (!targetBytes || highest.size <= targetBytes) return highest;
+  if (mimeType === 'image/png') {
+    const srcCtx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!srcCtx) return highest;
+    const origImg = srcCtx.getImageData(0, 0, canvas.width, canvas.height);
+    const workCanvas = photoCanvas(canvas.width, canvas.height);
+    const workCtx = workCanvas.getContext('2d');
+    if (!workCtx) return highest;
+    let smallestPng = highest;
+    for (const levels of [32, 16, 8, 4]) {
+      const buf = new Uint8ClampedArray(origImg.data);
+      const step = 255 / Math.max(1, levels - 1);
+      for (let i = 0; i < buf.length; i += 4) {
+        buf[i] = Math.round(Math.round(buf[i] / step) * step);
+        buf[i + 1] = Math.round(Math.round(buf[i + 1] / step) * step);
+        buf[i + 2] = Math.round(Math.round(buf[i + 2] / step) * step);
+        if (buf[i + 3] < 255) buf[i + 3] = Math.round(Math.round(buf[i + 3] / step) * step);
+      }
+      workCtx.putImageData(new ImageData(buf, canvas.width, canvas.height), 0, 0);
+      const qBlob = await new Promise((resolve, reject) => workCanvas.toBlob(
+        b => (b ? resolve(b) : reject(new Error('The browser could not encode this image.'))),
+        'image/png',
+      ));
+      if (qBlob.size < smallestPng.size) smallestPng = qBlob;
+      if (qBlob.size <= targetBytes) {
+        workCanvas.width = workCanvas.height = 1;
+        return qBlob;
+      }
+    }
+    workCanvas.width = workCanvas.height = 1;
+    return smallestPng;
+  }
   let low = 0.08;
   let high = maxQuality;
   let best = await encode(low);
@@ -9046,13 +9159,14 @@ async function processClientSide(isCurrent = () => true) {
       Math.sqrt(MAX_CANVAS_PIXELS / (image.width * image.height)));
     let canvas;
     let blob;
-    for (let step = 0; step < 8; step++) {
+    for (let step = 0; step < 16; step++) {
       canvas = drawPhoto(image, Math.max(1, Math.floor(image.width * scale)),
         Math.max(1, Math.floor(image.height * scale)));
       blob = await encodePhoto(canvas, target, maxQuality, fmt.mimeType);
-      if (!target || blob.size <= target || Math.min(canvas.width, canvas.height) <= 96 || step === 7) break;
+      if (!target || blob.size <= target || Math.min(canvas.width, canvas.height) <= 24 || step === 15) break;
       canvas.width = canvas.height = 1;
-      scale *= 0.8;
+      const ratioScale = Math.sqrt(target / Math.max(blob.size, 1)) * 0.92;
+      scale *= Math.min(0.82, Math.max(0.42, ratioScale));
     }
     const warning = target && blob.size > target
       ? 'Could only reach ' + (blob.size / 1024).toFixed(1) + ' KB at minimum quality.'
@@ -10908,6 +11022,9 @@ $$('.modal-backdrop').forEach(modal => {
   modal.onclick = e => {
     if (e.target === modal) {
       if (modal.id === 'cloud-modal') closeCloudModal();
+      else if (modal.id === 'settings-modal') closeSettingsModal();
+      else if (modal.id === 'command-modal') closeCommandPalette();
+      else if (modal.id === 'upgrade-modal' && typeof closeUpgradeModal === 'function') closeUpgradeModal();
       else modal.hidden = true;
     }
   };
@@ -10958,6 +11075,7 @@ function openAuthModal(msgOrMode = '', requestedMode = null) {
     }
   }
 
+  dismissTransientToasts();
   const modal = $('#auth-modal');
   if (modal) modal.hidden = false;
 
@@ -11258,6 +11376,7 @@ function handleGoogleButtonClick() {
     errEl.textContent = '';
   }
   if (googleCodeClient) {
+    renderGoogleFallbackButton();
     invokeGoogleCodeClientWithPopupFallback(errEl);
     return;
   }
@@ -11268,6 +11387,7 @@ function invokeGoogleCodeClientWithPopupFallback(errEl) {
   let popupSettled = false;
   let fallbackTimer = null;
   let blurStartedAt = 0;
+  setGoogleButtonBusy(true);
   const cancelFallback = () => {
     popupSettled = true;
     if (fallbackTimer) {
@@ -11279,6 +11399,7 @@ function invokeGoogleCodeClientWithPopupFallback(errEl) {
     document.removeEventListener('visibilitychange', onVisibilityChange);
   };
   const showBlockedUi = message => {
+    setGoogleButtonBusy(false);
     renderGoogleFallbackButton();
     if (errEl) {
       errEl.textContent = message;
@@ -11291,13 +11412,20 @@ function invokeGoogleCodeClientWithPopupFallback(errEl) {
     window.setTimeout(() => {
       if (blurStartedAt && (!document.hasFocus() || document.visibilityState === 'hidden')) {
         cancelFallback();
+        setGoogleButtonBusy(false);
       }
     }, 450);
   };
   const onVisibilityChange = () => {
-    if (document.hidden || document.visibilityState === 'hidden') cancelFallback();
+    if (document.hidden || document.visibilityState === 'hidden') {
+      cancelFallback();
+      setGoogleButtonBusy(false);
+    }
   };
-  window.__paperplaneGooglePopupSettled = cancelFallback;
+  window.__paperplaneGooglePopupSettled = () => {
+    cancelFallback();
+    setGoogleButtonBusy(false);
+  };
   window.addEventListener('blur', onWindowBlur);
   window.addEventListener('pagehide', onWindowBlur, { once: true });
   document.addEventListener('visibilitychange', onVisibilityChange);
@@ -11307,6 +11435,7 @@ function invokeGoogleCodeClientWithPopupFallback(errEl) {
       window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('pagehide', onWindowBlur);
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      setGoogleButtonBusy(false);
       const modal = $('#auth-modal');
       if (popupSettled || !modal || modal.hidden || document.visibilityState === 'hidden') return;
       showBlockedUi('Google Sign-In popup was blocked or suppressed by this browser. Use the Google button below or sign in with email.');
@@ -11409,13 +11538,18 @@ async function initGoogleAuth({ loadSdk = false } = {}) {
         ux_mode: 'popup',
         callback: handleGoogleCodeCallback,
         error_callback: err => {
+          window.__paperplaneGooglePopupSettled?.();
+          setGoogleButtonBusy(false);
+          renderGoogleFallbackButton();
+          const msg = err?.type === 'popup_closed'
+            ? 'Google Sign-In window was closed before completing login.'
+            : 'Google Sign-In popup could not open. Use the Google button below or email sign-in.';
           const errEl = $('#auth-error');
           if (errEl) {
-            errEl.textContent = err?.type === 'popup_closed'
-              ? 'Google Sign-In window was closed before completing login.'
-              : 'Google Sign-In popup could not open. Allow popups for this site or use email sign-in below.';
+            errEl.textContent = msg;
             errEl.hidden = false;
           }
+          showToast(msg, 'warning', 5000);
         },
       });
     }
@@ -11432,21 +11566,34 @@ async function initGoogleAuth({ loadSdk = false } = {}) {
 }
 
 async function handleGoogleAuthCallback(response) {
-  if (!response || !response.credential) {
-    $('#auth-error').textContent = 'Google authentication did not return a valid credential token.';
-    $('#auth-error').hidden = false;
-    return;
+  window.__paperplaneGooglePopupSettled?.();
+  try {
+    if (!response || !response.credential) {
+      $('#auth-error').textContent = 'Google authentication did not return a valid credential token.';
+      $('#auth-error').hidden = false;
+      return;
+    }
+    await completeGoogleAuthPayload({ credential: response.credential });
+  } finally {
+    setGoogleButtonBusy(false);
   }
-  await completeGoogleAuthPayload({ credential: response.credential });
 }
 
 async function handleGoogleCodeCallback(response) {
-  if (!response || response.error || !response.code) {
-    $('#auth-error').textContent = response?.error_description || response?.error || 'Google authentication was cancelled.';
-    $('#auth-error').hidden = false;
-    return;
+  window.__paperplaneGooglePopupSettled?.();
+  try {
+    if (!response || response.error || !response.code) {
+      const msg = response?.error_description || response?.error || 'Google authentication was cancelled.';
+      $('#auth-error').textContent = msg;
+      $('#auth-error').hidden = false;
+      renderGoogleFallbackButton();
+      showToast(msg, 'warning', 4500);
+      return;
+    }
+    await completeGoogleAuthPayload({ code: response.code });
+  } finally {
+    setGoogleButtonBusy(false);
   }
-  await completeGoogleAuthPayload({ code: response.code });
 }
 
 // Self-Service Account Deletion Handler
@@ -12800,6 +12947,23 @@ if (document.cookie.includes('paperplane_dashboard_notice=1')) {
   window.addEventListener('paperplane:operations-today', showDashboardRedirectNotice);
 }
 
+window.syncAuthRouteFromLocation = function syncAuthRouteFromLocation({ isPopstate = false } = {}) {
+  const routeSlug = window.location.pathname.replace(/\/+$/, '').toLowerCase();
+  if (['/login', '/signin', '/signup', '/register'].includes(routeSlug)) {
+    const authModeTarget = (routeSlug === '/signup' || routeSlug === '/register') ? 'register' : 'login';
+    if (!document.body.classList.contains('auth-pending')) {
+      if (!state.user && ($('#auth-modal')?.hidden || isPopstate)) openAuthModal(authModeTarget);
+      return;
+    }
+    waitForInitialAuth().then(ready => {
+      if (ready && !state.user) {
+        if ($('#auth-modal')?.hidden || isPopstate) openAuthModal(authModeTarget);
+      }
+    });
+  } else if (isPopstate && !$('#auth-modal')?.hidden) {
+    $('#auth-modal').hidden = true;
+  }
+};
 const initialRouteSlug = window.location.pathname.replace(/\/+$/, '').toLowerCase();
 if (['/login', '/signin', '/signup', '/register'].includes(initialRouteSlug)) {
   const authModeTarget = (initialRouteSlug === '/signup' || initialRouteSlug === '/register') ? 'register' : 'login';
@@ -13177,36 +13341,40 @@ function handleInitialRouting() {
 init();
 
 
-// Natural Browser History Back/Forward Navigation
-window.addEventListener('popstate', e => {
+// Shared URL Route Resolver (Initial load & Browser Back/Forward without pushing history on popstate)
+function applyRouteFromLocation({ isPopstate = false } = {}) {
   const path = window.location.pathname.toLowerCase();
   const pathSlug = path.replace(/^\/+|\/+$/g, '');
   const urlParams = new URLSearchParams(window.location.search);
+  const activateView = (viewName, extra = null) => {
+    if (isPopstate) switchWorkspaceView(viewName, extra, false);
+    else setInitialView(viewName, extra);
+  };
   if (Object.prototype.hasOwnProperty.call(LEGAL_TABS_META, pathSlug)) {
-    switchWorkspaceView('legal', pathSlug, false);
+    activateView('legal', pathSlug);
   } else if (path.includes('terms')) {
-    switchWorkspaceView('legal', 'terms', false);
+    activateView('legal', 'terms');
   } else if (path.includes('privacy')) {
-    switchWorkspaceView('legal', 'privacy', false);
+    activateView('legal', 'privacy');
   } else if (path.includes('developers') || path.includes('api-docs') || path.includes('/docs/api')) {
-    switchWorkspaceView('api-docs', null, false);
+    activateView('api-docs');
   } else if (path.includes('download') || path.includes('apps')) {
-    switchWorkspaceView('download', null, false);
+    activateView('download');
   } else if (['login', 'signin', 'signup', 'register'].includes(pathSlug)) {
-    setInitialView('tool-desk');
-    openAuthModal(pathSlug === 'signup' || pathSlug === 'register' ? 'register' : 'login');
-  } else if (['contact', 'refund', 'status'].includes(pathSlug) || ['about', 'security'].includes(pathSlug)) {
+    activateView('tool-desk');
+    if (isPopstate) window.syncAuthRouteFromLocation?.({ isPopstate: true });
+  } else if (['contact', 'refund', 'status', 'about', 'security'].includes(pathSlug)) {
     showPublicInfoLanding();
   } else if (dedicatedWorkspaceViews.has(pathSlug)) {
-    switchWorkspaceView(pathSlug, null, false);
+    activateView(pathSlug);
   } else if (pathSlug === 'ai-intelligence') {
-    switchWorkspaceView('ai', null, false);
+    activateView('ai');
   } else if (pathSlug === 'tool-desk') {
-    switchWorkspaceView('tool-desk', null, false);
+    activateView('tool-desk');
   } else if (pathSlug === 'compress-pdf-to-100kb' || pathSlug === 'compress-pdf-to-200kb') {
     const is100 = pathSlug.includes('100kb');
     selectOperation('compress', false, true);
-    switchWorkspaceView('desk', null, false);
+    activateView('desk');
     const presetSelect = $('#preset');
     if (presetSelect) {
       presetSelect.value = is100 ? '100kb' : '200kb';
@@ -13220,16 +13388,28 @@ window.addEventListener('popstate', e => {
     }
     syncSeoContent('compress');
     syncVisiblePageHeading();
-  } else if (pathSlug === 'studio') {
-    switchWorkspaceView('studio', null, false);
+  } else if (pathSlug === 'studio' || (!isPopstate && urlParams.get('view') === 'studio')) {
+    activateView('studio');
   } else if (OPERATION_BY_SLUG[pathSlug]) {
-    selectOperation(OPERATION_BY_SLUG[pathSlug], true);
-  } else if (urlParams.get('tool')) {
-    selectOperation(urlParams.get('tool'), true);
+    selectOperation(OPERATION_BY_SLUG[pathSlug], false, true);
+  } else if (pathSlug === 'convert-pdf') {
+    renderToolDeskDirectory('convert');
+    activateView('tool-desk');
+  } else if (pathSlug === 'pdf-security') {
+    renderToolDeskDirectory('security');
+    activateView('tool-desk');
+  } else if (urlParams.get('tool') && (!isPopstate || state.operations?.[urlParams.get('tool')])) {
+    selectOperation(urlParams.get('tool'), false, true);
   } else {
-    switchWorkspaceView('home', null, false);
+    if (!isPopstate) selectOperation('merge', false);
+    activateView('home');
   }
-});
+  if (isPopstate && !['login', 'signin', 'signup', 'register'].includes(pathSlug)) {
+    window.syncAuthRouteFromLocation?.({ isPopstate: true });
+  }
+}
+
+window.addEventListener('popstate', () => applyRouteFromLocation({ isPopstate: true }));
 
 window.formatStudioErrorMessage = function formatStudioErrorMessage(payload, fallback = 'Operation failed.', status = 0) {
   const stringifyObject = (obj) => {

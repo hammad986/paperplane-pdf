@@ -789,7 +789,7 @@ OPERATIONS = {
     "pdf_to_word": {"label": "PDF to Word", "category": "Convert from PDF", "accept": "pdf", "implemented": True, "description": "Convert PDF documents to editable Microsoft Word (.docx)."},
     "pdf_to_excel": {"label": "PDF to Excel", "category": "Convert from PDF", "accept": "pdf", "implemented": True, "description": "Extract structured tables into an Excel (.xlsx) workbook."},
     "pdf_to_powerpoint": {"label": "PDF to PowerPoint", "category": "Convert from PDF", "accept": "pdf", "implemented": True, "description": "Convert PDF pages into PowerPoint presentation slides (.pptx)."},
-    "pdf_to_pdfa": {"label": "PDF to PDF/A", "category": "Convert from PDF", "accept": "pdf", "implemented": True, "description": "Convert documents to PDF/A-1b using Ghostscript and an sRGB output profile."},
+    "pdf_to_pdfa": {"label": "PDF to PDF/A", "category": "Convert from PDF", "accept": "pdf", "implemented": True, "description": "Convert documents to PDF/A-1b (default) or PDF/A-2b using Ghostscript and an sRGB output profile."},
     "pdf_to_text": {"label": "PDF to Text", "category": "Convert from PDF", "accept": "pdf", "implemented": True, "description": "Extract plain selectable text from document streams."},
     "pdf_to_markdown": {"label": "PDF to Markdown", "category": "Convert from PDF", "accept": "pdf", "implemented": True, "description": "Convert formatted documents into structured Markdown."},
 
@@ -886,7 +886,7 @@ SEO_CATALOG = {
         "intro": "Combine contracts, scans, invoices, or reports into one PDF. Files are merged in the order you add them.",
         "how_to": ("Choose the PDFs to merge", "Check the file list; files merge in the order added", "Download the merged document"),
         "faqs": (
-            ("Can I merge PDF files without uploading them?", "Yes. Choose browser processing to merge supported files in your browser. Larger or unsupported files can use temporary server processing; expired job files are removed on the configured cleanup schedule (2-hour retention by default)."),
+            ("Can I merge PDF files without uploading them?", "Yes. Choose browser processing to merge supported files in your browser. Larger or unsupported files can use temporary server processing; expired job files are removed on the configured cleanup schedule (24-hour retention by default)."),
             ("Does merging change page quality?", "Merging copies the source page objects into one document. It does not rasterize pages, so selectable text, vector artwork, and embedded images retain their source quality."),
             ("How many PDFs can I combine at once?", "The web workflow accepts batch uploads within the configured file and request limits. PDFs merge in the order you add them; remove files and add them again to change the order."),
         ),
@@ -966,7 +966,7 @@ SEO_CATALOG = {
         "faqs": (
             ("How much can PDF compression reduce a file?", "The reduction depends on image resolution, embedded fonts, duplicate objects, and stream structure. Text-heavy PDFs often shrink less than scan-heavy PDFs with large images."),
             ("Does compression make a PDF blurry?", "Lossless mode avoids image quality changes. Quality-based profiles may downsample or recompress images, so choose the balanced profile when readability matters."),
-            ("Where is my PDF processed?", "Compression runs in Paperplane's temporary processing workspace. The source file and result are removed after the configured retention period (2 hours by default)."),
+            ("Where is my PDF processed?", "Compression runs in Paperplane's temporary processing workspace. The source file and result are removed after the configured retention period (24 hours by default)."),
         ),
         "related": ("pdf_to_jpg", "repair", "ocr", "merge"),
     },
@@ -1115,7 +1115,7 @@ SEO_CATALOG = {
     },
     "pdf_to_pdfa": {
         "title": "PDF to PDF/A Converter — Create Archive-Ready PDFs | Paperplane",
-        "description": "Convert PDFs to PDF/A-1b archival format with normalized metadata, embedded resources, and validation-oriented output.",
+        "description": "Convert PDFs to PDF/A-1b (default) or PDF/A-2b archival format with normalized metadata, embedded resources, and validation-oriented output.",
         "heading": "Convert a PDF to archive-ready PDF/A",
         "intro": "Prepare long-term records for systems that require a standardized, self-contained archival PDF profile.",
         "how_to": ("Upload the source PDF", "Choose PDF/A conversion settings", "Download the archive-ready document"),
@@ -1380,7 +1380,7 @@ SEO_CATALOG = {
         "intro": "Create a shareable copy with the first 8 digits masked, then review the exported file carefully before sharing it.",
         "how_to": ("Upload Aadhaar PDF or scan image", "Click Mask Aadhaar Now", "Download your UIDAI-compliant masked PDF"),
         "faqs": (
-            ("How should I check a masked Aadhaar copy?", "Open the exported file and verify the first eight digits are fully obscured on every page before sharing. Server-powered job files are removed after the configured retention period (2 hours by default)."),
+            ("How should I check a masked Aadhaar copy?", "Open the exported file and verify the first eight digits are fully obscured on every page before sharing. Server-powered job files are removed after the configured retention period (24 hours by default)."),
             ("Does it work on password-protected e-Aadhaar PDFs?", "Use our Unlock PDF tool first to remove the master password, then mask the first 8 digits."),
             ("Are the first 8 digits permanently unrecoverable?", "Yes. True redaction removes the covered text and image content from the output PDF."),
         ),
@@ -1588,7 +1588,7 @@ SEO_LANDING_PAGES = {
         "description": "Read the Paperplane PDF privacy policy and learn which supported tools run in your browser and how temporary server processing works.",
         "heading": "Paperplane Privacy Policy & Data Protection",
         "category": "Compliance",
-        "intro": "Some supported PDF operations can run in your browser. Server-powered job files expire after the configured retention period (2 hours by default); browser-saved Studio and AI Docs work remains on this device until cleared.",
+        "intro": "Some supported PDF operations can run in your browser. Server-powered job files expire after the configured retention period (24 hours by default); browser-saved Studio and AI Docs work remains on this device until cleared.",
         "related": ("protect", "unlock", "redact", "mask_aadhaar"),
     },
     "terms": {
@@ -1792,7 +1792,7 @@ def seo_page_context(operation: str | None, landing_slug: str | None = None) -> 
             "related": ("merge", "compress", "pdf_to_word", "sign"),
             "how_to": ("Choose a PDF tool", "Add the source document", "Download the verified output"),
             "faqs": (
-                ("Where are files processed?", "Merge, Split / extract, Remove pages, Rotate PDF, Page Organizer, Scan to PDF, JPG/PNG to PDF, PDF-to-JPG, Grayscale PDF, Crop PDF, Add Text & Stamps, Sign PDF, Fill PDF Forms, Flatten PDF forms, Edit PDF Metadata, PDF-to-Text, Compare PDF text, PDF-to-Markdown (basic), PDF-to-Word (text-first), Page Numbers, text and image watermarks, basic Annotate PDF text markup for exact single-block phrases (not sticky notes or rectangles), and photo tools can run in your browser when browser processing is selected. Grayscale renders colored pages at 150 DPI and may remove searchable text; already-grayscale files stay unchanged. Browser-local Scan to PDF skips automatic contrast/sharpness enhancement; choose temporary server processing for enhancement. Non-PNG/JPEG image watermarks and other tasks use temporary server processing after your choice; expired job files are removed on the configured cleanup schedule (2-hour retention by default)."),
+                ("Where are files processed?", "Merge, Split / extract, Remove pages, Rotate PDF, Page Organizer, Scan to PDF, JPG/PNG to PDF, PDF-to-JPG, Grayscale PDF, Crop PDF, Add Text & Stamps, Sign PDF, Fill PDF Forms, Flatten PDF forms, Edit PDF Metadata, PDF-to-Text, Compare PDF text, PDF-to-Markdown (basic), PDF-to-Word (text-first), Page Numbers, text and image watermarks, basic Annotate PDF text markup for exact single-block phrases (not sticky notes or rectangles), and photo tools can run in your browser when browser processing is selected. Grayscale renders colored pages at 150 DPI and may remove searchable text; already-grayscale files stay unchanged. Browser-local Scan to PDF skips automatic contrast/sharpness enhancement; choose temporary server processing for enhancement. Non-PNG/JPEG image watermarks and other tasks use temporary server processing after your choice; expired job files are removed on the configured cleanup schedule (24-hour retention by default)."),
                 ("What PDF operations are available?", "The catalog covers organizing, compression, conversion, editing, security, and document intelligence workflows."),
                 ("Does Paperplane work on phones?", "Yes. The public web workspace is responsive and uses touch-sized controls on mobile browsers."),
                 ("Where can I check plan prices and usage limits?", "Pricing lists current plan prices. File-size and usage limits depend on your account and the tool; check the limit shown in the workspace before starting a job."),
@@ -2082,17 +2082,17 @@ def render_web_page(request: Request, operation: str | None = None, landing_slug
             1,
         )
     ttl_hours = max(1, int(getattr(config, "JOB_TTL_SECONDS", JOB_TTL_SECONDS) or JOB_TTL_SECONDS) // 3600)
-    if ttl_hours != 2:
+    if ttl_hours != 24:
         html = html.replace(
-            "configured retention period (2 hours by default)",
+            "configured retention period (24 hours by default)",
             f"configured retention period ({ttl_hours} hour{'s' if ttl_hours != 1 else ''})",
         )
         html = html.replace(
-            "2-hour retention by default",
+            "24-hour retention by default",
             f"{ttl_hours}-hour retention",
         )
         html = html.replace(
-            "(2 hours by default)",
+            "(24 hours by default)",
             f"({ttl_hours} hour{'s' if ttl_hours != 1 else ''})",
         )
     if landing_slug in SEO_LANDING_PAGES and landing_slug not in (LEGAL_PAGE_SLUGS | {"developers", "reset-password", "download", "apps"}):
@@ -2852,6 +2852,7 @@ def emergency_aggressive_purge() -> dict:
 def cleanup_expired_jobs() -> dict:
     """Purge job data and stale isolated conversion profiles."""
     now = time.time()
+    effective_ttl = max(1, int(getattr(config, "JOB_TTL_SECONDS", JOB_TTL_SECONDS) or JOB_TTL_SECONDS))
     emergency = None
     if _emergency_disk_threshold_reached():
         emergency = emergency_aggressive_purge()
@@ -2859,10 +2860,10 @@ def cleanup_expired_jobs() -> dict:
     purged_directories = 0
     if JOBS.exists():
         for directory in JOBS.iterdir():
-            if directory.is_dir() and (now - directory.stat().st_mtime) > JOB_TTL_SECONDS:
+            if directory.is_dir() and (now - directory.stat().st_mtime) > effective_ttl:
                 shutil.rmtree(directory, ignore_errors=True)
                 purged_directories += 1
-    deleted_jobs = delete_expired_jobs(JOB_TTL_SECONDS)
+    deleted_jobs = delete_expired_jobs(effective_ttl)
     purged_directories += _purge_job_directories(deleted_jobs)
 
     # LibreOffice uses one isolated profile per conversion.  If a worker is
@@ -2877,7 +2878,7 @@ def cleanup_expired_jobs() -> dict:
         "deleted_jobs_count": len(deleted_jobs),
         "stale_libreoffice_profiles": stale_lo_profiles,
         "database_vacuum": vacuum,
-        "ttl_seconds": JOB_TTL_SECONDS,
+        "ttl_seconds": effective_ttl,
         "emergency": emergency,
         "timestamp": now
     }
@@ -3792,6 +3793,7 @@ def _configured_uvicorn_workers() -> int:
 
 @app.get("/api/health")
 def health():
+    effective_ttl = max(1, int(getattr(config, "JOB_TTL_SECONDS", JOB_TTL_SECONDS) or JOB_TTL_SECONDS))
     return {
         "status": "ok",
         "service": "paperplane-pdf",
@@ -3799,7 +3801,7 @@ def health():
         "auth_required": REQUIRE_AUTH,
         "workers": _configured_uvicorn_workers(),
         "max_file_size_mb": MAX_FILE_SIZE // (1024 * 1024),
-        "job_ttl_hours": JOB_TTL_SECONDS // 3600
+        "job_ttl_hours": effective_ttl // 3600
     }
 
 
@@ -5022,14 +5024,14 @@ def create_checkout_session(
         offered.update({"pro", "developer"})
     if target_tier not in offered:
         raise HTTPException(422, "Choose a currently offered plan.")
+    has_higher, active_plan = persistence.has_active_higher_tier_for_plan(user, target_tier)
+    if has_higher:
+        raise HTTPException(
+            409,
+            f"Your account already has an active higher-tier plan ({active_plan}). "
+            f"Purchasing {target_tier} is blocked so it cannot downgrade your existing entitlement.",
+        )
     if target_tier == "exam_pass":
-        has_higher, active_plan = persistence.has_active_higher_tier_for_exam_pass(user)
-        if has_higher:
-            raise HTTPException(
-                409,
-                f"Your account already has an active 30-day or paid plan ({active_plan}). "
-                "Purchasing a 24-hour ₹19 Exam Pass is blocked so it cannot overwrite your existing entitlement.",
-            )
         amount = EXAM_PASS_PRICE_INR
     elif target_tier == "student_pro":
         amount = STUDENT_PRO_PRICE_INR
@@ -5173,11 +5175,11 @@ def verify_cashfree_order(
     if not persistence.settle_billing_order(
         user_id, order_id, tier, payment_method, {**data, "gateway_environment": created_order.get("gateway_environment")}
     ):
-        has_higher, active_plan = persistence.has_active_higher_tier_for_exam_pass(get_user(user_id))
-        if tier == "exam_pass" and has_higher:
+        has_higher, active_plan = persistence.has_active_higher_tier_for_plan(get_user(user_id), tier)
+        if has_higher:
             raise HTTPException(
                 409,
-                f"Exam Pass could not be applied because your active {active_plan} entitlement is already active.",
+                f"This {tier} purchase could not be applied because your active {active_plan} entitlement is already active.",
             )
         raise HTTPException(404, "Payment account not found.")
     refreshed_user = get_user(user_id)
@@ -5249,15 +5251,32 @@ async def cashfree_webhook(request: Request):
             persistence.settle_billing_order(user_id, order_id, tier, _cashfree_payment_method(payment_data), audited_event)
         else:
             audited_event["matches_checkout"] = False
-    elif event_type in {"REFUND_STATUS_WEBHOOK", "DISPUTE_CREATED_WEBHOOK", "CHARGEBACK_WEBHOOK", "CHARGEBACK_CREATED_WEBHOOK"}:
+    elif event_type in {
+        "REFUND_STATUS_WEBHOOK",
+        "DISPUTE_CREATED_WEBHOOK",
+        "DISPUTE_UPDATED_WEBHOOK",
+        "DISPUTE_CLOSED_WEBHOOK",
+        "CHARGEBACK_WEBHOOK",
+        "CHARGEBACK_CREATED_WEBHOOK",
+    }:
         refund_data = data.get("refund") or {}
         dispute_data = data.get("dispute") or {}
         refund_order_id = order_id or refund_data.get("order_id") or dispute_data.get("order_id")
         refund_status = str(refund_data.get("refund_status") or dispute_data.get("dispute_status") or "").upper()
+        decided_lost_dispute_statuses = {
+            "LOST",
+            "MERCHANT_LOST",
+            "CLOSED_LOST",
+            "CLOSED_CUSTOMER_FAVOR",
+            "CUSTOMER_WON",
+            "CHARGEBACK_LOST",
+            "RESOLVED_CUSTOMER_FAVOR",
+            "ACCEPTED",
+        }
         should_revoke = (
             refund_status in {"SUCCESS", "PROCESSED", "COMPLETED"}
             if event_type == "REFUND_STATUS_WEBHOOK"
-            else refund_status not in {"WON", "MERCHANT_WON", "CLOSED_MERCHANT_FAVOR"}
+            else refund_status in decided_lost_dispute_statuses
         )
         if should_revoke and isinstance(refund_order_id, str) and refund_order_id:
             created_for_refund = created_order or get_billing_event_payload(refund_order_id) or {}

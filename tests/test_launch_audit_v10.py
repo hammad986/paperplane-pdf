@@ -365,11 +365,11 @@ def test_retention_copy_matches_configurable_job_ttl_and_saved_browser_work():
     copy = (root / "web" / "index.html").read_text(encoding="utf-8")
     source = (root / "config.py").read_text(encoding="utf-8")
     example = (root / ".env.example").read_text(encoding="utf-8")
-    assert "configured retention period (2 hours by default)" in copy
+    assert "configured retention period (24 hours by default)" in copy
     assert "until you clear it" in copy
-    assert "JOB_TTL_SECONDS = int(os.getenv(\"PAPERPLANE_JOB_TTL_SECONDS\", 2 * 60 * 60))" in source
-    assert "PAPERPLANE_JOB_TTL_SECONDS=7200" in example
-    assert "Automatically deleted within 24 hours" not in copy
+    assert "JOB_TTL_SECONDS = int(os.getenv(\"PAPERPLANE_JOB_TTL_SECONDS\", 24 * 60 * 60))" in source
+    assert "PAPERPLANE_JOB_TTL_SECONDS=86400" in example
+    assert "2 hours by default" not in copy
 
 
 def test_sanitize_endpoint_returns_output_and_accurate_removal_summary():

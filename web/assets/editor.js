@@ -1855,7 +1855,11 @@ class PaperplaneEditorController {
       this.history.record('Clear page', () => this.editorState.clearPage(p));
     }
     if (this.canvas) {
-      this.canvas.redraw();
+      if (this.canvas._currentPage !== p) {
+        this.canvas.setPage(p);
+      } else {
+        this.canvas.redraw();
+      }
     }
     document.querySelectorAll('.pdf-draw-canvas, #pdf-draw-canvas').forEach(cv => {
       if (this.canvas?._editCanvas && cv === this.canvas._editCanvas) return;

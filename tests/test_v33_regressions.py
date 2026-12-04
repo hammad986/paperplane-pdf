@@ -208,7 +208,7 @@ def test_v33_frontend_contracts_and_cache_versions():
     assert "selectedOldPages" in org_js
     assert "applyInsertion(!isAfter)" in org_js
     assert "window.confirmAction" in org_js
-    assert "timeoutMs: 420000" in opt_js
+    assert "timeoutMs: 600000" in opt_js
     assert "this.canvas?.redraw?.()" in ed_js
     assert "_edited.pdf" in ed_js
     assert "checkServerQuotaForUpload" in app_js
@@ -217,8 +217,30 @@ def test_v33_frontend_contracts_and_cache_versions():
     assert "translation-retry-btn" in app_js
     assert "service-status-live-detail" in app_js
     assert ".studio-canvas-area { padding-bottom: calc(196px" in styles
-    assert "const CACHE_NAME = 'paperplane-shell-v269';" in sw_js
+    assert "const CACHE_NAME = 'paperplane-shell-v270';" in sw_js
     assert "'/assets/pdf_runtime.js?v=33'" in sw_js
-    assert 'href="/assets/styles.css?v=112"' in index_html
+    assert 'href="/assets/styles.css?v=113"' in index_html
     assert 'src="/assets/pdf_runtime.js?v=33"' in index_html
-    assert 'src="/assets/app.js?v=265"' in index_html
+    assert 'src="/assets/app.js?v=266"' in index_html
+
+
+def test_id514_expired_job_files_are_deleted_after_24h_ttl(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "JOBS", tmp_path)
+    job_id, _ = persistence.create_job("merge", None, server.config.JOB_TTL_SECONDS)
+    job_dir = tmp_path / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    input_file = job_dir / "input.pdf"
+    output_file = job_dir / "output.pdf"
+    input_file.write_bytes(b"%PDF-1.4\n%expired-input\n")
+    output_file.write_bytes(b"%PDF-1.4\n%expired-output\n")
+    persistence.update_job(job_id, status="completed", output_path=str(output_file))
+
+    with persistence.connect() as conn:
+        conn.execute("UPDATE jobs SET expires_at = ? WHERE id = ?", (time.time() - 5.0, job_id))
+        conn.commit()
+
+    result = server.cleanup_expired_jobs()
+    assert result["purged_directories"] >= 1
+    assert not job_dir.exists()
+    assert not input_file.exists()
+    assert not output_file.exists()

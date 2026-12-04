@@ -625,7 +625,7 @@ def test_global_ui_readiness_seo_dark_light_contrast_and_admin_select():
     assert 'name="twitter:image"' in html and "/assets/app-512.png" in html
     assert "One-time UPI payment" not in html
     assert "international Visa &amp; Mastercard accepted" in html
-    assert 'href="/assets/styles.css?v=112"' in html
+    assert 'href="/assets/styles.css?v=113"' in html
 
     styles = (ROOT / "web" / "assets" / "styles.css").read_text(encoding="utf-8")
     assert "body.light-mode .payment-method-badge {" in styles
@@ -637,8 +637,8 @@ def test_global_ui_readiness_seo_dark_light_contrast_and_admin_select():
     admin_html = client.get("/admin").text
     assert ".table-container select {" in admin_html
     sw_js = (ROOT / "web" / "assets" / "service-worker.js").read_text(encoding="utf-8")
-    assert "paperplane-shell-v269" in sw_js
-    assert "'/assets/styles.css?v=112'" in sw_js
+    assert "paperplane-shell-v270" in sw_js
+    assert "'/assets/styles.css?v=113'" in sw_js
 
 
 def test_v37_post_audit_fixes_cloud_multiworker_cashfree_phone_and_ai_429_chain(tmp_path, monkeypatch):

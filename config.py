@@ -27,10 +27,10 @@ DATABASE = DATA_DIR / "paperplane.sqlite3"
 MAX_FILE_SIZE = int(os.getenv("PAPERPLANE_MAX_FILE_SIZE", 500 * 1024 * 1024))
 import secrets
 
-# Ephemeral storage lifecycle: 2 hours (7,200 seconds) by default.
-# Deployments can raise this through PAPERPLANE_JOB_TTL_SECONDS when longer
-# download windows are required.
-JOB_TTL_SECONDS = int(os.getenv("PAPERPLANE_JOB_TTL_SECONDS", 2 * 60 * 60))
+# Ephemeral storage lifecycle: 24 hours (86,400 seconds) by default.
+# Deployments can override this through PAPERPLANE_JOB_TTL_SECONDS when shorter
+# or longer download windows are required.
+JOB_TTL_SECONDS = int(os.getenv("PAPERPLANE_JOB_TTL_SECONDS", 24 * 60 * 60))
 CLEANUP_INTERVAL_SECONDS = max(
     60,
     int(os.getenv("PAPERPLANE_CLEANUP_INTERVAL_SECONDS", 15 * 60)),

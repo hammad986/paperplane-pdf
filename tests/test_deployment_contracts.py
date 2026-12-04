@@ -28,8 +28,8 @@ def test_deployment_guide_retention_and_health_example_match_runtime_contract():
         "status", "service", "version", "auth_required", "workers",
         "max_file_size_mb", "job_ttl_hours",
     }
-    assert "PAPERPLANE_JOB_TTL_SECONDS=7200" in guide
-    assert "PAPERPLANE_JOB_TTL_SECONDS=86400" not in guide
+    assert "PAPERPLANE_JOB_TTL_SECONDS=86400" in guide
+    assert "PAPERPLANE_JOB_TTL_SECONDS=7200" not in guide
 
 
 def test_docker_and_nginx_production_contracts():
