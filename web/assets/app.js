@@ -3461,16 +3461,16 @@ async function checkAuthStatus({ explicitAuthTransition = false, fromOtherTab = 
       renderAuthShell({ authenticated: false, usage_today: state.dailyUsage || 0 });
     }
     document.body.classList.remove('auth-pending', 'auth-restoring');
-  }, 1500);
+  }, 2500);
   try {
     let meResult;
     let billingResult;
     const fetchAuthState = () => Promise.allSettled([
       paperplaneNativeFetch('/api/auth/me', {
-        credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(3500)
+        credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(5000)
       }),
       paperplaneNativeFetch('/api/billing/status', {
-        credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(3500)
+        credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(5000)
       })
     ]);
     [meResult, billingResult] = await fetchAuthState();

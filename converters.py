@@ -958,22 +958,36 @@ _RAW_HTML_LITERAL_NET_URL_RE = re.compile(
 )
 
 
+_INERT_XML_NAMESPACE_URLS = frozenset({
+    "http://www.w3.org/2000/svg",
+    "https://www.w3.org/2000/svg",
+    "http://www.w3.org/1999/xhtml",
+    "https://www.w3.org/1999/xhtml",
+    "http://www.w3.org/1999/xlink",
+    "https://www.w3.org/1999/xlink",
+    "http://www.w3.org/xml/1998/namespace",
+    "https://www.w3.org/xml/1998/namespace",
+})
+
+
 def _validate_raw_html_ssrf(raw_html: str) -> str:
     """Validate all embedded network references in raw HTML and return strict Chrome host resolver rules (ID 573)."""
     text = str(raw_html or "")
-    candidates: list[str] = []
+    candidates: list[tuple[str, bool]] = []
     for match in _RAW_HTML_ATTR_URL_RE.finditer(text):
         for group in match.groups():
             if group:
-                candidates.append(group.strip())
+                candidates.append((group.strip(), True))
     for match in _RAW_HTML_LITERAL_NET_URL_RE.finditer(text):
-        candidates.append(match.group(0).strip())
+        candidates.append((match.group(0).strip(), False))
 
     pinned_entries: list[str] = []
     seen_hosts: set[str] = set()
-    for raw_url in candidates:
+    for raw_url, from_attr in candidates:
         lowered = raw_url.lower()
         if lowered.startswith(("data:", "blob:", "mailto:", "tel:", "about:", "#")):
+            continue
+        if not from_attr and lowered.rstrip("/") in _INERT_XML_NAMESPACE_URLS:
             continue
         if lowered.startswith("//"):
             normalized = "https:" + raw_url
@@ -986,8 +1000,12 @@ def _validate_raw_html_ssrf(raw_html: str) -> str:
 
         safe, reason = is_safe_url(normalized)
         if not safe:
-            if any(k in reason.lower() for k in ("forbidden", "private/internal", "metadata")):
+            lowered_reason = reason.lower()
+            if any(k in lowered_reason for k in ("forbidden", "private/internal", "metadata")):
                 raise ValueError("This address is not allowed (private or internal network). Enter a public HTTP or HTTPS URL.")
+            if "could not resolve hostname" in lowered_reason:
+                # Leave unresolvable references unpinned so Chrome's trailing MAP * ~NOTFOUND blocks them cleanly.
+                continue
             raise ValueError(f"Security Guard: {reason}")
         parsed = urllib.parse.urlsplit(normalized)
         host = (parsed.hostname or "").strip().lower()
@@ -998,6 +1016,8 @@ def _validate_raw_html_ssrf(raw_html: str) -> str:
             lowered_err = str(err).lower()
             if any(k in lowered_err for k in ("forbidden", "private/internal", "metadata")):
                 raise ValueError("This address is not allowed (private or internal network). Enter a public HTTP or HTTPS URL.") from err
+            if "could not resolve hostname" in lowered_err:
+                continue
             raise
         if host and pinned_ips and host not in seen_hosts:
             seen_hosts.add(host)

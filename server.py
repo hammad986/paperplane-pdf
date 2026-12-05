@@ -3701,6 +3701,8 @@ def translation_failure_response(error: RuntimeError) -> tuple[int, str, dict[st
         return 504, "The translation provider timed out or could not be reached. Please retry later.", {"Retry-After": "5"}
     if "invalid structured response" in message.lower():
         return 502, "The translation provider returned an invalid response. Please retry later.", {"Retry-After": "5"}
+    if "no selectable text was found" in message.lower():
+        return 422, message, {}
     if "no text was translated" in message.lower():
         return 422, "No text was translated. No translated PDF was produced.", {}
     if "minimum 50%" in message.lower() and re.search(
@@ -4653,6 +4655,7 @@ def get_current_user_profile(request: Request, user_id: str | None = Depends(cur
         "remaining_today": "Unlimited" if is_pro else max(0, FREE_TIER_DAILY_LIMIT - usage),
         "pricing": all_pricing,
         "plan_limits": plan_limits,
+        "billing_gateway_active": _cashfree_checkout_issue() is None,
     }
 
 
@@ -5714,7 +5717,7 @@ async def ai_chat_stream(
                     break
                 safe_limit = max(0, len(pending_output) - identity_guard_buffer)
                 safe_len = max(pending_output.rfind(" ", 0, safe_limit), pending_output.rfind("\n", 0, safe_limit), pending_output.rfind("\t", 0, safe_limit))
-                if safe_len:
+                if safe_len >= 0:
                     yield frame("token", text=pending_output[:safe_len + 1])
                     pending_output = pending_output[safe_len + 1:]
             if pending_output:
@@ -5785,10 +5788,14 @@ async def ai_summarize(
         status = 422 if str(ve).startswith("Executive Brief accepts") else 503
         raise HTTPException(status_code=status, detail=str(ve)) from ve
     except RuntimeError as re:
+        if ai_engine.is_ai_busy_error(re):
+            raise HTTPException(status_code=503, detail=ai_engine.AI_BUSY_MESSAGE, headers={"Retry-After": "15"}) from re
         raise HTTPException(status_code=502, detail=str(re))
     except HTTPException:
         raise
     except Exception as err:
+        if ai_engine.is_ai_busy_error(err):
+            raise HTTPException(status_code=503, detail=ai_engine.AI_BUSY_MESSAGE, headers={"Retry-After": "15"}) from err
         logging.getLogger("paperplane").error("AI summarize failed: %s", err)
         raise HTTPException(status_code=502, detail="AI request failed, please try again")
     finally:
@@ -5816,6 +5823,8 @@ async def ai_extract(
     except (fitz.FileDataError, fitz.EmptyFileError) as error:
         raise HTTPException(422, "This PDF is damaged or empty.") from error
     except Exception as err:
+        if ai_engine.is_ai_busy_error(err):
+            raise HTTPException(status_code=503, detail=ai_engine.AI_BUSY_MESSAGE, headers={"Retry-After": "15"}) from err
         logging.getLogger("paperplane").warning("Smart Metadata failed (%s)", type(err).__name__)
         raise HTTPException(502, "Smart Metadata could not read this PDF. Please try again.") from err
     finally:
@@ -7226,6 +7235,88 @@ def studio_conversion_capabilities():
     return JSONResponse(converters.get_conversion_capabilities())
 
 
+_STUDIO_TO_PDF_CONVERTERS = {
+    ".docx": converters.word_to_pdf,
+    ".doc": converters.word_to_pdf,
+    ".xlsx": converters.excel_to_pdf,
+    ".xls": converters.excel_to_pdf,
+    ".pptx": converters.powerpoint_to_pdf,
+    ".ppt": converters.powerpoint_to_pdf,
+    ".md": converters.markdown_to_pdf,
+    ".markdown": converters.markdown_to_pdf,
+    ".txt": converters.text_to_pdf,
+}
+
+
+def _run_studio_conversion_sync(
+    in_path: Path,
+    in_suffix: str,
+    out_path: Path,
+    fmt: str,
+    opts: dict[str, Any],
+) -> tuple[Path, str, dict[str, Any], bytes]:
+    """Execute synchronous Studio file conversion cleanly outside the async event loop."""
+    if fmt == "pdf":
+        if in_suffix in (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".tif"):
+            converters.images_to_pdf(
+                [in_path], out_path,
+                page_size=opts.get("page_size", "a4"),
+                orientation=opts.get("orientation", "auto"),
+                margin_pt=float(opts.get("margin", 0.0)),
+                fit_mode=opts.get("fit_mode", "fit"),
+            )
+        elif in_suffix in (".html", ".htm"):
+            converters.html_to_pdf(in_path.read_text(encoding="utf-8", errors="replace"), out_path, is_url=False)
+        elif in_suffix in _STUDIO_TO_PDF_CONVERTERS:
+            _STUDIO_TO_PDF_CONVERTERS[in_suffix](in_path, out_path)
+        else:
+            raise HTTPException(400, f"Unsupported source format '{in_suffix}' for PDF conversion.")
+    elif fmt in ("docx", "word"):
+        converters.pdf_to_word(in_path, out_path, pages=opts.get("pages", "all"))
+    elif fmt in ("xlsx", "excel"):
+        converters.pdf_to_excel(in_path, out_path, pages=opts.get("pages", "all"))
+    elif fmt in ("pptx", "powerpoint"):
+        converters.pdf_to_powerpoint(in_path, out_path, pages=opts.get("pages", "all"), mode=opts.get("mode", "visual"))
+    elif fmt in ("jpg", "jpeg", "png", "webp"):
+        dpi = int(opts.get("dpi", 150))
+        quality = int(opts.get("quality", 85))
+        out_path = converters.pdf_to_images(in_path, out_path, fmt=fmt, dpi=dpi, pages=opts.get("pages", "all"), quality=quality)
+    elif fmt in ("txt", "text"):
+        converters.pdf_to_text(in_path, out_path, pages=opts.get("pages", "all"))
+    elif fmt in ("md", "markdown"):
+        converters.pdf_to_markdown(in_path, out_path, pages=opts.get("pages", "all"))
+    elif fmt == "html":
+        converters.pdf_to_html(in_path, out_path, pages=opts.get("pages", "all"))
+    elif fmt == "pdfa":
+        converters.pdf_to_pdfa(in_path, out_path, conformance=str(opts.get("conformance") or "1b"))
+        fmt = "pdf"
+    else:
+        raise HTTPException(400, f"Unsupported conversion target format: '{fmt}'.")
+
+    val_report = converters.validate_conversion_output(out_path, expected_format=out_path.suffix.lstrip("."))
+    return out_path, fmt, val_report, out_path.read_bytes()
+
+
+def _run_images_to_pdf_sync(
+    saved_paths: list[Path],
+    out_pdf: Path,
+    page_size: str,
+    orientation: str,
+    margin: float,
+    fit_mode: str,
+) -> tuple[dict[str, Any], bytes]:
+    """Execute batch image-to-PDF conversion and output read outside the async event loop."""
+    converters.images_to_pdf(
+        saved_paths, out_pdf,
+        page_size=page_size,
+        orientation=orientation,
+        margin_pt=margin,
+        fit_mode=fit_mode,
+    )
+    val_report = converters.validate_conversion_output(out_pdf, "pdf")
+    return val_report, out_pdf.read_bytes()
+
+
 @app.post("/api/studio/convert")
 @app.post("/api/conversions")
 async def studio_convert(
@@ -7275,56 +7366,9 @@ async def studio_convert(
         out_path = temp_dir / f"{in_stem}_converted{out_ext}"
 
         start_t = time.time()
-
-        if fmt == "pdf":
-            # TO PDF
-            if in_suffix in (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".tif"):
-                converters.images_to_pdf(
-                    [in_path], out_path,
-                    page_size=opts.get("page_size", "a4"),
-                    orientation=opts.get("orientation", "auto"),
-                    margin_pt=float(opts.get("margin", 0.0)),
-                    fit_mode=opts.get("fit_mode", "fit")
-                )
-            elif in_suffix in (".docx", ".doc"):
-                converters.word_to_pdf(in_path, out_path)
-            elif in_suffix in (".xlsx", ".xls"):
-                converters.excel_to_pdf(in_path, out_path)
-            elif in_suffix in (".pptx", ".ppt"):
-                converters.powerpoint_to_pdf(in_path, out_path)
-            elif in_suffix in (".md", ".markdown"):
-                converters.markdown_to_pdf(in_path, out_path)
-            elif in_suffix in (".html", ".htm"):
-                converters.html_to_pdf(in_path.read_text(encoding="utf-8", errors="replace"), out_path, is_url=False)
-            elif in_suffix == ".txt":
-                converters.text_to_pdf(in_path, out_path)
-            else:
-                raise HTTPException(400, f"Unsupported source format '{in_suffix}' for PDF conversion.")
-
-        elif fmt in ("docx", "word"):
-            converters.pdf_to_word(in_path, out_path, pages=opts.get("pages", "all"))
-        elif fmt in ("xlsx", "excel"):
-            converters.pdf_to_excel(in_path, out_path, pages=opts.get("pages", "all"))
-        elif fmt in ("pptx", "powerpoint"):
-            converters.pdf_to_powerpoint(in_path, out_path, pages=opts.get("pages", "all"), mode=opts.get("mode", "visual"))
-        elif fmt in ("jpg", "jpeg", "png", "webp"):
-            dpi = int(opts.get("dpi", 150))
-            quality = int(opts.get("quality", 85))
-            pages = opts.get("pages", "all")
-            out_path = converters.pdf_to_images(in_path, out_path, fmt=fmt, dpi=dpi, pages=pages, quality=quality)
-        elif fmt in ("txt", "text"):
-            converters.pdf_to_text(in_path, out_path, pages=opts.get("pages", "all"))
-        elif fmt in ("md", "markdown"):
-            converters.pdf_to_markdown(in_path, out_path, pages=opts.get("pages", "all"))
-        elif fmt == "html":
-            converters.pdf_to_html(in_path, out_path, pages=opts.get("pages", "all"))
-        elif fmt == "pdfa":
-            converters.pdf_to_pdfa(in_path, out_path, conformance=str(opts.get("conformance") or "1b"))
-            fmt = "pdf"
-        else:
-            raise HTTPException(400, f"Unsupported conversion target format: '{fmt}'.")
-
-        val_report = converters.validate_conversion_output(out_path, expected_format=out_path.suffix.lstrip("."))
+        out_path, fmt, val_report, content_bytes = await asyncio.to_thread(
+            _run_studio_conversion_sync, in_path, in_suffix, out_path, fmt, opts
+        )
         elapsed = round(time.time() - start_t, 2)
 
         media_type = MEDIA_TYPES.get(out_path.suffix.lstrip("."), "application/octet-stream")
@@ -7339,7 +7383,7 @@ async def studio_convert(
         }
 
         return StreamingResponse(
-            io.BytesIO(out_path.read_bytes()),
+            io.BytesIO(content_bytes),
             media_type=media_type,
             headers=headers
         )
@@ -7384,15 +7428,15 @@ async def studio_images_to_pdf(
             raise HTTPException(400, "All uploaded image files were empty.")
 
         out_pdf = temp_dir / "images_combined.pdf"
-        converters.images_to_pdf(
-            saved_paths, out_pdf,
-            page_size=page_size,
-            orientation=orientation,
-            margin_pt=margin,
-            fit_mode=fit_mode
+        val_report, pdf_bytes = await asyncio.to_thread(
+            _run_images_to_pdf_sync,
+            saved_paths,
+            out_pdf,
+            page_size,
+            orientation,
+            margin,
+            fit_mode,
         )
-
-        val_report = converters.validate_conversion_output(out_pdf, "pdf")
 
         headers = {
             **_studio_download_headers(files[0] if files else "images", "combined"),
@@ -7401,7 +7445,7 @@ async def studio_images_to_pdf(
         }
 
         return StreamingResponse(
-            io.BytesIO(out_pdf.read_bytes()),
+            io.BytesIO(pdf_bytes),
             media_type="application/pdf",
             headers=headers
         )
@@ -9235,8 +9279,10 @@ async def create_v1_job(
             safe_name = Path(orig_name).name
             dest = job_dir / f"{uuid.uuid4().hex}_{safe_name}"
             shutil.move(str(staged_path), str(dest))
-            validate_upload(dest, expected)
+            validate_upload(dest, expected, operation)
             saved_paths.append(dest)
+        if operation in {"translate", "summarize", "ai_extract", "ai_chat"} and saved_paths:
+            enforce_ai_document_page_limit(saved_paths[0])
 
         executor.submit(run_job, job_id, operation, saved_paths, parsed_options, user_id)
         return JSONResponse(
@@ -9252,6 +9298,11 @@ async def create_v1_job(
             status_code=202,
             headers=_dev_rate_limit_headers(usage)
         )
+    except HTTPException as http_err:
+        refund_developer_quota(user_id, is_ai=is_ai)
+        update_job(job_id, status="failed", error=str(http_err.detail))
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
     except Exception as upload_err:
         refund_developer_quota(user_id, is_ai=is_ai)
         update_job(job_id, status="failed", error=str(upload_err))
@@ -9377,26 +9428,46 @@ def revoke_key_endpoint(
 
 
 # Direct AI Endpoints for Developers
+async def _execute_v1_ai_pdf_request(
+    file: UploadFile,
+    user_id: str,
+    worker: Callable[[Path], Any],
+) -> JSONResponse:
+    """Validate, enforce page cap & developer quota, and run blocking AI inference in a worker thread."""
+    temp_dir = Path(tempfile.mkdtemp(prefix="paperplane-upload-"))
+    tmp_path = temp_dir / "input.pdf"
+    try:
+        file_size = await save_upload_spooled_async(file, tmp_path, max_bytes=upload_limit_bytes_for_user(user_id))
+        enforce_ai_document_page_limit(tmp_path)
+        allowed, quota_err, usage = check_and_consume_developer_quota(
+            user_id, is_ai=True, file_size_bytes=file_size
+        )
+        if not allowed:
+            raise HTTPException(429, detail=quota_err, headers=_dev_rate_limit_headers(usage))
+        try:
+            payload = await asyncio.to_thread(worker, tmp_path)
+        except Exception as err:
+            if ai_engine.is_ai_busy_error(err):
+                raise HTTPException(
+                    503,
+                    detail=ai_engine.AI_BUSY_MESSAGE,
+                    headers={"Retry-After": "15", **_dev_rate_limit_headers(usage)},
+                ) from err
+            raise
+        return JSONResponse(payload, headers=_dev_rate_limit_headers(usage))
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
 @app.post("/api/v1/ai/summarize", tags=["Developer AI"])
 async def api_v1_ai_summarize(
     file: UploadFile = File(...),
     user_id: str = Depends(require_developer_key)
 ):
     """Summarizes an uploaded PDF using document-grounded AI inference."""
-    temp_dir = Path(tempfile.mkdtemp(prefix="paperplane-upload-"))
-    tmp_path = temp_dir / "input.pdf"
-
-    try:
-        file_size = await save_upload_spooled_async(file, tmp_path, max_bytes=upload_limit_bytes_for_user(user_id))
-        allowed, quota_err, usage = check_and_consume_developer_quota(
-            user_id, is_ai=True, file_size_bytes=file_size
-        )
-        if not allowed:
-            raise HTTPException(429, detail=quota_err, headers=_dev_rate_limit_headers(usage))
-        summary_text = ai_engine.summarize_pdf(tmp_path)
-        return JSONResponse({"summary": summary_text}, headers=_dev_rate_limit_headers(usage))
-    finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
+    return await _execute_v1_ai_pdf_request(
+        file, user_id, lambda path: {"summary": ai_engine.summarize_pdf(path)}
+    )
 
 
 @app.post("/api/v1/ai/extract", tags=["Developer AI"])
@@ -9406,20 +9477,9 @@ async def api_v1_ai_extract(
     user_id: str = Depends(require_developer_key)
 ):
     """Extracts structured entities from an uploaded PDF using AI inference."""
-    temp_dir = Path(tempfile.mkdtemp(prefix="paperplane-upload-"))
-    tmp_path = temp_dir / "input.pdf"
-
-    try:
-        file_size = await save_upload_spooled_async(file, tmp_path, max_bytes=upload_limit_bytes_for_user(user_id))
-        allowed, quota_err, usage = check_and_consume_developer_quota(
-            user_id, is_ai=True, file_size_bytes=file_size
-        )
-        if not allowed:
-            raise HTTPException(429, detail=quota_err, headers=_dev_rate_limit_headers(usage))
-        extracted = ai_engine.extract_metadata_entities(tmp_path, doc_type=doc_type)
-        return JSONResponse(extracted, headers=_dev_rate_limit_headers(usage))
-    finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
+    return await _execute_v1_ai_pdf_request(
+        file, user_id, lambda path: ai_engine.extract_metadata_entities(path, doc_type=doc_type)
+    )
 
 
 def _remove_ai_identity_fields(value: Any) -> Any:
@@ -9443,20 +9503,9 @@ async def api_v1_ai_chat(
     user_id: str = Depends(require_developer_key)
 ):
     """Answers questions grounded in the content of the uploaded PDF with page citations."""
-    temp_dir = Path(tempfile.mkdtemp(prefix="paperplane-upload-"))
-    tmp_path = temp_dir / "input.pdf"
-
-    try:
-        file_size = await save_upload_spooled_async(file, tmp_path, max_bytes=upload_limit_bytes_for_user(user_id))
-        allowed, quota_err, usage = check_and_consume_developer_quota(
-            user_id, is_ai=True, file_size_bytes=file_size
-        )
-        if not allowed:
-            raise HTTPException(429, detail=quota_err, headers=_dev_rate_limit_headers(usage))
-        chat_result = ai_engine.chat_with_pdf(tmp_path, question)
-        return JSONResponse(_remove_ai_identity_fields(chat_result), headers=_dev_rate_limit_headers(usage))
-    finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
+    return await _execute_v1_ai_pdf_request(
+        file, user_id, lambda path: _remove_ai_identity_fields(ai_engine.chat_with_pdf(path, question))
+    )
 
 
 @app.get("/api/v1/ai/test-connection", tags=["Developer AI"])

@@ -4205,6 +4205,14 @@ def _translate_pdf_layout_impl(
                     block_rotations.append(rotations_by_bounds.get(bounds_key, 0))
                     block_styles.append(styles_by_bounds.get(bounds_key, ("#19202a", 10.0)))
 
+        if not blocks:
+            report_data["translation_status"] = "failed"
+            report_data["fallback_used"] = True
+            report_data["warnings"].append("No selectable text was found in this PDF.")
+            raise RuntimeError(
+                "No selectable text was found in this PDF (for example, a scanned or image-only document). Run OCR PDF first, then translate."
+            )
+
         segments: list[tuple[int, str]] = []
         block_segments: list[list[tuple[int, str]]] = []
         segment_ids_by_text: dict[str, int] = {}
@@ -4231,6 +4239,13 @@ def _translate_pdf_layout_impl(
             batches = _build_translation_batches(segments, max_segments=16, max_characters=3800)
         else:
             batches = _build_translation_batches(segments)
+        if not segments or not batches:
+            report_data["translation_status"] = "failed"
+            report_data["fallback_used"] = True
+            report_data["warnings"].append("No selectable text was found in this PDF.")
+            raise RuntimeError(
+                "No selectable text was found in this PDF (for example, a scanned or image-only document). Run OCR PDF first, then translate."
+            )
         is_live_translation = (
             call_llm is _ORIGINAL_CALL_LLM
             and _translate_text_batch is _ORIGINAL_TRANSLATE_TEXT_BATCH

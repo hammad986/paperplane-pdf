@@ -674,3 +674,168 @@ def test_v38_bluesminds_429_distinguishes_rpm_from_burst_and_script_font_css_fil
     assert "PaperplaneJapanese" not in css_default
     css_all = ai_engine._translation_font_face_css()
     assert "PaperplaneDevanagari" in css_all
+
+
+def test_post_v38_raw_html_unresolvable_links_and_svg_xmlns_allowed_while_ssrf_blocked(tmp_path, monkeypatch):
+    raw_html = (
+        '<html><body><svg xmlns="http://www.w3.org/2000/svg"><circle cx="5" cy="5" r="4"/></svg>'
+        '<a href="https://not-a-real-domain-99999.invalid/report">Report</a>'
+        '<p>Reference: https://offline-example-88888.invalid</p></body></html>'
+    )
+    out_pdf = tmp_path / "html_links.pdf"
+    captured: dict = {}
+
+    monkeypatch.setattr(converters, "find_chrome_executable", lambda: "/usr/bin/chromium")
+
+    def fake_chrome(_chrome, _html_text, target_pdf, **kwargs):
+        captured.update(kwargs)
+        _make_sample_pdf(target_pdf, ["Rendered Invoice"])
+        return target_pdf
+
+    monkeypatch.setattr(converters, "_run_chrome_html_file_to_pdf", fake_chrome)
+    assert converters.html_to_pdf(raw_html, out_pdf, is_url=False) == out_pdf
+    assert captured.get("disable_js") is True
+    assert captured.get("host_resolver_rules") == "MAP * ~NOTFOUND"
+
+    # Private network links anywhere in raw HTML must still be rejected before Chrome runs.
+    with pytest.raises(ValueError, match="not allowed|private|internal"):
+        converters.html_to_pdf('<html><body><p>http://127.0.0.1:8080/internal</p></body></html>', out_pdf, is_url=False)
+
+
+def test_post_v38_scanned_pdf_translate_returns_422_ocr_guidance(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    import ai_engine
+
+    scan_pdf = tmp_path / "image_only.pdf"
+    doc = fitz.open()
+    page = doc.new_page()
+    page.draw_rect(fitz.Rect(40, 40, 200, 200), fill=(0.5, 0.5, 0.5))
+    doc.save(str(scan_pdf))
+    doc.close()
+
+    report: dict = {}
+    with pytest.raises(RuntimeError, match="No selectable text was found.*OCR"):
+        ai_engine.translate_pdf_layout(scan_pdf, tmp_path / "out.pdf", target_lang="es", report=report)
+    assert report["translation_status"] == "failed"
+
+    monkeypatch.setattr(server, "translation_ai_available", lambda: True)
+    client = TestClient(server.app)
+    with scan_pdf.open("rb") as handle:
+        resp = client.post(
+            "/api/ai/translate",
+            data={"target_language": "es"},
+            files={"file": (scan_pdf.name, handle, "application/pdf")},
+        )
+    assert resp.status_code == 422
+    assert "OCR" in resp.json()["detail"]
+
+
+def test_post_v38_ai_busy_errors_and_v1_page_limits_and_me_billing_flag(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    import ai_engine
+    import persistence
+
+    one_page_pdf = tmp_path / "one_page.pdf"
+    two_page_pdf = tmp_path / "two_pages.pdf"
+    _make_sample_pdf(one_page_pdf, ["Page 1 invoice total $50"], pages=1)
+    _make_sample_pdf(two_page_pdf, ["Page content line"], pages=2)
+
+    client = TestClient(server.app)
+
+    # 1. /api/ai/summarize & /api/ai/extract map busy provider errors cleanly to HTTP 503 + Retry-After
+    monkeypatch.setattr(ai_engine, "summarize_pdf", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError(ai_engine.AI_BUSY_MESSAGE)))
+    monkeypatch.setattr(ai_engine, "extract_metadata_entities", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError(ai_engine.AI_BUSY_MESSAGE)))
+    with one_page_pdf.open("rb") as handle:
+        sum_resp = client.post("/api/ai/summarize", files={"file": (one_page_pdf.name, handle, "application/pdf")})
+    assert sum_resp.status_code == 503
+    assert sum_resp.headers.get("retry-after") == "15"
+    with one_page_pdf.open("rb") as handle:
+        ext_resp = client.post("/api/ai/extract", files={"file": (one_page_pdf.name, handle, "application/pdf")})
+    assert ext_resp.status_code == 503
+    assert ext_resp.headers.get("retry-after") == "15"
+
+    # 2. /api/auth/me exposes billing_gateway_active for signed-in users
+    email = f"me_flag_{secrets.token_hex(6)}@example.invalid"
+    uid = persistence.create_user(email, secrets.token_urlsafe(16))
+    token = persistence.create_session_for_user(uid)["token"]
+    persistence.set_user_tier(uid, "cyber_cafe", expires_at=time.time() + 30 * 86400)
+    me_resp = client.get("/api/auth/me", cookies={"paperplane_token": token})
+    assert me_resp.status_code == 200
+    assert "billing_gateway_active" in me_resp.json()
+
+    # 3. Developer API /api/v1/ai/* and /api/v1/jobs enforce AI document page limit before spending quota
+    _, raw_key = persistence.create_api_key(uid, name="Limit Test Key")
+    monkeypatch.setattr(server, "AI_DOCUMENT_PAGE_LIMIT", 1)
+    monkeypatch.setattr(ai_engine, "SUMMARY_PAGE_LIMIT", 1)
+    with two_page_pdf.open("rb") as handle:
+        v1_ai_resp = client.post(
+            "/api/v1/ai/summarize",
+            headers={"Authorization": f"Bearer {raw_key}"},
+            files={"file": (two_page_pdf.name, handle, "application/pdf")},
+        )
+    assert v1_ai_resp.status_code == 422
+    assert "1 pages" in str(v1_ai_resp.json().get("detail"))
+
+    with two_page_pdf.open("rb") as handle:
+        v1_job_resp = client.post(
+            "/api/v1/jobs",
+            headers={"Authorization": f"Bearer {raw_key}"},
+            data={"operation": "ai_extract"},
+            files={"files": (two_page_pdf.name, handle, "application/pdf")},
+        )
+    assert v1_job_resp.status_code == 422
+    assert "1 pages" in str(v1_job_resp.json().get("detail"))
+    # Quota should remain 0 after rejected over-limit /api/v1 uploads, then /api/v1/ai/summarize returns 503 on busy provider
+    usage = persistence.get_developer_api_usage(uid)
+    assert usage["ai_used"] == 0
+    assert usage["calls_used"] == 0
+
+    with one_page_pdf.open("rb") as handle:
+        v1_busy_resp = client.post(
+            "/api/v1/ai/summarize",
+            headers={"Authorization": f"Bearer {raw_key}"},
+            files={"file": (one_page_pdf.name, handle, "application/pdf")},
+        )
+    assert v1_busy_resp.status_code == 503
+    assert v1_busy_resp.headers.get("retry-after") == "15"
+
+
+def test_post_v38_chat_stream_emits_no_empty_tokens_and_studio_convert_uses_thread(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    import ai_engine
+
+    monkeypatch.setattr(ai_engine, "AI_KILL_SWITCH", False)
+    monkeypatch.setattr(ai_engine, "_current_bluesminds_api_key", lambda: "configured-test-key")
+    monkeypatch.setattr(ai_engine, "stream_bluesminds", lambda *_a, **_kw: iter(["Hello", " world", " from", " Paperplane."]))
+    client = TestClient(server.app)
+
+    stream_resp = client.post("/api/ai/chat/stream", data={"question": "Say hello."})
+    assert stream_resp.status_code == 200
+    lines = stream_resp.text.splitlines()
+    tokens = [
+        json.loads(lines[i + 1][6:])["text"]
+        for i in range(len(lines) - 1)
+        if lines[i].strip() == "event: token" and lines[i + 1].startswith("data: ")
+    ]
+    assert tokens and all(tok != "" for tok in tokens)
+
+    called_in_thread: list[str] = []
+    orig_to_thread = server.asyncio.to_thread
+
+    async def spy_to_thread(fn, *args, **kwargs):
+        called_in_thread.append(getattr(fn, "__name__", str(fn)))
+        return await orig_to_thread(fn, *args, **kwargs)
+
+    monkeypatch.setattr(server.asyncio, "to_thread", spy_to_thread)
+    txt_file = tmp_path / "note.txt"
+    txt_file.write_text("Paperplane Studio conversion off-loop check.", encoding="utf-8")
+    with txt_file.open("rb") as handle:
+        conv_resp = client.post(
+            "/api/studio/convert",
+            data={"target_format": "pdf"},
+            files={"file": (txt_file.name, handle, "text/plain")},
+        )
+    assert conv_resp.status_code == 200
+    assert conv_resp.content.startswith(b"%PDF")
+    assert "_run_studio_conversion_sync" in called_in_thread
+
